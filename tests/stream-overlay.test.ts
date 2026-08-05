@@ -12,6 +12,7 @@ import { describe, it, before } from "node:test";
 import assert from "node:assert/strict";
 import type { Model, Api, Provider } from "@earendil-works/pi-ai";
 import { kimiCodingProvider } from "@earendil-works/pi-ai/providers/kimi-coding";
+import { assertNativeKimiApiMatchesOverlay } from "../src/models.ts";
 
 type ComposeModelProvider = (
   providerId: string,
@@ -161,5 +162,28 @@ describe("provider composer contract (current behavior)", () => {
       message.includes("overlay request-time failure"),
       `error event carries the overlay error: ${message}`,
     );
+  });
+
+  it("the package's own startup assertion warns on a synthesized api mismatch (PR 2, §10 I10)", () => {
+    // Distinct from the "no warning today" case above, which pins Pi's
+    // composer staying silent on dispatch (unchanged, review I10). This pins
+    // the package-level guard that runs before registration: reading the
+    // real native model list and corrupting one entry's api reproduces
+    // exactly the silent-inert condition the composer test above proves is
+    // otherwise unobservable.
+    const nativeModels = kimiCodingProvider().getModels();
+    const mismatched = nativeModels.map((m, i) =>
+      i === 0 ? ({ ...m, api: "openai-completions" } as Model<Api>) : m,
+    );
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "));
+    try {
+      assertNativeKimiApiMatchesOverlay(mismatched, "anthropic-messages");
+    } finally {
+      console.warn = originalWarn;
+    }
+    assert.equal(warnings.length, 1);
+    assert.ok(warnings[0].includes(mismatched[0]!.id));
   });
 });

@@ -13,6 +13,31 @@ import { DEFAULT_KIMI_CODE_CONFIG } from "./config.ts";
 import { type KimiWireProtocol, getBaseUrl } from "./constants.ts";
 import { getKimiProviderHeaders } from "./device.ts";
 
+// Startup-assertion silent-inert guard (§4.2/§4.4, §10 I10). Pi's
+// provider-composer overlay dispatch is gated on `model.api === overlay.api`;
+// a mismatch makes the overlay silently inert (the request falls through to
+// native dispatch with none of this package's middleware — device headers,
+// payload normalization, auth). Every native Kimi model is expected to carry
+// `overlayApi`; a divergence should not happen with Pi's own kimi-coding
+// provider, but if it ever does the operator needs an actionable warning, not
+// a silently broken session, so this never throws (E8).
+export function assertNativeKimiApiMatchesOverlay(
+  nativeModels: readonly Model<Api>[],
+  overlayApi: Api,
+): void {
+  for (const model of nativeModels) {
+    if (model.api === overlayApi) continue;
+    console.warn(
+      `[pi-provider-kimi-code] native model "${model.id}" has api "${model.api}", but the ` +
+        `registered overlay only handles "${overlayApi}". Pi's provider composer silently skips ` +
+        `the overlay for this model — requests for it dispatch through native Kimi handling with ` +
+        `none of this package's middleware (device headers, payload normalization, credential ` +
+        `resolution). This should not happen with Pi's own kimi-coding provider; if it does, file ` +
+        `an issue against pi-provider-kimi-code.`,
+    );
+  }
+}
+
 export interface KimiModelMetadata {
   wireModelId?: string;
   modelDisplay?: string;

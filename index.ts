@@ -39,27 +39,16 @@ import {
   saveProjectKimiCodeConfig,
   type KimiToolName,
 } from "./src/config.ts";
-import { PROVIDER_ID, PROVIDER_VERSION, getApiProtocol, getBaseUrl } from "./src/constants.ts";
+import { PROVIDER_ID, PROVIDER_VERSION } from "./src/constants.ts";
 import {
-  type KimiOAuthCredentials,
   type KimiOAuthExtras,
-  buildKimiModelFromConfig,
-  applyKimiOAuthExtrasToModel,
-  KIMI_CODING_HIGHSPEED_MODEL_ID,
   KIMI_CODING_MODEL_ID,
-  KIMI_K3_MODEL_ID,
-  KIMI_MODEL_CATALOG_VERSION,
+  assertNativeKimiApiMatchesOverlay,
   discoverKimiModelMetadata,
   getKimiModelMetadata,
-  hasKimiModelMetadata,
   resolveKimiModelConfig,
 } from "./src/models.ts";
-import {
-  getKimiApiKey,
-  loginKimiCode,
-  refreshKimiAuthToken,
-  refreshKimiCodeToken,
-} from "./src/oauth.ts";
+import { refreshKimiAuthToken } from "./src/oauth.ts";
 import { assertKimiForkCapabilities } from "./src/fork-capabilities.ts";
 import { isKimiProjectConfigApproved } from "./src/project-trust.ts";
 import {
@@ -396,111 +385,32 @@ function saveScopeKimiCodeConfig(
   }
 }
 
-function filterAvailableKimiModels<T extends { id: string }>(
-  models: T[],
-  extras: KimiOAuthExtras,
-): T[] {
-  const available =
-    extras.modelCatalogVersion === KIMI_MODEL_CATALOG_VERSION && extras.modelCatalog
-      ? new Set(Object.keys(extras.modelCatalog))
-      : null;
-  return models.filter((model) => !available || available.has(model.id));
-}
-
-function catalogModelIds(extras: KimiOAuthExtras): string[] {
-  if (extras.modelCatalogVersion === KIMI_MODEL_CATALOG_VERSION && extras.modelCatalog) {
-    return Object.keys(extras.modelCatalog);
-  }
-  return [KIMI_CODING_MODEL_ID, KIMI_CODING_HIGHSPEED_MODEL_ID, KIMI_K3_MODEL_ID];
-}
-
-function buildKimiCatalogModels(state: KimiRuntimeState) {
-  return catalogModelIds(state.modelExtras).map((modelId) =>
-    applyKimiOAuthExtrasToModel(
-      buildKimiModelFromConfig(state.config.model, modelId),
-      getKimiModelMetadata(state.modelExtras, modelId),
-      state.config.model.reasoningMap,
-    ),
-  );
+// Native companion mode (default): a minimal overlay carrying only `api` +
+// `streamSimple` — no models, oauth, apiKey, or baseUrl. Pi's builtin
+// kimi-coding provider keeps its own models, auth, base URL, headers, and
+// compat untouched (§4.2: an extension omitting oauth/apiKey inherits native
+// auth; passing either would replace it — E1). The composer passes native
+// models through field-for-field, and streamSimpleKimi dispatches on each
+// model's own canonical `api` (src/stream.ts), so this overlay never
+// constructs or projects model metadata itself (WS-B item 1).
+function registerNativeKimiOverlay(pi: ExtensionAPI): void {
+  pi.registerProvider(PROVIDER_ID, {
+    api: "anthropic-messages",
+    streamSimple: streamSimpleKimi,
+  });
 }
 
 async function registerKimiProvider(pi: ExtensionAPI, state: KimiRuntimeState): Promise<void> {
-  pi.registerProvider(PROVIDER_ID, {
-    baseUrl: getBaseUrl(state.config.protocol),
-    apiKey: "$KIMI_API_KEY",
-    api: getApiProtocol(state.config.protocol),
-    streamSimple: streamSimpleKimi,
-
-    models: filterAvailableKimiModels(buildKimiCatalogModels(state), state.modelExtras),
-
-    oauth: {
-      name: "Kimi Code (OAuth)",
-      login: async (callbacks) => {
-        const credentials = await loginKimiCode(callbacks);
-        return credentials;
-      },
-      refreshToken: async (credentials) => {
-        const refreshed = await refreshKimiCodeToken(credentials);
-        return refreshed;
-      },
-      getApiKey: getKimiApiKey,
-      // Reflect server-side model identity on the registered model after login
-      // / refresh. We never rewrite the model id (pi-side `/model` selections
-      // and persisted sessions reference it); only the human-facing name, the
-      // context window, and an out-of-band `wireModelId` carried into the
-      // request payload by streamSimpleKimi.
-      modifyModels: (models, cred) => {
-        const extras = cred as KimiOAuthCredentials;
-        // Retain previously discovered extras when this credential carries
-        // none (legacy format or failed discovery): applying empty metadata
-        // would strip thinking levels the startup discovery already found.
-        if (hasKimiModelMetadata(extras)) state.modelExtras = extras;
-        reloadEffectiveKimiRuntimeConfig(state, state.cwd, state.projectTrusted);
-        const available =
-          extras.modelCatalogVersion === KIMI_MODEL_CATALOG_VERSION && extras.modelCatalog
-            ? new Set(Object.keys(extras.modelCatalog))
-            : null;
-        if (!available) {
-          return [
-            ...models.filter((model) => model.provider !== PROVIDER_ID),
-            ...models
-              .filter((model) => model.provider === PROVIDER_ID)
-              .map((model) => {
-                const metadata = getKimiModelMetadata(extras, model.id);
-                if (!hasKimiModelMetadata(metadata)) return model;
-                return applyKimiOAuthExtrasToModel(
-                  model,
-                  metadata,
-                  state.config.model.reasoningMap,
-                );
-              }),
-          ];
-        }
-        const catalogModels = catalogModelIds(extras).map((modelId) => {
-          const existing = models.find(
-            (model) => model.provider === PROVIDER_ID && model.id === modelId,
-          );
-          return applyKimiOAuthExtrasToModel(
-            existing ?? {
-              ...buildKimiModelFromConfig(state.config.model, modelId),
-              api: getApiProtocol(state.config.protocol),
-              provider: PROVIDER_ID,
-              baseUrl: getBaseUrl(state.config.protocol),
-            },
-            getKimiModelMetadata(extras, modelId),
-            state.config.model.reasoningMap,
-          );
-        });
-        let insertedCatalog = false;
-        return models.flatMap((model) => {
-          if (model.provider !== PROVIDER_ID) return [model];
-          if (insertedCatalog) return [];
-          insertedCatalog = true;
-          return catalogModels;
-        });
-      },
-    },
-  });
+  if (state.config.provider.mode === "kimi-override") {
+    // kimi-override registration (snapshot/clone/overlay onto
+    // openai-completions at /coding/v1) lands in a follow-up slice of this
+    // same PR (plan PR 2, §2 C6). Not reachable today: nothing before this
+    // point sets provider.mode to "kimi-override".
+    throw new Error(
+      'pi-provider-kimi-code: provider.mode "kimi-override" is not implemented in this build yet.',
+    );
+  }
+  registerNativeKimiOverlay(pi);
 }
 
 // What pi throws from any `pi` method once the extension runtime behind it has
@@ -547,9 +457,23 @@ function startModelDiscovery(pi: ExtensionAPI, state: KimiRuntimeState): void {
     });
 }
 
+// WS-A item 4: a second KimiCode() install against an already-installed
+// ExtensionAPI handle is an actionable configuration error, not a silent
+// double-registration. Keyed on the `pi` handle itself (not the factory
+// instance) so separate `pi` handles / separate agents stay isolated —
+// exactly the isolation a duplicate install on the SAME handle would break.
+const installedExtensionApis = new WeakSet<ExtensionAPI>();
+
 export function KimiCode(overrides?: KimiCodeConfigPatch): ExtensionFactory {
   return async (pi: ExtensionAPI) => {
     assertKimiForkCapabilities(piForkCapabilities);
+    if (installedExtensionApis.has(pi)) {
+      throw new Error(
+        "pi-provider-kimi-code is already installed on this Pi extension API handle. " +
+          "KimiCode() must not be invoked more than once for the same ExtensionAPI.",
+      );
+    }
+    installedExtensionApis.add(pi);
     const cwd = process.cwd();
     const config = loadKimiCodeConfig(
       { cwd, home: os.homedir(), includeProject: false },
@@ -573,6 +497,13 @@ export function KimiCode(overrides?: KimiCodeConfigPatch): ExtensionFactory {
         updateActiveTools: true,
         projectTrusted,
       });
+      // Silent-inert guard (§4.2/§4.4, §10 I10): read the native models
+      // BEFORE (re-)registering our overlay — ctx.modelRegistry.getProvider()
+      // returns the composed provider, which is the native passthrough while
+      // no overlay with `models` is registered. A mismatch would mean the
+      // overlay silently never dispatches for that model.
+      const nativeModels = ctx.modelRegistry?.getProvider(PROVIDER_ID)?.getModels();
+      if (nativeModels) assertNativeKimiApiMatchesOverlay(nativeModels, "anthropic-messages");
       await registerKimiProvider(pi, state);
     });
 
@@ -587,7 +518,12 @@ export function KimiCode(overrides?: KimiCodeConfigPatch): ExtensionFactory {
       },
     });
 
-    startModelDiscovery(pi, state);
+    // Native mode runs zero authenticated network I/O during factory/session
+    // start (§6); the kimi-override transport is the only consumer of the
+    // discovered catalog (WS-B item 2 / WS-C, C6).
+    if (state.config.provider.mode === "kimi-override") {
+      startModelDiscovery(pi, state);
+    }
   };
 }
 
