@@ -9,7 +9,6 @@ import type { KimiResolvedModelConfig, ModelReasoningEntry } from "./config.ts";
 
 import { getBaseUrl } from "./constants.ts";
 import { getKimiProviderHeaders } from "./device.ts";
-import { refreshKimiAuthToken } from "./oauth.ts";
 import { optimizeToolSchemas } from "./schema-dedup.ts";
 
 // =============================================================================
@@ -104,7 +103,17 @@ function getUploadFilename(mimeType: string): string {
 
 export interface UploadKimiFileDeps {
   fetch?: typeof fetch;
+  // No package-internal default: this module has no registry of its own to
+  // force a refresh through. The stream overlay (src/stream.ts) always binds
+  // this to forceRefreshKimiAuth(streamConfig.modelRegistry, ...); omitting
+  // it here degrades to "no refresh available" rather than reaching for a
+  // global.
   refreshAccessToken?: (currentToken: string) => Promise<string | null>;
+  signal?: AbortSignal;
+}
+
+async function noRefreshAvailable(): Promise<string | null> {
+  return null;
 }
 
 export async function uploadKimiFile(
@@ -114,8 +123,14 @@ export async function uploadKimiFile(
   thresholdBytes?: number,
   deps?: UploadKimiFileDeps,
 ): Promise<string | null> {
+  // An already-aborted (or mid-flight-aborted) upload must never reach the
+  // network, and must propagate out of this function rather than being
+  // swallowed by the catch-all below: the caller (applyKimiPayloadMutations,
+  // then streamSimpleKimi's onPayload) needs the rejection to stop the chat
+  // request from going out with an un-uploaded payload (plan §10 abort case).
+  deps?.signal?.throwIfAborted();
   const fetchImpl = deps?.fetch ?? fetch;
-  const refreshAccessToken = deps?.refreshAccessToken ?? refreshKimiAuthToken;
+  const refreshAccessToken = deps?.refreshAccessToken ?? noRefreshAvailable;
   const buffer = Buffer.from(data, "base64");
   const isVideo = mimeType.startsWith("video/");
   if (!mimeType.startsWith("image/") && !isVideo) return null;
@@ -144,6 +159,7 @@ export async function uploadKimiFile(
       method: "POST",
       headers: { ...getKimiProviderHeaders(), Authorization: `Bearer ${token}` },
       body: formData,
+      ...(deps?.signal ? { signal: deps.signal } : {}),
     });
 
   try {

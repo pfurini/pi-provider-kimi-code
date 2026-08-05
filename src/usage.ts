@@ -1,6 +1,6 @@
-import { PROVIDER_ID, getBaseUrl } from "./constants.ts";
+import { type KimiAuthRegistry, forceRefreshKimiAuth, resolveKimiAuth } from "./auth.ts";
+import { getBaseUrl } from "./constants.ts";
 import { getKimiProviderHeaders } from "./device.ts";
-import { readStoredOAuthCredential, refreshKimiAuthToken } from "./oauth.ts";
 
 const RESET_TIME_KEYS = [
   "resetTime",
@@ -39,11 +39,12 @@ interface BoosterWalletInfo {
 
 const FIXED_POINT_CENTS = 1_000_000n;
 
-export function getKimiUsageToken(): string | null {
-  const credential = readStoredOAuthCredential(PROVIDER_ID);
-  if (credential?.access) return credential.access;
-  const apiKey = process.env.KIMI_API_KEY?.trim();
-  return apiKey || null;
+export async function getKimiUsageToken(
+  registry: KimiAuthRegistry | undefined,
+  opts: { signal?: AbortSignal } = {},
+): Promise<string | null> {
+  const resolved = await resolveKimiAuth(registry, "usage", opts);
+  return resolved?.token ?? null;
 }
 
 function toNumber(value: unknown): number | null {
@@ -321,9 +322,14 @@ function fetchKimiUsage(token: string, signal: AbortSignal): Promise<Response> {
 }
 
 export async function fetchKimiUsageSnapshot(
-  options: { timeoutMs?: number; token?: string; refreshOnUnauthorized?: boolean } = {},
+  options: {
+    timeoutMs?: number;
+    token?: string;
+    registry?: KimiAuthRegistry;
+    refreshOnUnauthorized?: boolean;
+  } = {},
 ): Promise<KimiUsageSnapshot> {
-  const token = options.token ?? getKimiUsageToken();
+  const token = options.token ?? (await getKimiUsageToken(options.registry));
   if (!token) {
     return { summary: "Usage: missing credentials. Run /login kimi-coding." };
   }
@@ -333,7 +339,9 @@ export async function fetchKimiUsageSnapshot(
   try {
     let response = await fetchKimiUsage(token, controller.signal);
     if (response.status === 401 && options.refreshOnUnauthorized !== false) {
-      const refreshed = await refreshKimiAuthToken(token, { signal: controller.signal });
+      const refreshed = await forceRefreshKimiAuth(options.registry, token, {
+        signal: controller.signal,
+      });
       if (refreshed) response = await fetchKimiUsage(refreshed, controller.signal);
     }
     if (!response.ok) {
@@ -349,6 +357,6 @@ export async function fetchKimiUsageSnapshot(
   }
 }
 
-export async function fetchKimiUsageSummary(): Promise<string> {
-  return (await fetchKimiUsageSnapshot()).summary;
+export async function fetchKimiUsageSummary(registry?: KimiAuthRegistry): Promise<string> {
+  return (await fetchKimiUsageSnapshot({ registry })).summary;
 }

@@ -29,7 +29,7 @@ describe("moonshot_search", () => {
       );
     };
     const tool = buildMoonshotSearchTool({
-      deps: { fetch: mockFetch, getAccessToken: () => "oauth-token" },
+      deps: { fetch: mockFetch, getAccessToken: async () => "oauth-token" },
     });
 
     const result = await tool.execute(
@@ -79,7 +79,7 @@ describe("moonshot_search", () => {
     try {
       process.env.KIMI_CODE_BASE_URL = "https://proxy.example.com/kimi";
       const tool = buildMoonshotSearchTool({
-        deps: { fetch: mockFetch, getAccessToken: () => "oauth-token" },
+        deps: { fetch: mockFetch, getAccessToken: async () => "oauth-token" },
       });
 
       await tool.execute(
@@ -111,7 +111,7 @@ describe("moonshot_search", () => {
     const tool = buildMoonshotSearchTool({
       deps: {
         fetch: mockFetch,
-        getAccessToken: () => "stale-token",
+        getAccessToken: async () => "stale-token",
         refreshAccessToken: async (token) => {
           refreshes.push(token);
           return "fresh-token";
@@ -153,7 +153,7 @@ describe("moonshot_search", () => {
             }),
             { status: 401 },
           ),
-        getAccessToken: () => "revoked-token",
+        getAccessToken: async () => "revoked-token",
         refreshAccessToken: async () => null,
       },
     });
@@ -178,7 +178,7 @@ describe("moonshot_search", () => {
         fetch: (() => {
           throw new Error("fetch should not be called");
         }) as typeof fetch,
-        getAccessToken: () => null,
+        getAccessToken: async () => null,
       },
     });
 

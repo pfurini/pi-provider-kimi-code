@@ -1,37 +1,69 @@
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
 
-import { PROVIDER_ID, getBaseUrl } from "../constants.ts";
-import { getKimiProviderHeaders } from "../device.ts";
 import {
   KIMI_LOGIN_REQUIRED_MESSAGE,
-  readStoredOAuthCredential,
-  refreshKimiAuthToken,
-} from "../oauth.ts";
+  type KimiAuthRegistry,
+  KimiQuotaExhaustedError,
+  classifyKimiResponseError,
+  forceRefreshKimiAuth,
+  resolveKimiAuth,
+} from "../auth.ts";
+import { getBaseUrl } from "../constants.ts";
+import { getKimiProviderHeaders } from "../device.ts";
 
 export const KIMI_TOOL_TIMEOUT_MS = 180_000;
 
 export interface KimiToolDeps {
   fetch: typeof fetch;
-  getAccessToken: () => string | null;
+  getAccessToken: () => Promise<string | null>;
   refreshAccessToken: (currentToken: string) => Promise<string | null>;
 }
 
 export interface BuildKimiToolOptions {
   deps?: Partial<KimiToolDeps>;
   defaultCollapsed?: boolean;
+  /** Threaded from KimiRuntimeState.modelRegistry (index.ts). */
+  registry?: KimiAuthRegistry;
 }
 
-function defaultGetAccessToken(): string | null {
-  return readStoredOAuthCredential(PROVIDER_ID)?.access ?? null;
+function defaultGetAccessToken(
+  registry: KimiAuthRegistry | undefined,
+): () => Promise<string | null> {
+  return async () => {
+    const resolved = await resolveKimiAuth(registry, "subscription-tool");
+    return resolved?.token ?? null;
+  };
 }
 
 export function buildKimiToolDeps(options: BuildKimiToolOptions = {}): KimiToolDeps {
   return {
     fetch: options.deps?.fetch ?? fetch,
-    getAccessToken: options.deps?.getAccessToken ?? defaultGetAccessToken,
-    refreshAccessToken: options.deps?.refreshAccessToken ?? refreshKimiAuthToken,
+    getAccessToken: options.deps?.getAccessToken ?? defaultGetAccessToken(options.registry),
+    refreshAccessToken:
+      options.deps?.refreshAccessToken ??
+      ((token) => forceRefreshKimiAuth(options.registry, token)),
   };
+}
+
+/**
+ * Resolves the subscription-tool access token for a tool's `execute`,
+ * turning resolveKimiAuth's thrown "OAuth subscription required" error (WS-D
+ * item 2) into the same actionable error-result shape as a missing token,
+ * instead of letting it escape execute() uncaught.
+ */
+export async function resolveKimiToolAccessToken(
+  deps: KimiToolDeps,
+): Promise<{ token: string } | { error: string }> {
+  try {
+    const token = await deps.getAccessToken();
+    if (!token) {
+      return { error: "Missing Kimi Code OAuth credentials. Run /login kimi-coding first." };
+    }
+    return { token };
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  }
 }
 
 export function buildTimeoutSignal(signal: AbortSignal | undefined): {
@@ -87,13 +119,60 @@ export async function readErrorBody(response: Response): Promise<string> {
   return response.text().catch(() => "");
 }
 
+// Consumes (or cancels) a response body that will never be read for its
+// content, so a 401/402/403/quota-exhausted response never leaves a dangling
+// stream behind before this helper retries or throws.
+async function drainResponseBody(response: Response): Promise<void> {
+  if (response.bodyUsed) return;
+  try {
+    await response.text();
+  } catch {
+    try {
+      response.body?.cancel();
+    } catch {
+      // Best-effort: the response is being discarded either way.
+    }
+  }
+}
+
+async function parseJsonBody(response: Response): Promise<unknown> {
+  try {
+    return await response.clone().json();
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Shared 401-recovery + response classification for the Moonshot tools
+ * (search/fetch/datasource): 401 forces exactly one refresh and retries
+ * once; 402/403 are auth-class but never refresh; a Moonshot quota-exhausted
+ * 429 throws deterministically and never retries; anything else (including a
+ * generic 429) is returned to the caller untouched (WS-D item 3/5).
+ */
 export async function fetchWithAuthRetry(
   deps: KimiToolDeps,
   accessToken: string,
   request: (token: string) => Promise<Response>,
 ): Promise<Response> {
   const response = await request(accessToken);
-  if (response.status !== 401) return response;
+
+  if (response.status === 429) {
+    const parsedBody = await parseJsonBody(response);
+    if (classifyKimiResponseError(429, parsedBody) === "quota-exhausted") {
+      await drainResponseBody(response);
+      throw new KimiQuotaExhaustedError();
+    }
+    return response;
+  }
+
+  const errorClass = classifyKimiResponseError(response.status, undefined);
+  if (errorClass !== "auth-refresh" && errorClass !== "auth-no-refresh") return response;
+
+  await drainResponseBody(response);
+  if (errorClass === "auth-no-refresh") {
+    throw new Error(KIMI_LOGIN_REQUIRED_MESSAGE);
+  }
 
   const refreshed = await deps.refreshAccessToken(accessToken);
   if (!refreshed || refreshed === accessToken) {

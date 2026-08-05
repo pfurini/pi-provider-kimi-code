@@ -20,7 +20,7 @@ describe("moonshot_fetch", () => {
       });
     };
     const tool = buildMoonshotFetchTool({
-      deps: { fetch: mockFetch, getAccessToken: () => "oauth-token" },
+      deps: { fetch: mockFetch, getAccessToken: async () => "oauth-token" },
     });
 
     const result = await tool.execute(
@@ -66,7 +66,7 @@ describe("moonshot_fetch", () => {
     try {
       process.env.KIMI_CODE_BASE_URL = "https://proxy.example.com/kimi/v1";
       const tool = buildMoonshotFetchTool({
-        deps: { fetch: mockFetch, getAccessToken: () => "oauth-token" },
+        deps: { fetch: mockFetch, getAccessToken: async () => "oauth-token" },
       });
 
       await tool.execute(
@@ -98,7 +98,7 @@ describe("moonshot_fetch", () => {
     const tool = buildMoonshotFetchTool({
       deps: {
         fetch: mockFetch,
-        getAccessToken: () => "stale-token",
+        getAccessToken: async () => "stale-token",
         refreshAccessToken: async (token) => {
           refreshes.push(token);
           return "fresh-token";
@@ -134,7 +134,7 @@ describe("moonshot_fetch", () => {
     const tool = buildMoonshotFetchTool({
       deps: {
         fetch: async () => new Response("expired", { status: 401 }),
-        getAccessToken: () => "revoked-token",
+        getAccessToken: async () => "revoked-token",
         refreshAccessToken: async () => null,
       },
     });
@@ -159,7 +159,7 @@ describe("moonshot_fetch", () => {
         fetch: (() => {
           throw new Error("fetch should not be called");
         }) as typeof fetch,
-        getAccessToken: () => null,
+        getAccessToken: async () => null,
       },
     });
 
@@ -177,7 +177,7 @@ describe("moonshot_fetch", () => {
     );
   });
 
-  it("returns an error result without retrying local fetch on non-2xx responses", async () => {
+  it("403 is auth-class but never refreshed: surfaces the login-required message without retrying (plan PR 3, WS-D item 3)", async () => {
     let callCount = 0;
     const tool = buildMoonshotFetchTool({
       deps: {
@@ -185,7 +185,10 @@ describe("moonshot_fetch", () => {
           callCount += 1;
           return new Response("forbidden", { status: 403 });
         }) as typeof fetch,
-        getAccessToken: () => "oauth-token",
+        getAccessToken: async () => "oauth-token",
+        refreshAccessToken: async () => {
+          throw new Error("403 must never trigger a refresh");
+        },
       },
     });
 
@@ -198,7 +201,37 @@ describe("moonshot_fetch", () => {
     );
 
     assert.equal(callCount, 1);
-    assert.match(result.content[0].type === "text" ? result.content[0].text : "", /403 forbidden/);
+    assert.match(
+      result.content[0].type === "text" ? result.content[0].text : "",
+      /\/login kimi-coding/,
+    );
+  });
+
+  it("returns an error result without retrying local fetch on other non-2xx responses", async () => {
+    let callCount = 0;
+    const tool = buildMoonshotFetchTool({
+      deps: {
+        fetch: (async () => {
+          callCount += 1;
+          return new Response("server error", { status: 500 });
+        }) as typeof fetch,
+        getAccessToken: async () => "oauth-token",
+      },
+    });
+
+    const result = await tool.execute(
+      "tool-call-2",
+      { url: "https://example.com/page" },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+
+    assert.equal(callCount, 1);
+    assert.match(
+      result.content[0].type === "text" ? result.content[0].text : "",
+      /500 server error/,
+    );
   });
 
   it("truncates long 403 error output to the render width", () => {

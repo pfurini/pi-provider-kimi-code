@@ -52,24 +52,16 @@ const streamSimpleOpenAICompletions: KimiStreamSimple =
   piAiRuntime.openAICompletionsApi?.().streamSimple ??
   piAiRuntime.streamSimpleOpenAICompletions ??
   piAiRuntime.lazyApi?.(() => import(openAICompletionsModule)).streamSimple!;
+import { type KimiAuthRegistry, forceRefreshKimiAuth, stripBearer } from "./auth.ts";
 import {
   DEFAULT_KIMI_CODE_CONFIG,
   type KimiCodeConfig,
   type KimiResolvedModelConfig,
 } from "./config.ts";
 
-import {
-  ENV_KIMI_CODE_PROTOCOL,
-  NATIVE_KIMI_API,
-  OVERRIDE_KIMI_API,
-  PROVIDER_ID,
-} from "./constants.ts";
+import { ENV_KIMI_CODE_PROTOCOL, NATIVE_KIMI_API, OVERRIDE_KIMI_API } from "./constants.ts";
 import { getKimiProviderHeaders } from "./device.ts";
-import {
-  isKimiAuthErrorMessage,
-  readStoredOAuthCredential,
-  refreshKimiAuthToken,
-} from "./oauth.ts";
+import { isKimiAuthErrorMessage } from "./oauth.ts";
 import {
   type Uploader,
   applyKimiPayloadMutations,
@@ -82,6 +74,11 @@ interface KimiStreamRuntimeConfig {
   model: KimiResolvedModelConfig;
   protocol: KimiCodeConfig["protocol"];
   uploads: KimiCodeConfig["uploads"];
+  // Set from ctx.modelRegistry in index.ts's session_start handler (D-A,
+  // plan PR 3): the ONE extra field this PR adds to the existing
+  // process-global resolvedStore, rather than a second module global.
+  // WS-F/PR 4 replaces both with a factory-owned closure.
+  modelRegistry?: KimiAuthRegistry;
 }
 
 let resolvedStore: KimiStreamRuntimeConfig | null = null;
@@ -199,21 +196,19 @@ export async function* filterEmptyResponseStream(
 
 const KIMI_API_KEY_ENV_REFERENCES = new Set(["$KIMI_API_KEY", "${KIMI_API_KEY}"]);
 
-// On the normal request path pi resolves the provider credential through its
-// ModelRuntime and hands it to us. Callers that arrive through pi-ai's global
-// api registry (a bare agentLoop() with no streamFn) have no ModelRuntime
-// behind them and pass nothing, so read the same credential store pi itself
-// would have read instead of sending an unauthenticated request. Kept last so
-// an explicit key and the environment override keep their existing precedence.
-function getStoredKimiAccessToken(): string {
-  return readStoredOAuthCredential(PROVIDER_ID)?.access?.trim() || "";
-}
-
+// API-key users: Pi resolves the stored/env key and hands it in
+// options.apiKey. OAuth users: Pi leaves options.apiKey empty and hands the
+// bearer in options.headers.Authorization instead (§4.3) — the caller
+// (streamSimpleKimi) falls back to stripBearer(options?.headers?.Authorization)
+// for that case; this function only ever resolves the apiKey side. Bare
+// pre-session callers with neither route through the fork's composed default
+// stream function (WS-P), so there is no package-owned store fallback here
+// (plan PR 3 removes it — Pi's own resolution is now the only source).
 export function resolveKimiApiKey(apiKey: string | undefined): string {
   if (apiKey !== undefined && KIMI_API_KEY_ENV_REFERENCES.has(apiKey)) {
-    return process.env.KIMI_API_KEY?.trim() || getStoredKimiAccessToken();
+    return process.env.KIMI_API_KEY?.trim() || "";
   }
-  return apiKey || process.env.KIMI_API_KEY || getStoredKimiAccessToken();
+  return apiKey || process.env.KIMI_API_KEY || "";
 }
 
 // SimpleStreamOptions.headers is Record<string, string> on pi <=0.79 and
@@ -235,7 +230,15 @@ export function streamSimpleKimi(
   options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
   const filtered = createAssistantMessageEventStream();
-  const initialKey = resolveKimiApiKey(options?.apiKey);
+  // API-key user: Pi resolved a real options.apiKey. OAuth user: Pi left
+  // options.apiKey empty and handed the bearer in options.headers.Authorization
+  // instead (§4.3) — isBearerMode pins which shape stays authoritative for the
+  // whole call, including retries after a forced refresh (native OAuth must
+  // keep going out as `Authorization: Bearer`, never get rewritten into
+  // apiKey, DoD line 646).
+  const initialApiKey = resolveKimiApiKey(options?.apiKey);
+  const isBearerMode = !initialApiKey;
+  const initialKey = initialApiKey || stripBearer(options?.headers?.Authorization) || "";
 
   const cacheKeyOverride = (
     options as (SimpleStreamOptions & { prompt_cache_key?: unknown }) | undefined
@@ -287,20 +290,33 @@ export function streamSimpleKimi(
   // the model object via modifyModels and rewritten into the request payload
   // here so /v1/chat/completions and /v1/messages see the real wire id.
   const wireModelId = (model as Model<Api> & { wireModelId?: unknown }).wireModelId;
-  const buildPatchedOptions = (apiKey: string): SimpleStreamOptions => {
-    const upload: Uploader | undefined = apiKey
+  const boundRefreshAccessToken = (token: string) =>
+    forceRefreshKimiAuth(streamConfig.modelRegistry, token, { signal: options?.signal });
+  const buildPatchedOptions = (token: string): SimpleStreamOptions => {
+    const upload: Uploader | undefined = token
       ? (mimeType, data) =>
-          uploadKimiFile(apiKey, mimeType, data, streamConfig.uploads.thresholdBytes)
+          uploadKimiFile(token, mimeType, data, streamConfig.uploads.thresholdBytes, {
+            refreshAccessToken: boundRefreshAccessToken,
+            signal: options?.signal,
+          })
       : undefined;
-    // Only forward apiKey if we actually have one — never override the
-    // caller's credential (e.g. Claude Code OAuth token) with an empty string.
-    const apiKeyOverride = apiKey ? { apiKey } : {};
+    // Only forward apiKey if this call is actually apiKey-mode — never
+    // override the caller's OAuth bearer (carried in headers) with an
+    // apiKey field, and never override an empty caller credential.
+    const apiKeyOverride = !isBearerMode && token ? { apiKey: token } : {};
+    // Bearer-mode retries after a forced refresh must carry the NEW token —
+    // the caller's original headers are otherwise stale on every retry.
+    const headerOverride: HeaderMap =
+      isBearerMode && token ? { Authorization: `Bearer ${token}` } : {};
     return {
       ...options,
       ...apiKeyOverride,
       // Cast to whatever headers shape the installed pi-ai declares:
       // Record<string, string> on pi <=0.79, ProviderHeaders on >=0.80.8.
-      headers: mergeKimiRequestHeaders(options?.headers) as SimpleStreamOptions["headers"],
+      headers: mergeKimiRequestHeaders({
+        ...(options?.headers as HeaderMap | undefined),
+        ...headerOverride,
+      }) as SimpleStreamOptions["headers"],
       onPayload: async (payload, modelData) => {
         let nextPayload: unknown = payload;
 
@@ -308,7 +324,7 @@ export function streamSimpleKimi(
           await applyKimiPayloadMutations(nextPayload, {
             api: apiProtocol,
             upload,
-            uploadCacheScope: apiKey ? `${model.baseUrl}:${apiKey}` : undefined,
+            uploadCacheScope: token ? `${model.baseUrl}:${token}` : undefined,
             cacheKey,
             cacheRetention,
             reasoning: options?.reasoning,
@@ -383,7 +399,7 @@ export function streamSimpleKimi(
             console.error(
               `[kimi-coding] upstream error on first event, attempting refresh: ${event.error?.errorMessage?.slice(0, 200)}`,
             );
-            const refreshed = await refreshKimiAuthToken(currentKey);
+            const refreshed = await boundRefreshAccessToken(currentKey);
             if (refreshed && refreshed !== currentKey) {
               console.error("[kimi-coding] retrying stream with refreshed token");
               currentKey = refreshed;
@@ -416,7 +432,7 @@ export function streamSimpleKimi(
         // phantom empty assistant message this PR set out to fix.
         console.error("[kimi-coding] stream error:", err);
         if (attempt === 0 && isKimiAuthErrorMessage(err instanceof Error ? err.message : err)) {
-          const refreshed = await refreshKimiAuthToken(currentKey);
+          const refreshed = await boundRefreshAccessToken(currentKey);
           if (refreshed && refreshed !== currentKey) {
             console.error("[kimi-coding] retrying stream after thrown error with refreshed token");
             currentKey = refreshed;

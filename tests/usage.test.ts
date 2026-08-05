@@ -1,8 +1,5 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 
 import {
   buildKimiUsageUrl,
@@ -43,55 +40,41 @@ describe("buildKimiUsageUrl", () => {
 describe("fetchKimiUsageSnapshot", () => {
   it("bounds OAuth refresh by the usage timeout", { timeout: 1000 }, async () => {
     const originalFetch = globalThis.fetch;
-    const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
-    const originalKimiCodeHome = process.env.KIMI_CODE_HOME;
-    const originalKimiShareDir = process.env.KIMI_SHARE_DIR;
-    const agentDir = mkdtempSync(join(tmpdir(), "pi-kimi-usage-timeout-"));
-    writeFileSync(
-      join(agentDir, "auth.json"),
-      JSON.stringify({
-        "kimi-coding": {
-          type: "oauth",
-          access: "stale-token",
-          refresh: "refresh-token",
-          expires: Date.now() + 60_000,
-        },
-      }),
-      "utf8",
-    );
-    process.env.PI_CODING_AGENT_DIR = agentDir;
-    process.env.KIMI_CODE_HOME = join(agentDir, "no-kimi-code");
-    process.env.KIMI_SHARE_DIR = join(agentDir, "no-kimi-share");
     let refreshStarted = false;
     let refreshAborted = false;
-    globalThis.fetch = async (input, init) => {
+    globalThis.fetch = async (input) => {
       const url = String(input);
       if (url.endsWith("/usages")) return new Response("unauthorized", { status: 401 });
-      if (url.endsWith("/api/oauth/token")) {
-        refreshStarted = true;
-        return new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener("abort", () => {
+      throw new Error(`unexpected request: ${url}`);
+    };
+    // A registry whose forced getProviderAuth never resolves until the
+    // caller's signal aborts — models Pi's own refresh taking longer than
+    // the usage-fetch timeout should allow.
+    const registry = {
+      async getProviderAuth(
+        _provider: string,
+        options?: { forceOAuthRefresh?: boolean; signal?: AbortSignal },
+      ): Promise<never> {
+        if (options?.forceOAuthRefresh) refreshStarted = true;
+        return new Promise<never>((_resolve, reject) => {
+          options?.signal?.addEventListener("abort", () => {
             refreshAborted = true;
-            reject(init.signal?.reason);
+            reject(options.signal?.reason);
           });
         });
-      }
-      throw new Error(`unexpected request: ${url}`);
+      },
     };
 
     try {
-      const snapshot = await fetchKimiUsageSnapshot({ timeoutMs: 10 });
+      const snapshot = await fetchKimiUsageSnapshot({
+        timeoutMs: 10,
+        token: "stale-token",
+        registry,
+      });
       assert.equal(refreshStarted && !refreshAborted, false);
       assert.match(snapshot.summary, /^Usage: fetch failed/);
     } finally {
       globalThis.fetch = originalFetch;
-      rmSync(agentDir, { recursive: true, force: true });
-      if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-      else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
-      if (originalKimiCodeHome === undefined) delete process.env.KIMI_CODE_HOME;
-      else process.env.KIMI_CODE_HOME = originalKimiCodeHome;
-      if (originalKimiShareDir === undefined) delete process.env.KIMI_SHARE_DIR;
-      else process.env.KIMI_SHARE_DIR = originalKimiShareDir;
     }
   });
 });

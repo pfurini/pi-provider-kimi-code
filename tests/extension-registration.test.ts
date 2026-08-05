@@ -26,6 +26,38 @@ function tempDir(name: string): string {
   return mkdtempSync(join(tmpdir(), `${name}-`));
 }
 
+// Fake ModelRegistry.getProviderAuth stand-ins (plan PR 3): the package no
+// longer reads auth.json itself, so tests that used to seed a stored
+// credential for the package's own reader now inject a fake registry through
+// ctx.modelRegistry instead — mirroring the fork's getProviderAuth contract
+// (resolve.js) rather than Pi's real store.
+function fakeApiKeyRegistry(apiKey: string) {
+  return {
+    async getProviderAuth() {
+      return { auth: { apiKey }, source: "KIMI_API_KEY" };
+    },
+  };
+}
+
+// Models the fork's forced-refresh short-circuit (resolve.js:74-118): a
+// forced call only rotates when rejectedAccessToken still matches the
+// current token; a bare (non-forced) call always returns the current token
+// as an OAuth bearer.
+function fakeForcedRefreshOAuthRegistry(initialToken: string, refreshedToken: string) {
+  let token = initialToken;
+  return {
+    async getProviderAuth(
+      _provider: string,
+      options?: { forceOAuthRefresh?: boolean; rejectedAccessToken?: string },
+    ) {
+      if (options?.forceOAuthRefresh && options.rejectedAccessToken === token) {
+        token = refreshedToken;
+      }
+      return { auth: { headers: { Authorization: `Bearer ${token}` } }, source: "OAuth" };
+    },
+  };
+}
+
 // Model discovery is deliberately not awaited by the extension factory, so the
 // assertions that care about discovered metadata have to wait for it. Waiting
 // also keeps a background request from outliving the test that stubbed fetch.
@@ -455,6 +487,7 @@ describe("extension tool registration", () => {
           mode: "tui",
           ui: { notify: () => {} },
           reload: async () => {},
+          modelRegistry: fakeApiKeyRegistry("test-key"),
         } as unknown as ExtensionCommandContext,
         (list, done) => {
           items = (list as unknown as { items: TestSettingItem[] }).items;
@@ -580,15 +613,7 @@ describe("extension tool registration", () => {
     const cwd = tempDir("kimi-extension-cwd");
     const { commands, pi } = makePi();
     const notifications: string[] = [];
-    const auth = withTempAuthFile({
-      type: "oauth",
-      access: "stale-access",
-      refresh: "refresh-1",
-      expires: Date.now() + 60_000,
-    });
     const originalFetch = globalThis.fetch;
-    const originalKimiApiKey = process.env.KIMI_API_KEY;
-    delete process.env.KIMI_API_KEY;
     const usageTokens: string[] = [];
     globalThis.fetch = async (input, init) => {
       const url = String(input);
@@ -599,22 +624,6 @@ describe("extension tool registration", () => {
         return new Response(
           JSON.stringify({
             usage: { limit: 100, remaining: 99 },
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-      if (url.endsWith("/api/oauth/token")) {
-        const bodyText = String(init?.body ?? "");
-        const body = new URLSearchParams(bodyText);
-        assert.equal(body.get("grant_type"), "refresh_token");
-        assert.equal(body.get("refresh_token"), "refresh-1");
-        return new Response(
-          JSON.stringify({
-            access_token: "fresh-access",
-            refresh_token: "refresh-2",
-            expires_in: 900,
-            scope: "kimi-code",
-            token_type: "Bearer",
           }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
@@ -639,6 +648,7 @@ describe("extension tool registration", () => {
             },
           },
           reload: async () => {},
+          modelRegistry: fakeForcedRefreshOAuthRegistry("stale-access", "fresh-access"),
         } as unknown as ExtensionCommandContext,
         (list, done) => {
           rendered = list.render(80).join("\n");
@@ -649,12 +659,6 @@ describe("extension tool registration", () => {
       assert.match(rendered, /Current week\n  ▌\s+1% used/);
     } finally {
       globalThis.fetch = originalFetch;
-      if (originalKimiApiKey === undefined) {
-        delete process.env.KIMI_API_KEY;
-      } else {
-        process.env.KIMI_API_KEY = originalKimiApiKey;
-      }
-      auth.cleanup();
     }
 
     assert.deepEqual(usageTokens, ["Bearer stale-access", "Bearer fresh-access"]);

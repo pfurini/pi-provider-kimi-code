@@ -30,7 +30,7 @@ describe("kimi_datasource datasource", () => {
     };
 
     const tool = buildKimiDatasourceTool({
-      deps: { fetch: mockFetch, getAccessToken: () => "oauth-token" },
+      deps: { fetch: mockFetch, getAccessToken: async () => "oauth-token" },
     });
 
     const result = await tool.execute(
@@ -68,7 +68,7 @@ describe("kimi_datasource datasource", () => {
     };
 
     const tool = buildKimiDatasourceTool({
-      deps: { fetch: mockFetch, getAccessToken: () => "oauth-token" },
+      deps: { fetch: mockFetch, getAccessToken: async () => "oauth-token" },
     });
 
     const result = await tool.execute(
@@ -99,7 +99,7 @@ describe("kimi_datasource datasource", () => {
         fetch: (() => {
           throw new Error("should not call");
         }) as typeof fetch,
-        getAccessToken: () => null,
+        getAccessToken: async () => null,
       },
     });
 
@@ -121,7 +121,7 @@ describe("kimi_datasource datasource", () => {
     const mockFetch: typeof fetch = async () => new Response("server error", { status: 500 });
 
     const tool = buildKimiDatasourceTool({
-      deps: { fetch: mockFetch, getAccessToken: () => "oauth-token" },
+      deps: { fetch: mockFetch, getAccessToken: async () => "oauth-token" },
     });
 
     const result = await tool.execute(
@@ -145,7 +145,7 @@ describe("kimi_datasource datasource", () => {
       });
 
     const tool = buildKimiDatasourceTool({
-      deps: { fetch: mockFetch, getAccessToken: () => "oauth-token" },
+      deps: { fetch: mockFetch, getAccessToken: async () => "oauth-token" },
     });
 
     const result = await tool.execute(
@@ -176,7 +176,7 @@ describe("kimi_datasource datasource", () => {
     const tool = buildKimiDatasourceTool({
       deps: {
         fetch: mockFetch,
-        getAccessToken: () => "stale-token",
+        getAccessToken: async () => "stale-token",
         refreshAccessToken: async (token) => {
           refreshes.push(token);
           return "fresh-token";
@@ -211,7 +211,7 @@ describe("kimi_datasource datasource", () => {
     const tool = buildKimiDatasourceTool({
       deps: {
         fetch: async () => new Response("expired", { status: 401 }),
-        getAccessToken: () => "revoked-token",
+        getAccessToken: async () => "revoked-token",
         refreshAccessToken: async () => null,
       },
     });
@@ -244,7 +244,7 @@ describe("kimi_datasource datasource", () => {
     try {
       process.env.KIMI_DATASOURCE_API_URL = "https://proxy.example.com/tools";
       const tool = buildKimiDatasourceTool({
-        deps: { fetch: mockFetch, getAccessToken: () => "oauth-token" },
+        deps: { fetch: mockFetch, getAccessToken: async () => "oauth-token" },
       });
 
       await tool.execute(
@@ -299,7 +299,7 @@ describe("kimi_datasource datasource", () => {
       );
 
     const tool = buildKimiDatasourceTool({
-      deps: { fetch: mockFetch, getAccessToken: () => "oauth-token" },
+      deps: { fetch: mockFetch, getAccessToken: async () => "oauth-token" },
     });
 
     const result = await tool.execute(
@@ -330,7 +330,7 @@ describe("kimi_datasource datasource", () => {
       );
 
     const tool = buildKimiDatasourceTool({
-      deps: { fetch: mockFetch, getAccessToken: () => "oauth-token" },
+      deps: { fetch: mockFetch, getAccessToken: async () => "oauth-token" },
     });
 
     const result = await tool.execute(

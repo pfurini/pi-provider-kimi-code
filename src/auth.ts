@@ -8,7 +8,7 @@
 
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 
-import { PROVIDER_ID } from "./constants.ts";
+import { PROVIDER_ID, RETRYABLE_REFRESH_STATUSES } from "./constants.ts";
 
 export type KimiAuthPurpose = "chat-upload" | "usage" | "subscription-tool";
 
@@ -88,4 +88,93 @@ export async function resolveKimiAuth(
   const token = bearer ?? apiKey;
   if (!token) return null;
   return { bearer, apiKey, token, baseUrl, env, source };
+}
+
+/**
+ * Forces exactly one OAuth refresh via Pi's `getProviderAuth(..., {
+ * forceOAuthRefresh: true, rejectedAccessToken })`. Never writes credentials
+ * itself — Pi's CredentialStore.modify owns the read-refresh-write
+ * transaction and its lock, so concurrent 401s collapse into one refresh:
+ * whichever caller's `rejectedAccessToken` still matches the stored token
+ * refreshes; the rest short-circuit onto the already-rotated credential.
+ *
+ * `rejectedToken` MUST be the exact stripped token the server rejected (never
+ * the "Bearer …" string, never empty) — passed together with
+ * `forceOAuthRefresh: true` (rejectedAccessToken alone rejects with code
+ * "auth", fork resolve.js:32-34).
+ *
+ * Returns the new token only if it differs from `rejectedToken`; null
+ * otherwise (no registry, empty rejectedToken, refresh failed, or the store
+ * still holds the same token) — callers must not retry on null.
+ */
+export async function forceRefreshKimiAuth(
+  registry: KimiAuthRegistry | undefined,
+  rejectedToken: string,
+  opts: { signal?: AbortSignal } = {},
+): Promise<string | null> {
+  if (!registry || !rejectedToken) return null;
+  try {
+    const result = await registry.getProviderAuth(PROVIDER_ID, {
+      forceOAuthRefresh: true,
+      rejectedAccessToken: rejectedToken,
+      signal: opts.signal,
+    });
+    const newToken = stripBearer(result?.auth.headers?.Authorization) ?? result?.auth.apiKey;
+    if (!newToken || newToken === rejectedToken) return null;
+    return newToken;
+  } catch (error) {
+    if (opts.signal?.aborted) return null;
+    console.error("[kimi-coding] forced auth refresh failed:", error);
+    return null;
+  }
+}
+
+// =============================================================================
+// Response-error classification
+// =============================================================================
+// Kimi/Moonshot error bodies nest their `error.type` inconsistently across
+// endpoints: {error:{type}}, {type} directly, and occasionally a doubly
+// nested {error:{error:{type}}}. Walk all three shapes; message wording is
+// ignored (varies by account state, §4.4).
+
+export type KimiErrorClass =
+  | "auth-refresh" // 401: force refresh + retry once
+  | "auth-no-refresh" // 402, 403: auth-class, DO NOT refresh
+  | "quota-exhausted" // 429 with Moonshot quota shape: deterministic, never retry
+  | "retryable" // other 429 / 5xx per RETRYABLE_REFRESH_STATUSES
+  | "other";
+
+export class KimiQuotaExhaustedError extends Error {
+  constructor(message = "Kimi Code quota exhausted for the current billing period.") {
+    super(message);
+    this.name = "KimiQuotaExhaustedError";
+  }
+}
+
+const QUOTA_ERROR_TYPE = "exceeded_current_quota_error";
+
+function errorTypeOf(value: unknown): string | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const record = value as Record<string, unknown>;
+  return typeof record.type === "string" ? record.type : undefined;
+}
+
+function isQuotaExhaustedBody(parsedBody: unknown): boolean {
+  if (typeof parsedBody !== "object" || parsedBody === null) return false;
+  const record = parsedBody as Record<string, unknown>;
+  if (errorTypeOf(record) === QUOTA_ERROR_TYPE) return true; // {type}
+  const error = record.error;
+  if (errorTypeOf(error) === QUOTA_ERROR_TYPE) return true; // {error:{type}}
+  if (typeof error === "object" && error !== null) {
+    if (errorTypeOf((error as Record<string, unknown>).error) === QUOTA_ERROR_TYPE) return true; // {error:{error:{type}}}
+  }
+  return false;
+}
+
+export function classifyKimiResponseError(status: number, parsedBody: unknown): KimiErrorClass {
+  if (status === 401) return "auth-refresh";
+  if (status === 402 || status === 403) return "auth-no-refresh";
+  if (status === 429) return isQuotaExhaustedBody(parsedBody) ? "quota-exhausted" : "retryable";
+  if (RETRYABLE_REFRESH_STATUSES.has(status)) return "retryable";
+  return "other";
 }

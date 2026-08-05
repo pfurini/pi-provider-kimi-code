@@ -11,6 +11,7 @@ import {
   fetchWithAuthRetry,
   firstText,
   readErrorBody,
+  resolveKimiToolAccessToken,
   shouldCollapse,
   textComponent,
 } from "./common.ts";
@@ -120,12 +121,11 @@ export function buildMoonshotSearchTool(options: BuildKimiToolOptions = {}) {
     parameters: moonshotSearchSchema,
 
     async execute(toolCallId, params, signal) {
-      const accessToken = deps.getAccessToken();
-      if (!accessToken) {
-        return errorResult<MoonshotSearchResult[]>(
-          "Missing Kimi Code OAuth credentials. Run /login kimi-coding first.",
-        );
+      const resolved = await resolveKimiToolAccessToken(deps);
+      if ("error" in resolved) {
+        return errorResult<MoonshotSearchResult[]>(resolved.error);
       }
+      const accessToken = resolved.token;
 
       const timeout = buildTimeoutSignal(signal);
       try {
@@ -177,12 +177,11 @@ export function buildMoonshotFetchTool(options: BuildKimiToolOptions = {}) {
     parameters: moonshotFetchSchema,
 
     async execute(toolCallId, params, signal) {
-      const accessToken = deps.getAccessToken();
-      if (!accessToken) {
-        return errorResult<MoonshotFetchResult>(
-          "Missing Kimi Code OAuth credentials. Run /login kimi-coding first.",
-        );
+      const resolved = await resolveKimiToolAccessToken(deps);
+      if ("error" in resolved) {
+        return errorResult<MoonshotFetchResult>(resolved.error);
       }
+      const accessToken = resolved.token;
 
       const timeout = buildTimeoutSignal(signal);
       try {

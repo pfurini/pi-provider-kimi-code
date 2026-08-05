@@ -11,6 +11,7 @@ import {
   fetchWithAuthRetry,
   firstText,
   readErrorBody,
+  resolveKimiToolAccessToken,
   shouldCollapse,
   textComponent,
 } from "./common.ts";
@@ -156,12 +157,11 @@ export function buildKimiDatasourceTool(options: BuildKimiToolOptions = {}) {
     parameters: kimiDatasourceSchema,
 
     async execute(toolCallId, params, signal) {
-      const accessToken = deps.getAccessToken();
-      if (!accessToken) {
-        return errorResult<string>(
-          "Missing Kimi Code OAuth credentials. Run /login kimi-coding first.",
-        );
+      const resolved = await resolveKimiToolAccessToken(deps);
+      if ("error" in resolved) {
+        return errorResult<string>(resolved.error);
       }
+      const accessToken = resolved.token;
 
       const timeout = buildTimeoutSignal(signal);
       try {
