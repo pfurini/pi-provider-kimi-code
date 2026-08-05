@@ -19,9 +19,11 @@
  *   src/stream.ts     — empty-response filter + streamSimpleKimi orchestrator
  */
 
+import type { Api, Model } from "@earendil-works/pi-ai";
 import {
   type ExtensionAPI,
   type ExtensionCommandContext,
+  type ExtensionContext,
   type ExtensionFactory,
   piForkCapabilities,
 } from "@earendil-works/pi-coding-agent";
@@ -39,11 +41,12 @@ import {
   saveProjectKimiCodeConfig,
   type KimiToolName,
 } from "./src/config.ts";
-import { PROVIDER_ID, PROVIDER_VERSION } from "./src/constants.ts";
+import { PROVIDER_ID, PROVIDER_VERSION, getDefaultBaseUrl } from "./src/constants.ts";
 import {
   type KimiOAuthExtras,
   KIMI_CODING_MODEL_ID,
   assertNativeKimiApiMatchesOverlay,
+  buildOverrideModels,
   discoverKimiModelMetadata,
   getKimiModelMetadata,
   resolveKimiModelConfig,
@@ -68,6 +71,12 @@ interface KimiRuntimeState {
   modelExtras: KimiOAuthExtras;
   projectTrusted: boolean;
   overrides?: KimiCodeConfigPatch;
+  // kimi-override mode only (R6): the native model list, snapshotted once
+  // from ctx.modelRegistry BEFORE the first override registration. Reading
+  // it again after registering would clone the override's own clones —
+  // getProvider().getModels() returns the composed (currently-registered)
+  // list, native only while no `models` overlay is registered.
+  nativeSnapshot?: readonly Model<Api>[];
 }
 
 function buildKimiTool(toolName: KimiToolName, config: KimiCodeConfig) {
@@ -400,17 +409,49 @@ function registerNativeKimiOverlay(pi: ExtensionAPI): void {
   });
 }
 
+// kimi-override mode (explicit, D3 — never inferred from `protocol`): clone
+// the cached native snapshot (R6) onto the single override transport
+// (openai-completions at /coding/v1), overlaying only server-advertised
+// catalog fields (src/models.ts buildOverrideModels). Still no oauth/apiKey
+// (E1 — native auth is reused in both modes). A no-op before the first
+// session_start has cached a snapshot (nothing to clone yet); harmless,
+// since session_start always registers again once it has one (R6 comment on
+// KimiRuntimeState.nativeSnapshot).
+function registerKimiOverrideProvider(pi: ExtensionAPI, state: KimiRuntimeState): void {
+  if (!state.nativeSnapshot) return;
+  pi.registerProvider(PROVIDER_ID, {
+    api: "openai-completions",
+    baseUrl: getDefaultBaseUrl("openai"),
+    streamSimple: streamSimpleKimi,
+    models: buildOverrideModels(
+      state.nativeSnapshot,
+      state.modelExtras,
+      state.config.model.reasoningMap,
+    ),
+  });
+}
+
 async function registerKimiProvider(pi: ExtensionAPI, state: KimiRuntimeState): Promise<void> {
   if (state.config.provider.mode === "kimi-override") {
-    // kimi-override registration (snapshot/clone/overlay onto
-    // openai-completions at /coding/v1) lands in a follow-up slice of this
-    // same PR (plan PR 2, §2 C6). Not reachable today: nothing before this
-    // point sets provider.mode to "kimi-override".
-    throw new Error(
-      'pi-provider-kimi-code: provider.mode "kimi-override" is not implemented in this build yet.',
-    );
+    registerKimiOverrideProvider(pi, state);
+    return;
   }
   registerNativeKimiOverlay(pi);
+}
+
+// Silent-inert guard (§4.2/§4.4, §10 I10), run once per session_start before
+// (re-)registering: read the native models via the composed provider (native
+// passthrough while no `models` overlay is registered) and warn on any
+// model.api divergence from the overlay we are about to install. In
+// kimi-override mode this doubles as the R6 snapshot capture — cache once,
+// since a later read (after the override has registered) would return the
+// override's own clones instead of native data.
+function captureNativeSnapshotAndAssert(ctx: ExtensionContext, state: KimiRuntimeState): void {
+  if (state.config.provider.mode === "kimi-override" && state.nativeSnapshot) return;
+  const nativeModels = ctx.modelRegistry?.getProvider(PROVIDER_ID)?.getModels();
+  if (!nativeModels) return;
+  assertNativeKimiApiMatchesOverlay(nativeModels, "anthropic-messages");
+  if (state.config.provider.mode === "kimi-override") state.nativeSnapshot = nativeModels;
 }
 
 // What pi throws from any `pi` method once the extension runtime behind it has
@@ -497,13 +538,7 @@ export function KimiCode(overrides?: KimiCodeConfigPatch): ExtensionFactory {
         updateActiveTools: true,
         projectTrusted,
       });
-      // Silent-inert guard (§4.2/§4.4, §10 I10): read the native models
-      // BEFORE (re-)registering our overlay — ctx.modelRegistry.getProvider()
-      // returns the composed provider, which is the native passthrough while
-      // no overlay with `models` is registered. A mismatch would mean the
-      // overlay silently never dispatches for that model.
-      const nativeModels = ctx.modelRegistry?.getProvider(PROVIDER_ID)?.getModels();
-      if (nativeModels) assertNativeKimiApiMatchesOverlay(nativeModels, "anthropic-messages");
+      captureNativeSnapshotAndAssert(ctx, state);
       await registerKimiProvider(pi, state);
     });
 

@@ -10,7 +10,7 @@ import type {
 } from "./config.ts";
 import { DEFAULT_KIMI_CODE_CONFIG } from "./config.ts";
 
-import { type KimiWireProtocol, getBaseUrl } from "./constants.ts";
+import { type KimiWireProtocol, getBaseUrl, getDefaultBaseUrl } from "./constants.ts";
 import { getKimiProviderHeaders } from "./device.ts";
 
 // Startup-assertion silent-inert guard (§4.2/§4.4, §10 I10). Pi's
@@ -428,4 +428,129 @@ export function applyKimiOAuthExtrasToModel(
   // Reconcile the output cap with the (possibly discovery-updated) window.
   if (windowTracked) next.maxTokens = next.contextWindow;
   return next;
+}
+
+// =============================================================================
+// kimi-override mode: clone the native snapshot onto openai-completions
+// =============================================================================
+// Deliberately independent of applyKimiOAuthExtrasToModel above: that helper
+// derives `cost` from a catalog-advertised display name and deletes
+// `thinkingLevelMap` when the catalog carries no efforts for the model — both
+// wrong here. §6: native wins for everything the catalog does not advertise
+// (output limits, prices, compat); the catalog-advertised map wins over
+// native absence, native wins when the catalog is silent/unavailable, and a
+// map is never synthesized from local defaults.
+
+function cloneModelForOverride(
+  native: Model<Api>,
+  metadata: KimiModelMetadata | undefined,
+  reasoningMap: ModelReasoningMap,
+): Model<Api> {
+  const next: Model<Api> & {
+    wireModelId?: string;
+    supportsThinkingType?: "only" | "no" | "both";
+    supportEfforts?: string[];
+    defaultEffort?: string;
+  } = {
+    ...native,
+    api: "openai-completions",
+    baseUrl: getDefaultBaseUrl("openai"),
+    // Additive merge (E9): never drop native compat flags
+    // (allowEmptySignature/forceAdaptiveThinking live on the anthropic
+    // compat variant; deferredToolsMode on the openai-completions one — the
+    // cast is deliberate, carrying both onto one clone is the point).
+    compat: {
+      ...(native.compat as Record<string, unknown> | undefined),
+      deferredToolsMode: "kimi",
+    },
+  } as Model<Api>;
+
+  if (!metadata) return next;
+
+  // Overlay only server-advertised fields. Output limits (contextWindow
+  // partially excepted below — only when the catalog positively advertises
+  // it), prices, and compat are never touched here.
+  if (typeof metadata.modelDisplay === "string" && metadata.modelDisplay) {
+    next.name = metadata.modelDisplay;
+  }
+  if (typeof metadata.contextLength === "number" && metadata.contextLength > 0) {
+    next.contextWindow = metadata.contextLength;
+  }
+  if (typeof metadata.wireModelId === "string" && metadata.wireModelId) {
+    next.wireModelId = metadata.wireModelId;
+  }
+  if (typeof metadata.supportsThinkingType === "string") {
+    next.reasoning = metadata.supportsThinkingType !== "no";
+    next.supportsThinkingType = metadata.supportsThinkingType;
+  } else if (typeof metadata.supportsReasoning === "boolean") {
+    next.reasoning = metadata.supportsReasoning;
+  }
+  if (
+    typeof metadata.supportsImageIn === "boolean" ||
+    typeof metadata.supportsVideoIn === "boolean"
+  ) {
+    const input = mergeInputModalities(next.input as KimiInputModality[], metadata);
+    (next as unknown as { input: string[] }).input = input;
+  }
+  if (metadata.supportEfforts) next.supportEfforts = [...metadata.supportEfforts];
+  if (metadata.defaultEffort) next.defaultEffort = metadata.defaultEffort;
+
+  // Thinking-map precedence: the catalog map wins only when the catalog
+  // actually advertises efforts for this model; otherwise `next` already
+  // carries whatever native had (present or absent) from the initial
+  // `...native` spread above — never synthesized, never stripped.
+  const catalogThinkingMap = buildKimiThinkingLevelMap(reasoningMap, metadata);
+  if (catalogThinkingMap) next.thinkingLevelMap = catalogThinkingMap;
+
+  return next;
+}
+
+/**
+ * Builds the kimi-override transport's model list from a cached native
+ * snapshot (R6 — snapshot once, never re-derive from an already-overridden
+ * registry) plus whatever catalog extras discovery has found so far (may be
+ * empty — override MVP must work with no catalog at all, WS-B acceptance).
+ *
+ * Exclusions (never silently bypassed, §6):
+ *  - a catalog id with no matching native model (e.g. an account-specific
+ *    model this package has no baseline metadata for) is rejected with a
+ *    startup warning naming the id, never registered with guessed metadata;
+ *  - a native model whose catalog entry advertises a `protocol` other than
+ *    the single override transport (openai-completions) is excluded from the
+ *    override with a startup warning naming the id — the override is
+ *    single-transport (one registration, one `extension.api`; review I2).
+ */
+export function buildOverrideModels(
+  nativeSnapshot: readonly Model<Api>[],
+  extras: KimiOAuthExtras,
+  reasoningMap: ModelReasoningMap,
+): Model<Api>[] {
+  const catalog =
+    extras.modelCatalogVersion === KIMI_MODEL_CATALOG_VERSION ? extras.modelCatalog : undefined;
+  const nativeIds = new Set(nativeSnapshot.map((model) => model.id));
+
+  if (catalog) {
+    for (const id of Object.keys(catalog)) {
+      if (nativeIds.has(id)) continue;
+      console.warn(
+        `[pi-provider-kimi-code] kimi-override: catalog model "${id}" has no native baseline; ` +
+          `excluded rather than registered with guessed metadata.`,
+      );
+    }
+  }
+
+  const models: Model<Api>[] = [];
+  for (const native of nativeSnapshot) {
+    const metadata = catalog?.[native.id];
+    if (metadata?.protocol && metadata.protocol !== "openai") {
+      console.warn(
+        `[pi-provider-kimi-code] kimi-override: catalog model "${native.id}" advertises protocol ` +
+          `"${metadata.protocol}", which conflicts with the single openai-completions override ` +
+          `transport; excluded from the override (left native).`,
+      );
+      continue;
+    }
+    models.push(cloneModelForOverride(native, metadata, reasoningMap));
+  }
+  return models;
 }

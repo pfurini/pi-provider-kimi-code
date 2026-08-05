@@ -18,8 +18,9 @@ import {
   KIMI_TOOL_NAMES,
   getProjectKimiCodeConfigPath,
 } from "../src/config.ts";
+import { kimiCodingProvider } from "@earendil-works/pi-ai/providers/kimi-coding";
 import { PROVIDER_ID } from "../src/constants.ts";
-import registerKimiCodeExtension, { kimiModelDiscoverySettled } from "../index.ts";
+import registerKimiCodeExtension, { KimiCode, kimiModelDiscoverySettled } from "../index.ts";
 
 function tempDir(name: string): string {
   return mkdtempSync(join(tmpdir(), `${name}-`));
@@ -855,5 +856,79 @@ describe("extension tool registration", () => {
       tools.map((tool) => tool.name),
       ["moonshot_search"],
     );
+  });
+});
+
+describe("kimi-override mode (plan PR 2, C6)", () => {
+  const NATIVE_MODEL_IDS = ["k3", "k3-256k", "kimi-for-coding", "kimi-for-coding-highspeed"];
+
+  // ctx.modelRegistry is not part of makePi()'s mock ExtensionAPI (Pi wires
+  // it only on the real event context); a real native snapshot lets
+  // registerKimiOverrideProvider's session_start branch run for real.
+  function nativeModelRegistryCtx(cwd: string) {
+    const nativeModels = kimiCodingProvider().getModels();
+    return {
+      cwd,
+      modelRegistry: {
+        getProvider: (id: string) =>
+          id === PROVIDER_ID ? { getModels: () => nativeModels } : undefined,
+      },
+    };
+  }
+
+  it("registers openai-completions clones at /coding/v1 with deferredToolsMode:kimi, offline", async () => {
+    const cwd = tempDir("kimi-override-cwd");
+    const { pi, providerConfigs, emit } = makePi();
+
+    await withCwd(cwd, async () => {
+      await KimiCode({ provider: { mode: "kimi-override" } })(pi);
+      await emit("session_start", { reason: "startup" }, nativeModelRegistryCtx(cwd));
+    });
+
+    const provider = providerConfigs.get(PROVIDER_ID);
+    assert.equal(provider?.api, "openai-completions");
+    assert.ok(provider?.baseUrl?.endsWith("/coding/v1"), `baseUrl ${provider?.baseUrl}`);
+    assert.equal(provider?.oauth, undefined, "override mode registers no oauth (E1)");
+    assert.equal(provider?.apiKey, undefined, "override mode registers no apiKey (E1)");
+
+    const models = provider?.models ?? [];
+    assert.deepEqual(models.map((model) => model.id).sort(), [...NATIVE_MODEL_IDS].sort());
+    for (const model of models) {
+      assert.equal(model.api, "openai-completions");
+      assert.ok(model.baseUrl?.endsWith("/coding/v1"));
+      assert.equal(
+        (model.compat as { deferredToolsMode?: string } | undefined)?.deferredToolsMode,
+        "kimi",
+      );
+    }
+  });
+
+  it("catalog discovery failure never degrades the baseline: registration proceeds with the pure native clone", async () => {
+    const cwd = tempDir("kimi-override-cwd");
+    const { pi, providerConfigs, emit } = makePi();
+    const auth = withTempAuthFile({
+      type: "oauth",
+      access: "oauth-token",
+      refresh: "refresh-token",
+      expires: Date.now() + 60_000,
+    });
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => {
+      throw new Error("network unreachable");
+    };
+
+    try {
+      await withCwd(cwd, async () => {
+        await KimiCode({ provider: { mode: "kimi-override" } })(pi);
+        await kimiModelDiscoverySettled();
+        await emit("session_start", { reason: "startup" }, nativeModelRegistryCtx(cwd));
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+      auth.cleanup();
+    }
+
+    const models = providerConfigs.get(PROVIDER_ID)?.models ?? [];
+    assert.deepEqual(models.map((model) => model.id).sort(), [...NATIVE_MODEL_IDS].sort());
   });
 });
