@@ -10,8 +10,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { ExtensionAPI, ProviderConfig } from "@earendil-works/pi-coding-agent";
-import { piForkCapabilities } from "@earendil-works/pi-coding-agent";
+import { ModelRuntime, piForkCapabilities } from "@earendil-works/pi-coding-agent";
 import { assertKimiForkCapabilities } from "../src/fork-capabilities.ts";
+import { streamSimpleKimi } from "../src/stream.ts";
 import registerKimiCodeExtension, { kimiModelDiscoverySettled } from "../index.ts";
 
 function tempDir(name: string): string {
@@ -126,5 +127,58 @@ describe("no global api-provider mutation (WS-A item 2)", () => {
 
     assert.equal(compat.getApiProvider("anthropic-messages"), beforeAnthropic);
     assert.equal(compat.getApiProvider("openai-completions"), beforeOpenAI);
+  });
+});
+
+describe("overlay registration (native default, WS-A acceptance)", () => {
+  it("registers the overlay on kimi-coding with the canonical anthropic-messages api, nothing kimi-*", async () => {
+    const cwd = tempDir("kimi-agent-fallback-cwd");
+    const { pi, providerConfigs } = makeMinimalPi();
+
+    await withCwd(cwd, () => registerKimiCodeExtension(pi));
+    await kimiModelDiscoverySettled();
+
+    const provider = providerConfigs.get("kimi-coding");
+    assert.ok(provider, "expected an overlay registered on kimi-coding");
+    assert.equal(provider.api, "anthropic-messages");
+    assert.ok(
+      !String(provider.api).startsWith("kimi-"),
+      `unexpected custom api id: ${provider.api}`,
+    );
+    assert.equal(provider.models, undefined, "native mode registers no models (WS-B item 1)");
+    assert.equal(provider.oauth, undefined, "native mode registers no oauth (E1)");
+    assert.equal(provider.apiKey, undefined, "native mode registers no apiKey (E1)");
+  });
+});
+
+describe("session-resume model reuse (plan §10)", () => {
+  it("a persisted {provider:kimi-coding, id:k3, api:anthropic-messages} session record resolves after reload", async () => {
+    const authDir = tempDir("kimi-session-resume-auth");
+    const rt = await ModelRuntime.create({
+      modelsPath: null,
+      authPath: join(authDir, "auth.json"),
+    });
+    const registerOverlay = () =>
+      rt.registerProvider("kimi-coding", {
+        api: "anthropic-messages",
+        streamSimple: streamSimpleKimi,
+      });
+
+    registerOverlay();
+    const persistedSessionModel = { provider: "kimi-coding", id: "k3", api: "anthropic-messages" };
+    const before = rt.getModel(persistedSessionModel.provider, persistedSessionModel.id);
+    assert.ok(before, "expected the persisted session model to resolve before reload");
+    assert.equal(before.api, persistedSessionModel.api);
+
+    // A /reload retires and re-runs the extension factory, which unregisters
+    // then re-registers the overlay (existing reload discipline, unaffected
+    // by this PR — WS-F/PR4 owns the transition mechanics).
+    rt.unregisterProvider("kimi-coding");
+    registerOverlay();
+
+    const after = rt.getModel(persistedSessionModel.provider, persistedSessionModel.id);
+    assert.ok(after, "expected the persisted session model to resolve after reload");
+    assert.equal(after.api, persistedSessionModel.api);
+    assert.deepEqual(after, before);
   });
 });
