@@ -79,6 +79,12 @@ if (!skipBuild) {
 }
 
 const specs = pin.install.map((rel) => `file:${join(forkDir, rel)}`);
-run("npm", ["install", "--no-save", "--package-lock=false", "--ignore-scripts", ...specs], packageRoot);
+run(
+  "npm",
+  ["install", "--no-save", "--package-lock=false", "--ignore-scripts", ...specs],
+  packageRoot,
+);
 
-console.log(`[setup-pi-fork] done: ${pin.install.join(", ")} now resolve to the fork at ${pin.sha.slice(0, 9)}`);
+console.log(
+  `[setup-pi-fork] done: ${pin.install.join(", ")} now resolve to the fork at ${pin.sha.slice(0, 9)}`,
+);
