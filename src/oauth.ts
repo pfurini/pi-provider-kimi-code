@@ -157,6 +157,11 @@ async function lockStoredOAuthCredential(
 
 import { CLIENT_ID, PROVIDER_ID, RETRYABLE_REFRESH_STATUSES, getOAuthHost } from "./constants.ts";
 import { getCommonHeaders } from "./device.ts";
+import {
+  type KimiCliCredentialsFile,
+  getKimiCodeCredentialPath,
+  readKimiCliCredentials,
+} from "./kimi-cli-credentials.ts";
 import { type KimiOAuthCredentials, discoverKimiModelMetadata } from "./models.ts";
 
 // =============================================================================
@@ -368,40 +373,13 @@ export async function refreshAccessToken(
 // `~/.kimi-code/...`). We also keep read-only support for legacy kimi-cli
 // credentials under `$KIMI_SHARE_DIR/credentials/kimi-code.json` (defaults to
 // `~/.kimi/...`). Loading either lets users skip the device-flow dance.
+//
+// The reader itself (KimiCliCredentialsFile, getKimiCodeCredentialPath,
+// getKimiCredentialPaths, readKimiCliCredentials) now lives in
+// ./kimi-cli-credentials.ts — isolated, read-only, no writes/locks (plan PR 3
+// WS-D item 4) — and is imported above. This file still owns the write side
+// (writeKimiCodeCredentials, lockKimiCodeCredentials) until Slice 4 deletes it.
 // =============================================================================
-
-interface KimiCliCredentialsFile {
-  access_token?: string;
-  refresh_token?: string;
-  expires_at?: number; // Unix seconds (upstream convention)
-  scope?: string;
-  token_type?: string;
-  expires_in?: number;
-}
-
-function getKimiCodeCredentialPath(): string {
-  const kimiCodeHome = process.env.KIMI_CODE_HOME || join(os.homedir(), ".kimi-code");
-  return join(kimiCodeHome, "credentials", "kimi-code.json");
-}
-
-function getKimiCredentialPaths(): string[] {
-  const shareDir = process.env.KIMI_SHARE_DIR || join(os.homedir(), ".kimi");
-  return [getKimiCodeCredentialPath(), join(shareDir, "credentials", "kimi-code.json")];
-}
-
-function readKimiCliCredentials(): KimiCliCredentialsFile | null {
-  for (const path of getKimiCredentialPaths()) {
-    try {
-      if (!existsSync(path)) continue;
-      const data = JSON.parse(readFileSync(path, "utf-8")) as KimiCliCredentialsFile;
-      if (!data.access_token || !data.refresh_token) continue;
-      return data;
-    } catch {
-      continue;
-    }
-  }
-  return null;
-}
 
 function writeKimiCodeCredentials(access: string, refresh: string, expiresMs: number): void {
   const path = getKimiCodeCredentialPath();
