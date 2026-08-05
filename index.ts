@@ -23,6 +23,7 @@ import {
   type ExtensionAPI,
   type ExtensionCommandContext,
   type ExtensionFactory,
+  piForkCapabilities,
 } from "@earendil-works/pi-coding-agent";
 import { Input, SettingsList, type SettingItem, truncateToWidth } from "@earendil-works/pi-tui";
 import os from "node:os";
@@ -68,6 +69,7 @@ import {
   refreshKimiAuthToken,
   refreshKimiCodeToken,
 } from "./src/oauth.ts";
+import { assertKimiForkCapabilities } from "./src/fork-capabilities.ts";
 import { isKimiProjectConfigApproved } from "./src/project-trust.ts";
 import {
   type KimiConfigScope,
@@ -644,6 +646,7 @@ function startModelDiscovery(pi: ExtensionAPI, state: KimiRuntimeState): void {
 
 export function KimiCode(overrides?: KimiCodeConfigPatch): ExtensionFactory {
   return async (pi: ExtensionAPI) => {
+    assertKimiForkCapabilities(piForkCapabilities);
     const cwd = process.cwd();
     const config = loadKimiCodeConfig(
       { cwd, home: os.homedir(), includeProject: false },
