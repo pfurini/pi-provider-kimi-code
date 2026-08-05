@@ -15,31 +15,20 @@ export type KimiWireProtocol = "openai" | "anthropic";
 export const ENV_KIMI_CODE_PROTOCOL: KimiWireProtocol =
   process.env.KIMI_CODE_PROTOCOL === "anthropic" ? "anthropic" : "openai";
 
-export const IS_OPENAI_PROTOCOL = ENV_KIMI_CODE_PROTOCOL === "openai";
-
+// Canonical Pi wire APIs. Every model this package touches carries one of
+// these two — native Kimi models are always "anthropic-messages"; the
+// kimi-override transport is always "openai-completions". Routing keys off
+// this value alone (never a module-global protocol flag, never a custom
+// "kimi-*" id — WS-A item 1).
 export function getApiProtocol(
   protocol: KimiWireProtocol,
 ): "openai-completions" | "anthropic-messages" {
   return protocol === "openai" ? "openai-completions" : "anthropic-messages";
 }
 
-export const PROTOCOL = getApiProtocol(ENV_KIMI_CODE_PROTOCOL);
-
-export function getKimiApiType(
-  protocol: KimiWireProtocol,
-): "kimi-openai-completions" | "kimi-anthropic-messages" {
-  return protocol === "openai" ? "kimi-openai-completions" : "kimi-anthropic-messages";
-}
-
-// Use a custom api identifier so this provider never conflicts with the
-// built-in "anthropic-messages" or "openai-completions" stream handlers.
-export const KIMI_API_TYPE = getKimiApiType(ENV_KIMI_CODE_PROTOCOL);
-
 export function getDefaultBaseUrl(protocol: KimiWireProtocol): string {
   return protocol === "openai" ? "https://api.kimi.com/coding/v1" : "https://api.kimi.com/coding";
 }
-
-export const DEFAULT_BASE_URL = getDefaultBaseUrl(ENV_KIMI_CODE_PROTOCOL);
 
 export const PROVIDER_VERSION = "0.6.9";
 
@@ -62,10 +51,6 @@ export const DEFAULT_KIMI_MODEL_INPUT = ["text", "image"] as const;
 export const RETRYABLE_REFRESH_STATUSES = new Set([429, 500, 502, 503, 504]);
 
 export const PROVIDER_ID = "kimi-coding";
-
-// Owner tag for the entries this extension adds to pi-ai's global api-provider
-// registry, so they can be identified and removed as a group.
-export const KIMI_GLOBAL_FALLBACK_SOURCE_ID = "pi-provider-kimi-code-global-fallback";
 
 export function getOAuthHost(): string {
   const value =

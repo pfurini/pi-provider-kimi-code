@@ -3,11 +3,79 @@
  * slices land, the canonical-API / no-global-mutation / session-resume
  * assertions from plan §10's tests/agent-fallback.test.ts.
  */
-import { describe, it } from "node:test";
+import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
+import type { ExtensionAPI, ProviderConfig } from "@earendil-works/pi-coding-agent";
 import { piForkCapabilities } from "@earendil-works/pi-coding-agent";
 import { assertKimiForkCapabilities } from "../src/fork-capabilities.ts";
+import registerKimiCodeExtension, { kimiModelDiscoverySettled } from "../index.ts";
+
+function tempDir(name: string): string {
+  return mkdtempSync(join(tmpdir(), `${name}-`));
+}
+
+async function withCwd<T>(cwd: string, fn: () => T | Promise<T>): Promise<T> {
+  const originalCwd = process.cwd();
+  const originalHome = process.env.HOME;
+  process.chdir(cwd);
+  process.env.HOME = cwd;
+  try {
+    return await fn();
+  } finally {
+    process.chdir(originalCwd);
+    if (originalHome === undefined) delete process.env.HOME;
+    else process.env.HOME = originalHome;
+  }
+}
+
+const cleanups: Array<() => Promise<void>> = [];
+afterEach(async () => {
+  const pending = cleanups.splice(0).reverse();
+  for (const cleanup of pending) await cleanup();
+});
+
+function makeMinimalPi() {
+  const providerConfigs = new Map<string, ProviderConfig>();
+  const eventHandlers = new Map<string, Array<(event: unknown, ctx: unknown) => unknown>>();
+  const pi = {
+    registerProvider(name: string, config: ProviderConfig) {
+      providerConfigs.set(name, config);
+    },
+    registerTool() {},
+    registerCommand() {},
+    on(eventName: string, handler: (event: unknown, ctx: unknown) => unknown) {
+      const handlers = eventHandlers.get(eventName) ?? [];
+      handlers.push(handler);
+      eventHandlers.set(eventName, handlers);
+    },
+    getActiveTools() {
+      return [];
+    },
+    setActiveTools() {},
+  } as unknown as ExtensionAPI;
+  cleanups.push(async () => {
+    for (const handler of eventHandlers.get("session_shutdown") ?? []) {
+      await handler({ type: "session_shutdown", reason: "exit" }, {});
+    }
+  });
+  return { pi, providerConfigs };
+}
+
+async function loadPiAiCompat(): Promise<{
+  getApiProvider: (api: string) => unknown;
+} | null> {
+  try {
+    return (await import("@earendil-works/pi-ai/compat")) as {
+      getApiProvider: (api: string) => unknown;
+    };
+  } catch {
+    return null;
+  }
+}
 
 describe("assertKimiForkCapabilities", () => {
   it("throws an actionable error naming the fork requirement when caps is undefined", () => {
@@ -37,5 +105,26 @@ describe("installed Pi build (guards dev/CI runs against the fork)", () => {
   it("exposes piForkCapabilities containing composed-default-stream-fn", () => {
     assert.ok(piForkCapabilities, "expected piForkCapabilities to be exported by the fork build");
     assert.ok(piForkCapabilities.has("composed-default-stream-fn"));
+  });
+});
+
+describe("no global api-provider mutation (WS-A item 2)", () => {
+  it("leaves pi-ai's global compat registry untouched after loading the extension", async (t) => {
+    const compat = await loadPiAiCompat();
+    if (!compat) {
+      t.skip("pi-ai has no ./compat export in this build");
+      return;
+    }
+
+    const beforeAnthropic = compat.getApiProvider("anthropic-messages");
+    const beforeOpenAI = compat.getApiProvider("openai-completions");
+
+    const cwd = tempDir("kimi-agent-fallback-cwd");
+    const { pi } = makeMinimalPi();
+    await withCwd(cwd, () => registerKimiCodeExtension(pi));
+    await kimiModelDiscoverySettled();
+
+    assert.equal(compat.getApiProvider("anthropic-messages"), beforeAnthropic);
+    assert.equal(compat.getApiProvider("openai-completions"), beforeOpenAI);
   });
 });

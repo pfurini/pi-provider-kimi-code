@@ -1037,14 +1037,19 @@ describe("streamSimpleKimi", () => {
       protocol: "anthropic",
       uploads: DEFAULT_KIMI_CODE_CONFIG.uploads,
     });
-    const model = streamModel() as Model<Api> & { supportsThinkingType?: "only" };
+    // compat.forceAdaptiveThinking rides on the model itself post-WS-A: native
+    // Kimi models carry it from Pi's own registry (models/data/kimi-coding.json);
+    // streamSimpleKimi no longer injects it from a protocol flag.
+    const model = streamModel({ compat: { forceAdaptiveThinking: true } }) as Model<Api> & {
+      supportsThinkingType?: "only";
+    };
     model.supportsThinkingType = "only";
 
     const payload = await capturePayload(model);
 
-    // pi-ai >=0.82 + the compat.forceAdaptiveThinking flag streamSimpleKimi
-    // sets on the anthropic runtime model: enabled thinking arrives (and is
-    // kept) in the adaptive shape rather than {type:"enabled", keep}.
+    // pi-ai >=0.82 builds adaptive thinking for models carrying
+    // compat.forceAdaptiveThinking: enabled thinking arrives (and is kept) in
+    // the adaptive shape rather than {type:"enabled", keep}.
     assert.equal((payload.thinking as JsonRecord).type, "adaptive");
   });
 });

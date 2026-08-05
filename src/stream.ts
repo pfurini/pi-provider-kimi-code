@@ -58,7 +58,7 @@ import {
   type KimiResolvedModelConfig,
 } from "./config.ts";
 
-import { ENV_KIMI_CODE_PROTOCOL, PROVIDER_ID, getApiProtocol, getBaseUrl } from "./constants.ts";
+import { ENV_KIMI_CODE_PROTOCOL, PROVIDER_ID } from "./constants.ts";
 import { getKimiProviderHeaders } from "./device.ts";
 import {
   isKimiAuthErrorMessage,
@@ -252,7 +252,6 @@ export function streamSimpleKimi(
   };
   const discoveredModel = model as Model<Api> & {
     supportsThinkingType?: "only" | "no" | "both";
-    wireProtocol?: KimiCodeConfig["protocol"];
     supportEfforts?: string[];
     defaultEffort?: string;
   };
@@ -269,8 +268,13 @@ export function streamSimpleKimi(
       : undefined,
     defaultEffort: discoveredModel.defaultEffort,
   };
-  const wireProtocol = discoveredModel.wireProtocol ?? streamConfig.protocol;
-  const apiProtocol = getApiProtocol(wireProtocol);
+  // Dispatch keys off the model's own canonical `api` — never a module-global
+  // protocol flag, never a custom "kimi-*" id (WS-A item 1). Native Kimi
+  // models are always "anthropic-messages"; kimi-override models are always
+  // "openai-completions" (the single override transport). Anthropic is the
+  // else branch, matching the native default.
+  const apiProtocol: "anthropic-messages" | "openai-completions" =
+    model.api === "openai-completions" ? "openai-completions" : "anthropic-messages";
   const originalOnPayload = options?.onPayload;
   // The pi-side model id ("kimi-for-coding") is what users select via /model
   // and what gets persisted into sessions. The wire model id discovered at
@@ -299,7 +303,7 @@ export function streamSimpleKimi(
           await applyKimiPayloadMutations(nextPayload, {
             api: apiProtocol,
             upload,
-            uploadCacheScope: apiKey ? `${getBaseUrl(wireProtocol)}:${apiKey}` : undefined,
+            uploadCacheScope: apiKey ? `${model.baseUrl}:${apiKey}` : undefined,
             cacheKey,
             cacheRetention,
             reasoning: options?.reasoning,
@@ -330,40 +334,20 @@ export function streamSimpleKimi(
 
     while (true) {
       const patchedOptions = buildPatchedOptions(currentKey);
-      // Route by the module-level protocol flag, not model.api, since we
-      // register with a custom api type (kimi-openai-completions /
-      // kimi-anthropic-messages) to avoid overriding the built-in
-      // Anthropic/OpenAI stream handlers.
-      const runtimeModel = {
-        ...model,
-        api: apiProtocol,
-        baseUrl: getBaseUrl(wireProtocol),
-        // Kimi's anthropic-protocol endpoint speaks adaptive thinking and
-        // rejects/ignores the interleaved-thinking beta header; pi-ai >=0.82
-        // keys both behaviors off these compat flags (its own built-in
-        // kimi-coding models carry them in generated metadata).
-        ...(wireProtocol === "anthropic"
-          ? {
-              compat: {
-                ...(model as { compat?: Record<string, unknown> }).compat,
-                forceAdaptiveThinking: true,
-                allowEmptySignature: true,
-              },
-            }
-          : {}),
-      } as Model<Api>;
+      // model.baseUrl/compat/headers ride along unchanged: native models
+      // carry Pi's own values (including the forceAdaptiveThinking /
+      // allowEmptySignature compat flags and https://api.kimi.com/coding),
+      // and kimi-override models already carry the /coding/v1 base URL and
+      // merged compat set at registration time (src/models.ts). Neither mode
+      // needs a per-request override here.
       const upstream =
-        wireProtocol === "openai"
+        apiProtocol === "openai-completions"
           ? streamSimpleOpenAICompletions(
-              runtimeModel as Model<"openai-completions">,
+              model as Model<"openai-completions">,
               context,
               patchedOptions,
             )
-          : streamSimpleAnthropic(
-              runtimeModel as Model<"anthropic-messages">,
-              context,
-              patchedOptions,
-            );
+          : streamSimpleAnthropic(model as Model<"anthropic-messages">, context, patchedOptions);
 
       let shouldRetry = false;
       let prefixBuffer: AssistantMessageEvent[] = [];

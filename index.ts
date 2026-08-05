@@ -28,9 +28,6 @@ import {
 import { Input, SettingsList, type SettingItem, truncateToWidth } from "@earendil-works/pi-tui";
 import os from "node:os";
 
-// pi-ai <=0.79 has no "./compat"
-const piAiCompatModule = "@earendil-works/pi-ai/compat";
-
 import {
   type KimiCodeConfig,
   type KimiCodeConfigPatch,
@@ -42,13 +39,7 @@ import {
   saveProjectKimiCodeConfig,
   type KimiToolName,
 } from "./src/config.ts";
-import {
-  KIMI_GLOBAL_FALLBACK_SOURCE_ID,
-  PROVIDER_ID,
-  PROVIDER_VERSION,
-  getBaseUrl,
-  getKimiApiType,
-} from "./src/constants.ts";
+import { PROVIDER_ID, PROVIDER_VERSION, getApiProtocol, getBaseUrl } from "./src/constants.ts";
 import {
   type KimiOAuthCredentials,
   type KimiOAuthExtras,
@@ -85,7 +76,6 @@ import { buildKimiDatasourceTool } from "./src/tools/datasource.ts";
 interface KimiRuntimeState {
   cwd: string;
   config: KimiCodeConfig;
-  fallbackSourceId: string;
   modelExtras: KimiOAuthExtras;
   projectTrusted: boolean;
   overrides?: KimiCodeConfigPatch;
@@ -434,98 +424,11 @@ function buildKimiCatalogModels(state: KimiRuntimeState) {
   );
 }
 
-// Node reports a missing subpath export (pi-ai <=0.79) and a missing package
-// with these codes. All mean "this pi-ai has no compat layer", which is an
-// expected configuration rather than a failure worth reporting: the fallback
-// simply does not exist there.
-//
-// MODULE_NOT_FOUND (the CJS code, without the ERR_ prefix) covers pi's jiti
-// extension loader on old pi versions: it aliases the bare "@earendil-works/pi-ai"
-// specifier straight to dist/index.js, so the "/compat" subpath degrades into
-// the bogus file path "dist/index.js/compat" and fails legacy CJS resolution
-// instead of exports-map resolution.
-const MODULE_UNAVAILABLE_CODES = new Set([
-  "ERR_MODULE_NOT_FOUND",
-  "ERR_PACKAGE_PATH_NOT_EXPORTED",
-  "MODULE_NOT_FOUND",
-]);
-
-// Every api id this extension can hand out, not only the one for the currently
-// configured protocol: sessions persist the api id that was current when the
-// model was resolved, so a session created before a protocol switch still
-// carries the other id and would keep crashing. streamSimpleKimi routes on the
-// model's wireProtocol / the resolved runtime config and never on model.api, so
-// both ids dispatch identically.
-const KIMI_FALLBACK_APIS = [getKimiApiType("openai"), getKimiApiType("anthropic")];
-
-type PiAiApiRegistry = {
-  registerApiProvider: (
-    provider: {
-      api: string;
-      stream: typeof streamSimpleKimi;
-      streamSimple: typeof streamSimpleKimi;
-    },
-    sourceId: string,
-  ) => void;
-  unregisterApiProviders: (sourceId: string) => void;
-  getApiProvider: (api: string) => unknown;
-};
-
-async function loadPiAiApiRegistry(action: string): Promise<PiAiApiRegistry | null> {
-  try {
-    return (await import(piAiCompatModule)) as PiAiApiRegistry;
-  } catch (error: unknown) {
-    const code = (error as { code?: unknown } | undefined)?.code;
-    if (typeof code === "string" && MODULE_UNAVAILABLE_CODES.has(code)) return null;
-    console.error(
-      `[pi-provider-kimi-code] failed to ${action} the global api fallback:`,
-      error instanceof Error ? error.message : error,
-    );
-    return null;
-  }
-}
-
-let nextFallbackSourceId = 0;
-const liveFallbackSources = new Set<string>();
-
-function createKimiGlobalFallbackSourceId(): string {
-  nextFallbackSourceId += 1;
-  return `${KIMI_GLOBAL_FALLBACK_SOURCE_ID}:${nextFallbackSourceId}`;
-}
-
-async function registerKimiGlobalApiFallback(sourceId: string): Promise<void> {
-  if (!liveFallbackSources.has(sourceId)) return;
-  const registry = await loadPiAiApiRegistry("register");
-  if (!registry) return;
-  for (const api of KIMI_FALLBACK_APIS) {
-    // Never displace an entry someone else owns: this is a shared,
-    // process-wide table and the fallback only exists to fill a hole, not to
-    // win a conflict. pi-ai installs its own builtins under the same rule.
-    if (registry.getApiProvider(api)) continue;
-    registry.registerApiProvider(
-      { api, stream: streamSimpleKimi, streamSimple: streamSimpleKimi },
-      sourceId,
-    );
-  }
-}
-
-// The registry outlives each session. Remove only the entries owned by the
-// retiring runtime, then hand any holes to another live runtime.
-async function unregisterKimiGlobalApiFallback(sourceId: string): Promise<void> {
-  if (!liveFallbackSources.delete(sourceId)) return;
-  const registry = await loadPiAiApiRegistry("unregister");
-  if (!registry) return;
-  registry.unregisterApiProviders(sourceId);
-  const successor = liveFallbackSources.values().next().value;
-  if (successor) await registerKimiGlobalApiFallback(successor);
-}
-
 async function registerKimiProvider(pi: ExtensionAPI, state: KimiRuntimeState): Promise<void> {
-  await registerKimiGlobalApiFallback(state.fallbackSourceId);
   pi.registerProvider(PROVIDER_ID, {
     baseUrl: getBaseUrl(state.config.protocol),
     apiKey: "$KIMI_API_KEY",
-    api: getKimiApiType(state.config.protocol),
+    api: getApiProtocol(state.config.protocol),
     streamSimple: streamSimpleKimi,
 
     models: filterAvailableKimiModels(buildKimiCatalogModels(state), state.modelExtras),
@@ -580,7 +483,7 @@ async function registerKimiProvider(pi: ExtensionAPI, state: KimiRuntimeState): 
           return applyKimiOAuthExtrasToModel(
             existing ?? {
               ...buildKimiModelFromConfig(state.config.model, modelId),
-              api: getKimiApiType(state.config.protocol),
+              api: getApiProtocol(state.config.protocol),
               provider: PROVIDER_ID,
               baseUrl: getBaseUrl(state.config.protocol),
             },
@@ -655,19 +558,12 @@ export function KimiCode(overrides?: KimiCodeConfigPatch): ExtensionFactory {
     const state: KimiRuntimeState = {
       cwd,
       config,
-      fallbackSourceId: createKimiGlobalFallbackSourceId(),
       modelExtras: {},
       projectTrusted: false,
       overrides,
     };
     reloadEffectiveKimiRuntimeConfig(state, cwd, false);
-    liveFallbackSources.add(state.fallbackSourceId);
-    try {
-      await registerKimiProvider(pi, state);
-    } catch (error) {
-      liveFallbackSources.delete(state.fallbackSourceId);
-      throw error;
-    }
+    await registerKimiProvider(pi, state);
 
     registerConfiguredMoonshotTools(pi, state.config, { updateActiveTools: false });
 
@@ -678,10 +574,6 @@ export function KimiCode(overrides?: KimiCodeConfigPatch): ExtensionFactory {
         projectTrusted,
       });
       await registerKimiProvider(pi, state);
-    });
-
-    pi.on("session_shutdown", async () => {
-      await unregisterKimiGlobalApiFallback(state.fallbackSourceId);
     });
 
     pi.registerCommand("kimi-settings", {
