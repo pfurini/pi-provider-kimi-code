@@ -1,0 +1,6 @@
+{
+  "$comment": "Pinned Pi fork this package builds and tests against (plan D1: fork-only support). The fork self-reports the upstream version, so the pin is by SHA; scripts/setup-pi-fork.mjs resolves it. Update the sha when the fork's personal branch advances.",
+  "repo": "https://github.com/pfurini/pi.git",
+  "sha": "3a5a7cba6fb148781bea916d5126b2adbaa0bc4b",
+  "install": ["packages/ai", "packages/coding-agent", "packages/tui"]
+}
