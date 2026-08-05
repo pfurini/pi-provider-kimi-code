@@ -1,16 +1,26 @@
 /**
- * WS-Q capability-probe activation gate (D1 fork-only) and, as the sub-plan's
- * slices land, the canonical-API / no-global-mutation / session-resume
- * assertions from plan §10's tests/agent-fallback.test.ts.
+ * WS-Q capability-probe activation gate (D1 fork-only) and the four plan
+ * §10 assertions for tests/agent-fallback.test.ts: canonical APIs
+ * everywhere; bare Agent without streamFn (against the WS-P fork) gets
+ * composed behavior; no global registry mutation; session-resume model
+ * reuse.
  */
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
+import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ProviderConfig } from "@earendil-works/pi-coding-agent";
-import { ModelRuntime, piForkCapabilities } from "@earendil-works/pi-coding-agent";
+import {
+  ModelRuntime,
+  SessionManager,
+  SettingsManager,
+  createAgentSession,
+  piForkCapabilities,
+} from "@earendil-works/pi-coding-agent";
 import { assertKimiForkCapabilities } from "../src/fork-capabilities.ts";
 import { streamSimpleKimi } from "../src/stream.ts";
 import registerKimiCodeExtension, { KimiCode, kimiModelDiscoverySettled } from "../index.ts";
@@ -78,6 +88,64 @@ async function loadPiAiCompat(): Promise<{
   }
 }
 
+interface BareAgentStream {
+  result(): Promise<{ stopReason?: string }>;
+}
+
+interface BareAgentStreamFn {
+  (
+    model: Model<Api>,
+    context: { messages: unknown[] },
+    options?: Record<string, unknown>,
+  ): BareAgentStream | Promise<BareAgentStream>;
+  readonly name: string;
+}
+
+interface BareAgent {
+  streamFunction: BareAgentStreamFn;
+}
+
+// pi-agent-core (the package that owns `Agent`) is not a project dependency —
+// it only exists here to exercise the WS-P composed-default-stream-fn
+// contract (plan §10), and adding it as a devDependency would require it to
+// resolve from npm on its own, which scripts/setup-pi-fork.mjs's header
+// already flags as a hazard for the fork's other transitive packages (they
+// are not published; the fork build supplies the whole closure). Reached
+// instead by following the realpath of the node_modules/@earendil-works/
+// pi-coding-agent symlink (pi-fork.json) out to its sibling package in the
+// fork checkout, then a dynamic import with a computed specifier — the same
+// invisible-to-tsc technique src/stream.ts uses for pi-ai's versioned
+// subpath exports.
+async function loadBareAgentConstructor(): Promise<
+  new (options: Record<string, unknown>) => BareAgent
+> {
+  const codingAgentEntry = import.meta.resolve("@earendil-works/pi-coding-agent");
+  const codingAgentRealPath = realpathSync(fileURLToPath(codingAgentEntry));
+  // .../packages/coding-agent/dist/index.js -> .../packages/agent/dist/index.js
+  const packagesDir = dirname(dirname(dirname(codingAgentRealPath)));
+  const agentEntry = join(packagesDir, "agent", "dist", "index.js");
+  const agentModule = (await import(pathToFileURL(agentEntry).href)) as {
+    Agent: new (options: Record<string, unknown>) => BareAgent;
+  };
+  return agentModule.Agent;
+}
+
+function kimiOverlayModel(overrides: Partial<Model<Api>> = {}): Model<Api> {
+  return {
+    id: "k3",
+    name: "Kimi K3",
+    api: "anthropic-messages",
+    provider: "kimi-coding",
+    baseUrl: "https://example.invalid/wire",
+    reasoning: true,
+    input: ["text"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 1048576,
+    maxTokens: 131072,
+    ...overrides,
+  } as Model<Api>;
+}
+
 describe("assertKimiForkCapabilities", () => {
   it("throws an actionable error naming the fork requirement when caps is undefined", () => {
     assert.throws(
@@ -127,6 +195,85 @@ describe("no global api-provider mutation (WS-A item 2)", () => {
 
     assert.equal(compat.getApiProvider("anthropic-messages"), beforeAnthropic);
     assert.equal(compat.getApiProvider("openai-completions"), beforeOpenAI);
+  });
+});
+
+describe("bare Agent without streamFn gets composed behavior (WS-P fork, plan §10)", () => {
+  it("routes through the session-installed overlay's streamSimple and applies package middleware", async () => {
+    const cwd = tempDir("kimi-bare-agent-cwd");
+    const agentDir = tempDir("kimi-bare-agent-agentdir");
+
+    await withCwd(cwd, async () => {
+      const Agent = await loadBareAgentConstructor();
+      const modelRuntime = await ModelRuntime.create({
+        modelsPath: null,
+        authPath: join(agentDir, "auth.json"),
+      });
+      modelRuntime.registerProvider("kimi-coding", {
+        api: "anthropic-messages",
+        streamSimple: streamSimpleKimi,
+      });
+      const model = kimiOverlayModel();
+
+      const { session } = await createAgentSession({
+        cwd,
+        agentDir,
+        model,
+        modelRuntime,
+        settingsManager: SettingsManager.inMemory({}),
+        sessionManager: SessionManager.inMemory(cwd),
+      });
+      cleanups.push(async () => session.dispose());
+
+      let captured: { headers?: Headers; body?: Record<string, unknown> } | undefined;
+      const fakeFetch: typeof fetch = async (_url, init) => {
+        captured = {
+          headers: init?.headers as Headers | undefined,
+          body: init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined,
+        };
+        throw new Error("intercepted before the network boundary");
+      };
+
+      // Constructed independently of the session, with no explicit streamFn —
+      // mirrors the fork's own bareAgent() helper in
+      // packages/coding-agent/test/default-stream-fn.test.ts.
+      const agent = new Agent({});
+      assert.equal(
+        agent.streamFunction.name,
+        "composedDefaultStreamFn",
+        "expected the bare Agent to fall back to the fork's process-default stream function",
+      );
+
+      const stream = await agent.streamFunction(
+        model,
+        { messages: [] },
+        {
+          apiKey: "test-key",
+          fetch: fakeFetch,
+          sessionId: "kimi-bare-agent-probe",
+        },
+      );
+      const message = await stream.result();
+
+      assert.ok(
+        captured,
+        "expected the bare agent's request to reach the wire boundary through the overlay's streamSimple",
+      );
+      assert.equal(
+        message.stopReason,
+        "error",
+        "fakeFetch aborts before a response; streamSimpleKimi surfaces that as an error event, not a rejection",
+      );
+
+      // Device headers (src/device.ts, merged in by streamSimpleKimi via
+      // mergeKimiRequestHeaders) prove the request went through the
+      // package's own streamSimple, not pi-ai's raw compat serializer.
+      assert.equal(captured?.headers?.get("X-Msh-Platform"), "kimi_code_cli");
+
+      // prompt_cache_key injection (applyKimiPayloadMutations step 3) proves
+      // the package's payload-normalization middleware ran on this request.
+      assert.equal(captured?.body?.prompt_cache_key, "kimi-bare-agent-probe");
+    });
   });
 });
 
