@@ -1,5 +1,6 @@
 node_modules/
 *.tgz
+.pi-fork/
 .claude/
 storage/
 .doc-review/

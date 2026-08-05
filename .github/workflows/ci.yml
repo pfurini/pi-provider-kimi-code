@@ -12,16 +12,12 @@ permissions:
   pull-requests: write
 
 jobs:
-  test:
+  # Blocking leg: the pinned Pi fork build (pi-fork.json). Fork-only support (plan D1):
+  # published Pi is not part of the support matrix, and the fork self-reports the
+  # upstream version, so this leg is the only authoritative one.
+  test-fork:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        pi-version:
-          - 0.78.1
-          - 0.79.10
-          - 0.80.9
-    name: test (pi ${{ matrix.pi-version }})
+    name: test (pi fork @ pinned SHA)
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -35,12 +31,15 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Install matrix Pi packages
-        run: |
-          npm install --no-save --package-lock=false \
-            @earendil-works/pi-ai@${{ matrix.pi-version }} \
-            @earendil-works/pi-coding-agent@${{ matrix.pi-version }} \
-            @earendil-works/pi-tui@${{ matrix.pi-version }}
+      - name: Cache Pi fork build
+        id: fork-cache
+        uses: actions/cache@v4
+        with:
+          path: .pi-fork/checkout
+          key: pi-fork-${{ runner.os }}-${{ hashFiles('pi-fork.json') }}
+
+      - name: Install pinned Pi fork build
+        run: node scripts/setup-pi-fork.mjs ${{ steps.fork-cache.outputs.cache-hit == 'true' && '--no-build' || '' }}
 
       - name: Test with coverage
         id: coverage
@@ -92,7 +91,6 @@ jobs:
         run: npm run format:check
 
       - name: Package size
-        if: matrix.pi-version == '0.79.10'
         id: package
         shell: bash
         run: |
@@ -120,7 +118,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Comment coverage and package size
-        if: always() && matrix.pi-version == '0.79.10' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
         uses: actions/github-script@v9
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -137,7 +135,7 @@ jobs:
               '',
               '| Check | Result |',
               '| --- | --- |',
-              `| Tests | ${{ steps.coverage.outputs.status == '0' && 'passed' || 'failed' }} |`,
+              `| Tests (pi fork) | ${{ steps.coverage.outputs.status == '0' && 'passed' || 'failed' }} |`,
               `| Type check | ${{ steps.typecheck.outcome }} |`,
               `| Lint | ${{ steps.lint.outcome }} |`,
               `| Format | ${{ steps.format.outcome }} |`,
@@ -161,3 +159,35 @@ jobs:
       - name: Fail on check failure
         if: steps.typecheck.outcome != 'success' || steps.lint.outcome != 'success' || steps.format.outcome != 'success'
         run: exit 1
+
+  # Drift visibility only — allowed to fail. Published Pi is unsupported (plan D1);
+  # this leg exists so upstream API drift surfaces early, not to gate merges.
+  canary-npm-latest:
+    runs-on: ubuntu-latest
+    name: canary (npm latest pi, allowed to fail)
+    continue-on-error: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install latest published Pi packages
+        run: |
+          npm install --no-save --package-lock=false \
+            @earendil-works/pi-ai@latest \
+            @earendil-works/pi-coding-agent@latest \
+            @earendil-works/pi-tui@latest
+
+      - name: Test
+        run: npm test
+
+      - name: Type check
+        run: npm run check
