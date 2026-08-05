@@ -177,6 +177,54 @@ describe("loadKimiCodeConfig", () => {
   });
 });
 
+describe("provider.mode", () => {
+  it("defaults to native when no config is present", () => {
+    const cwd = tempDir("kimi-config-cwd");
+    const home = tempDir("kimi-config-home");
+
+    const loaded = loadKimiCodeConfig({ cwd, home, env: {} });
+
+    assert.equal(loaded.provider.mode, "native");
+  });
+
+  it("accepts kimi-override from home config and round-trips it", () => {
+    const cwd = tempDir("kimi-config-cwd");
+    const home = tempDir("kimi-config-home");
+    writeJson(getGlobalKimiCodeConfigPath(home), { provider: { mode: "kimi-override" } });
+
+    const loaded = loadKimiCodeConfig({ cwd, home, env: {} });
+
+    assert.equal(loaded.provider.mode, "kimi-override");
+  });
+
+  it("throws ConfigError with pointer /provider/mode on an unknown mode", () => {
+    const cwd = tempDir("kimi-config-cwd");
+    const home = tempDir("kimi-config-home");
+    writeJson(getGlobalKimiCodeConfigPath(home), { provider: { mode: "bogus" } });
+
+    assert.throws(
+      () => loadKimiCodeConfig({ cwd, home, env: {} }),
+      (error: unknown) =>
+        error instanceof ConfigError &&
+        error.pointer === "/provider/mode" &&
+        error.message.includes("native") &&
+        error.message.includes("kimi-override"),
+    );
+  });
+
+  it("is overridable via a KimiCode() patch", () => {
+    const cwd = tempDir("kimi-config-cwd");
+    const home = tempDir("kimi-config-home");
+
+    const loaded = loadKimiCodeConfig(
+      { cwd, home, env: {} },
+      { provider: { mode: "kimi-override" } },
+    );
+
+    assert.equal(loaded.provider.mode, "kimi-override");
+  });
+});
+
 describe("validateKimiCodeConfig", () => {
   it("accepts complete config and skips null generation values", () => {
     const loaded = validateKimiCodeConfig(

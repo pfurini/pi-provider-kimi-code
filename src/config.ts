@@ -42,11 +42,20 @@ export interface KimiResolvedModelConfig extends ModelConfig {
   defaultEffort?: string;
 }
 
+// "native" (default): the package registers a minimal overlay on Pi's builtin
+// kimi-coding provider (api + streamSimple only) and reuses Pi's own models,
+// auth, and base URL untouched. "kimi-override": the package snapshots the
+// native models once, clones them onto the openai-completions transport at
+// /coding/v1, and overlays server-advertised catalog fields. Never inferred
+// from `protocol` (D3) — an explicit, deliberate opt-in only.
+export type KimiCodeProviderMode = "native" | "kimi-override";
+
 export interface KimiCodeConfig {
   model: ModelConfig;
   tools: Record<KimiToolName, { enabled: boolean; default_collapsed: boolean }>;
   uploads: { thresholdBytes: number };
   protocol: "openai" | "anthropic";
+  provider: { mode: KimiCodeProviderMode };
 }
 
 export type KimiCodeConfigPatch = Partial<{
@@ -62,6 +71,7 @@ export type KimiCodeConfigPatch = Partial<{
   tools: Partial<Record<KimiToolName, Partial<{ enabled: unknown; default_collapsed: unknown }>>>;
   uploads: Partial<{ thresholdBytes: unknown }>;
   protocol: unknown;
+  provider: Partial<{ mode: unknown }>;
 }>;
 
 export interface KimiCodeConfigSources {
@@ -81,6 +91,7 @@ export interface KimiCodeConfigSources {
   tools: Record<KimiToolName, { enabled: KimiConfigSource; default_collapsed: KimiConfigSource }>;
   uploads: { thresholdBytes: KimiConfigSource };
   protocol: KimiConfigSource;
+  provider: { mode: KimiConfigSource };
 }
 
 export interface LoadKimiCodeConfigOptions {
@@ -132,6 +143,7 @@ export const DEFAULT_KIMI_CODE_CONFIG: KimiCodeConfig = {
   tools: makeDefaultTools(),
   uploads: { thresholdBytes: 1048576 },
   protocol: "openai",
+  provider: { mode: "native" },
 };
 
 let runtimeOverride: KimiCodeConfigPatch = {};
@@ -319,6 +331,19 @@ function requireProtocol(
   return fail(configPath, pointer, `expected "openai" | "anthropic", got ${JSON.stringify(raw)}`);
 }
 
+function requireProviderMode(
+  raw: unknown,
+  configPath: string,
+  pointer: string,
+): KimiCodeProviderMode {
+  if (raw === "native" || raw === "kimi-override") return raw;
+  return fail(
+    configPath,
+    pointer,
+    `expected "native" | "kimi-override", got ${JSON.stringify(raw)}`,
+  );
+}
+
 function requireInputArray(raw: unknown, configPath: string, pointer: string): KimiInputModality[] {
   const valid = new Set(["text", "image", "video"]);
   if (!Array.isArray(raw)) return fail(configPath, pointer, `expected an array, got ${typeof raw}`);
@@ -434,6 +459,13 @@ export function validateKimiCodeConfig(
       ),
     },
     protocol: requireProtocol(config.protocol, configPath, "/protocol"),
+    provider: {
+      mode: requireProviderMode(
+        requireRecord(config.provider, configPath, "/provider").mode,
+        configPath,
+        "/provider/mode",
+      ),
+    },
   };
 }
 
@@ -483,6 +515,7 @@ function buildSources(
     tools,
     uploads: { thresholdBytes: sourceForPath(layers, ["uploads", "thresholdBytes"]) },
     protocol: sourceForPath(layers, ["protocol"]),
+    provider: { mode: sourceForPath(layers, ["provider", "mode"]) },
   };
 }
 
