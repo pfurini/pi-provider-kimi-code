@@ -19,7 +19,7 @@
  *   --no-build   skip `npm ci` + `npm run build` in the fork (reuse existing dist)
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
 import process from "node:process";
 
@@ -78,12 +78,22 @@ if (!skipBuild) {
   console.log("[setup-pi-fork] --no-build: reusing the fork's existing node_modules and dist");
 }
 
-const specs = pin.install.map((rel) => `file:${join(forkDir, rel)}`);
-run(
-  "npm",
-  ["install", "--no-save", "--package-lock=false", "--ignore-scripts", ...specs],
-  packageRoot,
-);
+// Symlink the packages into node_modules directly instead of `npm install file:`:
+// npm's resolver would try to fetch the linked packages' own dependencies (e.g.
+// @earendil-works/pi-client) from the registry, where Pi does not publish them —
+// the npm tarballs bundle them instead. A plain symlink sidesteps resolution
+// entirely: Node follows the link's real path, so the fork packages' imports walk
+// up into the fork monorepo's own node_modules (populated by its npm ci) and the
+// whole Pi closure stays fork-built.
+for (const rel of pin.install) {
+  const source = join(forkDir, rel);
+  const name = JSON.parse(readFileSync(join(source, "package.json"), "utf8")).name;
+  const target = join(packageRoot, "node_modules", name);
+  rmSync(target, { recursive: true, force: true });
+  mkdirSync(join(target, ".."), { recursive: true });
+  symlinkSync(source, target, "dir");
+  console.log(`[setup-pi-fork] ${name} -> ${source}`);
+}
 
 console.log(
   `[setup-pi-fork] done: ${pin.install.join(", ")} now resolve to the fork at ${pin.sha.slice(0, 9)}`,
