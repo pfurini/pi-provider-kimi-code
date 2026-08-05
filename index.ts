@@ -41,7 +41,13 @@ import {
   saveProjectKimiCodeConfig,
   type KimiToolName,
 } from "./src/config.ts";
-import { PROVIDER_ID, PROVIDER_VERSION, getDefaultBaseUrl } from "./src/constants.ts";
+import {
+  NATIVE_KIMI_API,
+  OVERRIDE_KIMI_API,
+  PROVIDER_ID,
+  PROVIDER_VERSION,
+  getDefaultBaseUrl,
+} from "./src/constants.ts";
 import {
   type KimiOAuthExtras,
   KIMI_CODING_MODEL_ID,
@@ -404,7 +410,7 @@ function saveScopeKimiCodeConfig(
 // constructs or projects model metadata itself (WS-B item 1).
 function registerNativeKimiOverlay(pi: ExtensionAPI): void {
   pi.registerProvider(PROVIDER_ID, {
-    api: "anthropic-messages",
+    api: NATIVE_KIMI_API,
     streamSimple: streamSimpleKimi,
   });
 }
@@ -420,7 +426,7 @@ function registerNativeKimiOverlay(pi: ExtensionAPI): void {
 function registerKimiOverrideProvider(pi: ExtensionAPI, state: KimiRuntimeState): void {
   if (!state.nativeSnapshot) return;
   pi.registerProvider(PROVIDER_ID, {
-    api: "openai-completions",
+    api: OVERRIDE_KIMI_API,
     baseUrl: getDefaultBaseUrl("openai"),
     streamSimple: streamSimpleKimi,
     models: buildOverrideModels(
@@ -450,7 +456,7 @@ function captureNativeSnapshotAndAssert(ctx: ExtensionContext, state: KimiRuntim
   if (state.config.provider.mode === "kimi-override" && state.nativeSnapshot) return;
   const nativeModels = ctx.modelRegistry?.getProvider(PROVIDER_ID)?.getModels();
   if (!nativeModels) return;
-  assertNativeKimiApiMatchesOverlay(nativeModels, "anthropic-messages");
+  assertNativeKimiApiMatchesOverlay(nativeModels, NATIVE_KIMI_API);
   if (state.config.provider.mode === "kimi-override") state.nativeSnapshot = nativeModels;
 }
 

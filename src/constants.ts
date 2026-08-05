@@ -15,20 +15,18 @@ export type KimiWireProtocol = "openai" | "anthropic";
 export const ENV_KIMI_CODE_PROTOCOL: KimiWireProtocol =
   process.env.KIMI_CODE_PROTOCOL === "anthropic" ? "anthropic" : "openai";
 
-// Canonical Pi wire APIs. Every model this package touches carries one of
-// these two — native Kimi models are always "anthropic-messages"; the
-// kimi-override transport is always "openai-completions". Routing keys off
-// this value alone (never a module-global protocol flag, never a custom
-// "kimi-*" id — WS-A item 1).
-export function getApiProtocol(
-  protocol: KimiWireProtocol,
-): "openai-completions" | "anthropic-messages" {
-  return protocol === "openai" ? "openai-completions" : "anthropic-messages";
-}
-
 export function getDefaultBaseUrl(protocol: KimiWireProtocol): string {
   return protocol === "openai" ? "https://api.kimi.com/coding/v1" : "https://api.kimi.com/coding";
 }
+
+// Canonical Pi wire APIs this package registers models under — native Kimi
+// models always carry NATIVE_KIMI_API; the kimi-override transport always
+// carries OVERRIDE_KIMI_API (never a module-global protocol flag, never a
+// custom "kimi-*" id — WS-A item 1). Named here so the registration site
+// (index.ts) and the assertion/override-model site (index.ts, src/models.ts)
+// can't drift apart.
+export const NATIVE_KIMI_API = "anthropic-messages";
+export const OVERRIDE_KIMI_API = "openai-completions";
 
 export const PROVIDER_VERSION = "0.6.9";
 

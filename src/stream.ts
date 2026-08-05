@@ -58,7 +58,12 @@ import {
   type KimiResolvedModelConfig,
 } from "./config.ts";
 
-import { ENV_KIMI_CODE_PROTOCOL, PROVIDER_ID } from "./constants.ts";
+import {
+  ENV_KIMI_CODE_PROTOCOL,
+  NATIVE_KIMI_API,
+  OVERRIDE_KIMI_API,
+  PROVIDER_ID,
+} from "./constants.ts";
 import { getKimiProviderHeaders } from "./device.ts";
 import {
   isKimiAuthErrorMessage,
@@ -274,7 +279,7 @@ export function streamSimpleKimi(
   // "openai-completions" (the single override transport). Anthropic is the
   // else branch, matching the native default.
   const apiProtocol: "anthropic-messages" | "openai-completions" =
-    model.api === "openai-completions" ? "openai-completions" : "anthropic-messages";
+    model.api === OVERRIDE_KIMI_API ? OVERRIDE_KIMI_API : NATIVE_KIMI_API;
   const originalOnPayload = options?.onPayload;
   // The pi-side model id ("kimi-for-coding") is what users select via /model
   // and what gets persisted into sessions. The wire model id discovered at

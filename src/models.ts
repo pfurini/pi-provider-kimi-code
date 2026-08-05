@@ -10,7 +10,12 @@ import type {
 } from "./config.ts";
 import { DEFAULT_KIMI_CODE_CONFIG } from "./config.ts";
 
-import { type KimiWireProtocol, getBaseUrl, getDefaultBaseUrl } from "./constants.ts";
+import {
+  type KimiWireProtocol,
+  OVERRIDE_KIMI_API,
+  getBaseUrl,
+  getDefaultBaseUrl,
+} from "./constants.ts";
 import { getKimiProviderHeaders } from "./device.ts";
 
 // Startup-assertion silent-inert guard (§4.2/§4.4, §10 I10). Pi's
@@ -453,7 +458,7 @@ function cloneModelForOverride(
     defaultEffort?: string;
   } = {
     ...native,
-    api: "openai-completions",
+    api: OVERRIDE_KIMI_API,
     baseUrl: getDefaultBaseUrl("openai"),
     // Additive merge (E9): never drop native compat flags
     // (allowEmptySignature/forceAdaptiveThinking live on the anthropic
