@@ -13,7 +13,7 @@ import type { ExtensionAPI, ProviderConfig } from "@earendil-works/pi-coding-age
 import { ModelRuntime, piForkCapabilities } from "@earendil-works/pi-coding-agent";
 import { assertKimiForkCapabilities } from "../src/fork-capabilities.ts";
 import { streamSimpleKimi } from "../src/stream.ts";
-import registerKimiCodeExtension, { kimiModelDiscoverySettled } from "../index.ts";
+import registerKimiCodeExtension, { KimiCode, kimiModelDiscoverySettled } from "../index.ts";
 
 function tempDir(name: string): string {
   return mkdtempSync(join(tmpdir(), `${name}-`));
@@ -148,6 +148,33 @@ describe("overlay registration (native default, WS-A acceptance)", () => {
     assert.equal(provider.models, undefined, "native mode registers no models (WS-B item 1)");
     assert.equal(provider.oauth, undefined, "native mode registers no oauth (E1)");
     assert.equal(provider.apiKey, undefined, "native mode registers no apiKey (E1)");
+  });
+});
+
+describe("duplicate factory installation guard (WS-A item 4, E7)", () => {
+  it("throws one actionable error on a second KimiCode() install against the same ExtensionAPI handle", async () => {
+    const cwd = tempDir("kimi-duplicate-install-cwd");
+    const { pi } = makeMinimalPi();
+
+    await withCwd(cwd, () => registerKimiCodeExtension(pi));
+    await kimiModelDiscoverySettled();
+
+    await assert.rejects(
+      withCwd(cwd, () => KimiCode()(pi)),
+      (error: unknown) =>
+        error instanceof Error &&
+        error.message.includes("already installed") &&
+        error.message.includes("ExtensionAPI"),
+    );
+  });
+
+  it("keeps separate ExtensionAPI handles isolated: a duplicate on a different pi never throws", async () => {
+    const cwd = tempDir("kimi-duplicate-install-cwd");
+    const first = makeMinimalPi();
+    const second = makeMinimalPi();
+
+    await withCwd(cwd, () => KimiCode()(first.pi));
+    await assert.doesNotReject(withCwd(cwd, () => KimiCode()(second.pi)));
   });
 });
 
