@@ -10,11 +10,12 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import { NATIVE_KIMI_API, PROVIDER_ID } from "./constants.ts";
-import { streamSimpleKimi } from "./stream.ts";
+import type { KimiRuntimeState } from "./runtime-state.ts";
+import { createKimiStreamSimple } from "./stream.ts";
 
-export function registerNativeKimiOverlay(pi: ExtensionAPI): void {
+export function registerNativeKimiOverlay(pi: ExtensionAPI, state: KimiRuntimeState): void {
   pi.registerProvider(PROVIDER_ID, {
     api: NATIVE_KIMI_API,
-    streamSimple: streamSimpleKimi,
+    streamSimple: createKimiStreamSimple(state),
   });
 }

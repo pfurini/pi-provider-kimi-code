@@ -15,12 +15,7 @@ import {
   forceRefreshKimiAuth,
 } from "../src/auth.ts";
 import { buildKimiToolDeps, fetchWithAuthRetry } from "../src/tools/common.ts";
-import {
-  applyKimiPayloadMutations,
-  clearKimiUploadedFileCache,
-  type JsonRecord,
-  uploadKimiFile,
-} from "../src/payload.ts";
+import { applyKimiPayloadMutations, type JsonRecord, uploadKimiFile } from "../src/payload.ts";
 
 describe("classifyKimiResponseError", () => {
   it("classifies 401 as auth-refresh", () => {
@@ -272,7 +267,10 @@ describe("abort during upload ⇒ no cache write and no subsequent chat request"
   });
 
   it("applyKimiPayloadMutations propagates the abort — no cache write, caller never sends the request", async () => {
-    clearKimiUploadedFileCache();
+    // WS-F: the upload cache is caller-owned. Share one Map across both calls so
+    // "same cache scope" still means the second attempt sees whatever the first
+    // wrote (here: nothing, because the first aborted).
+    const uploadCache = new Map<string, string>();
     const controller = new AbortController();
     controller.abort();
     const upload = async () => {
@@ -294,6 +292,7 @@ describe("abort during upload ⇒ no cache write and no subsequent chat request"
         api: "openai-completions",
         upload,
         uploadCacheScope: "abort-test",
+        uploadCache,
         cacheRetention: "short",
         modelConfig: {
           reasoning: false,
@@ -332,6 +331,7 @@ describe("abort during upload ⇒ no cache write and no subsequent chat request"
       api: "openai-completions",
       upload: workingUpload,
       uploadCacheScope: "abort-test",
+      uploadCache,
       cacheRetention: "short",
       modelConfig: {
         reasoning: false,

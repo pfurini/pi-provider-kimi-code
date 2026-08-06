@@ -65,7 +65,7 @@ import {
   formatScopeDescription,
   parseByteSizeInput,
 } from "./src/settings-ui.ts";
-import { setStoreResolvedKimiConfig } from "./src/stream.ts";
+import { createToolSchemaCache } from "./src/schema-dedup.ts";
 import { fetchKimiUsageSnapshot, getKimiUsageToken } from "./src/usage.ts";
 import { buildMoonshotFetchTool, buildMoonshotSearchTool } from "./src/tools/moonshot.ts";
 import { buildKimiDatasourceTool } from "./src/tools/datasource.ts";
@@ -119,15 +119,12 @@ function reloadEffectiveKimiRuntimeConfig(
   state.cwd = cwd;
   state.config = config;
   state.projectTrusted = projectTrusted;
-  setStoreResolvedKimiConfig({
-    model: resolveKimiModelConfig(
-      config.model,
-      getKimiModelMetadata(state.modelExtras, KIMI_CODING_MODEL_ID),
-    ),
-    protocol: config.protocol,
-    uploads: config.uploads,
-    modelRegistry: state.modelRegistry,
-  });
+  // The stream closure reads state.resolvedModel live (WS-F), so recompute it
+  // here on every reload instead of pushing it into a module-global store.
+  state.resolvedModel = resolveKimiModelConfig(
+    config.model,
+    getKimiModelMetadata(state.modelExtras, KIMI_CODING_MODEL_ID),
+  );
   return config;
 }
 
@@ -407,7 +404,7 @@ async function registerKimiProvider(pi: ExtensionAPI, state: KimiRuntimeState): 
     registerKimiOverrideProvider(pi, state);
     return;
   }
-  registerNativeKimiOverlay(pi);
+  registerNativeKimiOverlay(pi, state);
 }
 
 // What pi throws from any `pi` method once the extension runtime behind it has
@@ -479,9 +476,12 @@ export function KimiCode(overrides?: KimiCodeConfigPatch): ExtensionFactory {
     const state: KimiRuntimeState = {
       cwd,
       config,
+      resolvedModel: { ...config.model },
       modelExtras: {},
       projectTrusted: false,
       overrides,
+      uploadCache: new Map(),
+      schemaCache: createToolSchemaCache(),
     };
     reloadEffectiveKimiRuntimeConfig(state, cwd, false);
     await registerKimiProvider(pi, state);

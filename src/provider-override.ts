@@ -7,7 +7,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { NATIVE_KIMI_API, OVERRIDE_KIMI_API, PROVIDER_ID, getDefaultBaseUrl } from "./constants.ts";
 import { assertNativeKimiApiMatchesOverlay, buildOverrideModels } from "./models.ts";
 import type { KimiRuntimeState } from "./runtime-state.ts";
-import { streamSimpleKimi } from "./stream.ts";
+import { createKimiStreamSimple } from "./stream.ts";
 
 // kimi-override mode (explicit, D3 — never inferred from `protocol`): clone
 // the cached native snapshot (R6) onto the single override transport
@@ -22,7 +22,7 @@ export function registerKimiOverrideProvider(pi: ExtensionAPI, state: KimiRuntim
   pi.registerProvider(PROVIDER_ID, {
     api: OVERRIDE_KIMI_API,
     baseUrl: getDefaultBaseUrl("openai"),
-    streamSimple: streamSimpleKimi,
+    streamSimple: createKimiStreamSimple(state),
     models: buildOverrideModels(
       state.nativeSnapshot,
       state.modelExtras,

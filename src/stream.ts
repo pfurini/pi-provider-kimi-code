@@ -54,18 +54,13 @@ const streamSimpleOpenAICompletions: KimiStreamSimple =
   piAiRuntime.lazyApi?.(() => import(openAICompletionsModule)).streamSimple!;
 import {
   KIMI_LOGIN_REQUIRED_MESSAGE,
-  type KimiAuthRegistry,
   forceRefreshKimiAuth,
   isKimiAuthErrorMessage,
   stripBearer,
 } from "./auth.ts";
-import {
-  DEFAULT_KIMI_CODE_CONFIG,
-  type KimiCodeConfig,
-  type KimiResolvedModelConfig,
-} from "./config.ts";
+import { DEFAULT_KIMI_CODE_CONFIG, type KimiResolvedModelConfig } from "./config.ts";
 
-import { ENV_KIMI_CODE_PROTOCOL, NATIVE_KIMI_API, OVERRIDE_KIMI_API } from "./constants.ts";
+import { NATIVE_KIMI_API, OVERRIDE_KIMI_API } from "./constants.ts";
 import { getKimiProviderHeaders } from "./device.ts";
 import {
   type Uploader,
@@ -74,23 +69,8 @@ import {
   resolveCacheRetention,
   uploadKimiFile,
 } from "./payload.ts";
-
-interface KimiStreamRuntimeConfig {
-  model: KimiResolvedModelConfig;
-  protocol: KimiCodeConfig["protocol"];
-  uploads: KimiCodeConfig["uploads"];
-  // Set from ctx.modelRegistry in index.ts's session_start handler (D-A,
-  // plan PR 3): the ONE extra field this PR adds to the existing
-  // process-global resolvedStore, rather than a second module global.
-  // WS-F/PR 4 replaces both with a factory-owned closure.
-  modelRegistry?: KimiAuthRegistry;
-}
-
-let resolvedStore: KimiStreamRuntimeConfig | null = null;
-
-export function setStoreResolvedKimiConfig(config: KimiStreamRuntimeConfig): void {
-  resolvedStore = config;
-}
+import type { KimiRuntimeState } from "./runtime-state.ts";
+import { createToolSchemaCache } from "./schema-dedup.ts";
 
 // =============================================================================
 // Event stream filter: suppress Kimi "(Empty response: ...)" text blocks
@@ -229,7 +209,50 @@ export function mergeKimiRequestHeaders(headers?: HeaderMap): HeaderMap {
   return { ...getKimiProviderHeaders(), ...headers };
 }
 
+// Factory-owned stream function (WS-F). The returned closure reads request
+// behavior live off `state` (resolved model, uploads, model registry, and the
+// per-factory upload/schema caches) rather than any module-global, so two
+// factories built with different config never leak into one another. Production
+// registers createKimiStreamSimple(state) as the overlay's streamSimple.
+export function createKimiStreamSimple(state: KimiRuntimeState): KimiStreamSimple {
+  return (model, context, options) => streamKimi(state, model, context, options);
+}
+
+// Stateless convenience: builds ephemeral default-config state per call. This
+// is NOT a module-global (each invocation is fully isolated) — production
+// always uses createKimiStreamSimple(state) so per-factory config/caches apply.
+// Kept for bare/direct callers and tests that only need default-config
+// behavior; the closure overrides the per-model fields (context/maxTokens/
+// input/reasoning) from the request model, so the placeholder resolved model
+// below only supplies the request-independent defaults (empty reasoning map,
+// no thinking-keep, no generation caps).
 export function streamSimpleKimi(
+  model: Model<Api>,
+  context: Context,
+  options?: SimpleStreamOptions,
+): AssistantMessageEventStream {
+  const state: KimiRuntimeState = {
+    cwd: process.cwd(),
+    config: { ...DEFAULT_KIMI_CODE_CONFIG },
+    resolvedModel: {
+      contextWindow: model.contextWindow,
+      maxTokens: model.maxTokens,
+      input: ["text"],
+      reasoning: model.reasoning,
+      reasoningMap: {},
+      thinkingKeep: null,
+      generation: {},
+    },
+    modelExtras: {},
+    projectTrusted: false,
+    uploadCache: new Map(),
+    schemaCache: createToolSchemaCache(),
+  };
+  return streamKimi(state, model, context, options);
+}
+
+function streamKimi(
+  state: KimiRuntimeState,
   model: Model<Api>,
   context: Context,
   options?: SimpleStreamOptions,
@@ -250,26 +273,13 @@ export function streamSimpleKimi(
   )?.prompt_cache_key;
   const cacheKey = (typeof cacheKeyOverride === "string" && cacheKeyOverride) || options?.sessionId;
   const cacheRetention = resolveCacheRetention(options?.cacheRetention);
-  const streamConfig = resolvedStore ?? {
-    model: {
-      contextWindow: model.contextWindow,
-      maxTokens: model.maxTokens,
-      input: ["text"],
-      reasoning: model.reasoning,
-      reasoningMap: {},
-      thinkingKeep: null,
-      generation: {},
-    },
-    protocol: ENV_KIMI_CODE_PROTOCOL,
-    uploads: DEFAULT_KIMI_CODE_CONFIG.uploads,
-  };
   const discoveredModel = model as Model<Api> & {
     supportsThinkingType?: "only" | "no" | "both";
     supportEfforts?: string[];
     defaultEffort?: string;
   };
   const modelConfig: KimiResolvedModelConfig = {
-    ...streamConfig.model,
+    ...state.resolvedModel,
     contextWindow: model.contextWindow,
     maxTokens: model.maxTokens,
     input: [...model.input],
@@ -297,7 +307,7 @@ export function streamSimpleKimi(
   // /v1/messages see the real wire id.
   const wireModelId = (model as Model<Api> & { wireModelId?: unknown }).wireModelId;
   const boundRefreshAccessToken = (token: string) =>
-    forceRefreshKimiAuth(streamConfig.modelRegistry, token, { signal: options?.signal });
+    forceRefreshKimiAuth(state.modelRegistry, token, { signal: options?.signal });
   // Shared by both the in-stream "error" event branch and the thrown-error
   // catch block below: attempt exactly one forced refresh and log the
   // WS-D item 3 outcome. Returns the new token on success, or null when the
@@ -315,7 +325,7 @@ export function streamSimpleKimi(
   const buildPatchedOptions = (token: string): SimpleStreamOptions => {
     const upload: Uploader | undefined = token
       ? (mimeType, data) =>
-          uploadKimiFile(token, mimeType, data, streamConfig.uploads.thresholdBytes, {
+          uploadKimiFile(token, mimeType, data, state.config.uploads.thresholdBytes, {
             refreshAccessToken: boundRefreshAccessToken,
             signal: options?.signal,
           })
@@ -345,6 +355,8 @@ export function streamSimpleKimi(
             api: apiProtocol,
             upload,
             uploadCacheScope: token ? `${model.baseUrl}:${token}` : undefined,
+            uploadCache: state.uploadCache,
+            schemaCache: state.schemaCache,
             cacheKey,
             cacheRetention,
             reasoning: options?.reasoning,

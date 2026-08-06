@@ -7,15 +7,24 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 
-import type { KimiCodeConfig, KimiCodeConfigPatch } from "./config.ts";
+import type { KimiCodeConfig, KimiCodeConfigPatch, KimiResolvedModelConfig } from "./config.ts";
 import type { KimiOAuthExtras } from "./models.ts";
+import type { ToolSchemaCache } from "./schema-dedup.ts";
 
 export interface KimiRuntimeState {
   cwd: string;
   config: KimiCodeConfig;
+  // The coding model's config resolved against discovered catalog extras,
+  // recomputed on every reload (reloadEffectiveKimiRuntimeConfig). The stream
+  // closure reads this live instead of the former module-global resolvedStore.
+  resolvedModel: KimiResolvedModelConfig;
   modelExtras: KimiOAuthExtras;
   projectTrusted: boolean;
   overrides?: KimiCodeConfigPatch;
+  // Factory-owned caches (WS-F): one per state so two factories never share
+  // upload results or tool-schema memoization. Created in KimiCode().
+  uploadCache: Map<string, string>;
+  schemaCache: ToolSchemaCache;
   // kimi-override mode only (R6): the native model list, snapshotted once
   // from ctx.modelRegistry BEFORE the first override registration. Reading
   // it again after registering would clone the override's own clones —

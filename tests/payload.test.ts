@@ -5,7 +5,6 @@ import { KIMI_LOGIN_REQUIRED_MESSAGE } from "../src/auth.ts";
 import { DEFAULT_KIMI_CODE_CONFIG, type KimiResolvedModelConfig } from "../src/config.ts";
 import {
   applyKimiPayloadMutations,
-  clearKimiUploadedFileCache,
   type JsonRecord,
   type KimiPayloadContext,
   resolveCacheRetention,
@@ -13,18 +12,25 @@ import {
   uploadKimiFile,
 } from "../src/payload.ts";
 import {
+  createKimiStreamSimple,
   filterEmptyResponseStream,
   mergeKimiRequestHeaders,
   resolveKimiApiKey,
-  setStoreResolvedKimiConfig,
-  streamSimpleKimi,
 } from "../src/stream.ts";
+import { createToolSchemaCache } from "../src/schema-dedup.ts";
+import type { KimiRuntimeState } from "../src/runtime-state.ts";
 
 const defaultModelConfig: KimiResolvedModelConfig = { ...DEFAULT_KIMI_CODE_CONFIG.model };
+
+// WS-F: the upload cache is now caller-owned. Share one Map across baseCtx()
+// calls in a test (reset per test) so the former module-global caching-across-
+// turns behavior still holds.
+const sharedUploadCache = new Map<string, string>();
 
 const baseCtx = (overrides: Partial<KimiPayloadContext> = {}): KimiPayloadContext => ({
   api: "anthropic-messages",
   uploadCacheScope: "test-account",
+  uploadCache: sharedUploadCache,
   cacheRetention: "short",
   modelConfig: defaultModelConfig,
   ...overrides,
@@ -32,7 +38,7 @@ const baseCtx = (overrides: Partial<KimiPayloadContext> = {}): KimiPayloadContex
 
 describe("applyKimiPayloadMutations", () => {
   beforeEach(() => {
-    clearKimiUploadedFileCache();
+    sharedUploadCache.clear();
   });
 
   it('rewrites role: "developer" to "system" so Kimi accepts the message', async () => {
@@ -985,7 +991,7 @@ async function collectAsyncIterable<T>(iterable: AsyncIterable<T>): Promise<T[]>
   return out;
 }
 
-describe("streamSimpleKimi", () => {
+describe("createKimiStreamSimple", () => {
   const streamModel = (overrides: Partial<Model<Api>> = {}): Model<Api> =>
     ({
       id: "kimi-for-coding-highspeed",
@@ -1001,9 +1007,34 @@ describe("streamSimpleKimi", () => {
       ...overrides,
     }) as Model<Api>;
 
-  const capturePayload = async (model: Model<Api>): Promise<JsonRecord> => {
+  // WS-F: request behavior is read live off a factory-owned KimiRuntimeState,
+  // not a module-global store. Each test builds its own state and stream fn.
+  const makeStreamState = (
+    partial: {
+      model?: KimiResolvedModelConfig;
+      protocol?: "openai" | "anthropic";
+      modelRegistry?: KimiRuntimeState["modelRegistry"];
+    } = {},
+  ): KimiRuntimeState => ({
+    cwd: "/tmp/kimi-test",
+    config: {
+      ...DEFAULT_KIMI_CODE_CONFIG,
+      protocol: partial.protocol ?? DEFAULT_KIMI_CODE_CONFIG.protocol,
+    },
+    resolvedModel: partial.model ?? defaultModelConfig,
+    modelExtras: {},
+    projectTrusted: false,
+    modelRegistry: partial.modelRegistry,
+    uploadCache: new Map(),
+    schemaCache: createToolSchemaCache(),
+  });
+
+  const capturePayload = async (
+    state: KimiRuntimeState,
+    model: Model<Api>,
+  ): Promise<JsonRecord> => {
     let captured: JsonRecord | undefined;
-    const stream = streamSimpleKimi(
+    const stream = createKimiStreamSimple(state)(
       model,
       { messages: [] },
       {
@@ -1021,32 +1052,30 @@ describe("streamSimpleKimi", () => {
   };
 
   it("uses the selected model's disabled reasoning capability at request time", async () => {
-    setStoreResolvedKimiConfig({
+    const state = makeStreamState({
       model: { ...defaultModelConfig, reasoning: true, supportsThinkingType: "only" },
       protocol: "anthropic",
-      uploads: DEFAULT_KIMI_CODE_CONFIG.uploads,
     });
 
-    const payload = await capturePayload(streamModel({ reasoning: false }));
+    const payload = await capturePayload(state, streamModel({ reasoning: false }));
 
     assert.equal(payload.thinking, undefined);
   });
 
   it("uses the selected model's thinking capability instead of the standard model's", async () => {
-    setStoreResolvedKimiConfig({
+    const state = makeStreamState({
       model: { ...defaultModelConfig, reasoning: false, supportsThinkingType: "no" },
       protocol: "anthropic",
-      uploads: DEFAULT_KIMI_CODE_CONFIG.uploads,
     });
     // compat.forceAdaptiveThinking rides on the model itself post-WS-A: native
     // Kimi models carry it from Pi's own registry (models/data/kimi-coding.json);
-    // streamSimpleKimi no longer injects it from a protocol flag.
+    // the stream closure no longer injects it from a protocol flag.
     const model = streamModel({ compat: { forceAdaptiveThinking: true } }) as Model<Api> & {
       supportsThinkingType?: "only";
     };
     model.supportsThinkingType = "only";
 
-    const payload = await capturePayload(model);
+    const payload = await capturePayload(state, model);
 
     // pi-ai >=0.82 builds adaptive thinking for models carrying
     // compat.forceAdaptiveThinking: enabled thinking arrives (and is kept) in
@@ -1067,11 +1096,9 @@ describe("streamSimpleKimi", () => {
         return { auth: { headers: { Authorization: `Bearer ${token}` } }, source: "OAuth" };
       },
     };
-    setStoreResolvedKimiConfig({
-      model: defaultModelConfig,
+    const state = makeStreamState({
       protocol: "anthropic",
-      uploads: DEFAULT_KIMI_CODE_CONFIG.uploads,
-      modelRegistry: registry,
+      modelRegistry: registry as unknown as KimiRuntimeState["modelRegistry"],
     });
 
     const requests: Array<{ authorization: string | null; hasApiKeyHeader: boolean }> = [];
@@ -1089,7 +1116,7 @@ describe("streamSimpleKimi", () => {
       );
     };
 
-    const stream = streamSimpleKimi(
+    const stream = createKimiStreamSimple(state)(
       streamModel(),
       { messages: [] },
       {
@@ -1118,11 +1145,9 @@ describe("streamSimpleKimi", () => {
         return { auth: { headers: { Authorization: "Bearer stale-bearer" } }, source: "OAuth" };
       },
     };
-    setStoreResolvedKimiConfig({
-      model: defaultModelConfig,
+    const state = makeStreamState({
       protocol: "anthropic",
-      uploads: DEFAULT_KIMI_CODE_CONFIG.uploads,
-      modelRegistry: registry,
+      modelRegistry: registry as unknown as KimiRuntimeState["modelRegistry"],
     });
 
     const fakeFetch: typeof fetch = async () =>
@@ -1133,7 +1158,7 @@ describe("streamSimpleKimi", () => {
         { status: 401, headers: { "content-type": "application/json" } },
       );
 
-    const stream = streamSimpleKimi(
+    const stream = createKimiStreamSimple(state)(
       streamModel(),
       { messages: [] },
       {

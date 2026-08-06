@@ -2,7 +2,22 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { optimizeToolSchemas, resetToolSchemaCache } from "../src/schema-dedup.ts";
+import {
+  createToolSchemaCache,
+  optimizeToolSchemas as optimizeToolSchemasWithCache,
+} from "../src/schema-dedup.ts";
+
+// WS-F made the memo cache instance-owned (a required-ish argument). These
+// suites were written against the former module-global, so wrap the API in a
+// test-local cache that resetToolSchemaCache() swaps out — reproducing the old
+// process-global semantics at test scope with zero call-site churn.
+let cache = createToolSchemaCache();
+function resetToolSchemaCache(): void {
+  cache = createToolSchemaCache();
+}
+function optimizeToolSchemas(tools: unknown[]): unknown[] {
+  return optimizeToolSchemasWithCache(tools, cache);
+}
 
 const KIMI_PER_TOOL_LIMIT = 15_000;
 

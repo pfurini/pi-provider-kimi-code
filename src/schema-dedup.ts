@@ -132,8 +132,20 @@ function deduplicateSchema(schema: JsonRecord): JsonRecord {
 // Public API with caching
 // ---------------------------------------------------------------------------
 
-let cachedFingerprint: string | null = null;
-let cachedTools: unknown[] | null = null;
+// Instance-owned memoized-result cache (WS-F). One per KimiRuntimeState so two
+// factories never serve each other a stale optimization. The content-hash
+// accumulator below (objectIds/symbolIds/nextOpaqueId) intentionally stays
+// module-global: it is a deterministic, content-addressed identity map, not
+// request state, so sharing it across factories only ever produces the same
+// hash for the same input — no cross-talk.
+export interface ToolSchemaCache {
+  fingerprint: string | null;
+  tools: unknown[] | null;
+}
+
+export function createToolSchemaCache(): ToolSchemaCache {
+  return { fingerprint: null, tools: null };
+}
 
 const objectIds = new WeakMap<object, number>();
 const symbolIds = new Map<symbol, number>();
@@ -226,9 +238,12 @@ function toolsFingerprint(tools: unknown[]): string {
   return hash.digest("hex");
 }
 
-export function optimizeToolSchemas(tools: unknown[]): unknown[] {
+export function optimizeToolSchemas(
+  tools: unknown[],
+  cache: ToolSchemaCache = createToolSchemaCache(),
+): unknown[] {
   const fp = toolsFingerprint(tools);
-  if (fp === cachedFingerprint && cachedTools) return cachedTools;
+  if (fp === cache.fingerprint && cache.tools) return cache.tools;
 
   let changed = false;
   const result = tools.map((tool) => {
@@ -245,12 +260,7 @@ export function optimizeToolSchemas(tools: unknown[]): unknown[] {
     return { ...tool, function: { ...fn, parameters: optimized } };
   });
 
-  cachedFingerprint = fp;
-  cachedTools = changed ? result : tools;
-  return cachedTools;
-}
-
-export function resetToolSchemaCache(): void {
-  cachedFingerprint = null;
-  cachedTools = null;
+  cache.fingerprint = fp;
+  cache.tools = changed ? result : tools;
+  return cache.tools;
 }

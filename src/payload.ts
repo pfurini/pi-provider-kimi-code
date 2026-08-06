@@ -9,7 +9,7 @@ import type { KimiResolvedModelConfig, ModelReasoningEntry } from "./config.ts";
 
 import { getBaseUrl } from "./constants.ts";
 import { getKimiProviderHeaders } from "./device.ts";
-import { optimizeToolSchemas } from "./schema-dedup.ts";
+import { type ToolSchemaCache, optimizeToolSchemas } from "./schema-dedup.ts";
 
 // =============================================================================
 // Shared types + small utilities
@@ -33,6 +33,13 @@ export interface KimiPayloadContext {
   api: "anthropic-messages" | "openai-completions";
   upload?: Uploader;
   uploadCacheScope?: string;
+  // Factory-owned upload cache (WS-F): the content-addressed ms:// map, passed
+  // in by the caller rather than held in a module global, so two factories
+  // never share upload results. Omitted → a fresh request-scoped Map (no
+  // cross-request memoization).
+  uploadCache?: Map<string, string>;
+  // Factory-owned tool-schema memo (WS-F). Omitted → a fresh per-call cache.
+  schemaCache?: ToolSchemaCache;
   cacheKey?: string;
   cacheRetention: CacheRetention;
   reasoning?: ThinkingLevel;
@@ -199,16 +206,15 @@ export async function uploadKimiFile(
 // take an Uploader rather than an apiKey so they can be unit-tested with a
 // fake uploader; all network I/O stays behind that boundary.
 //
-// Successful uploads are remembered in a module-level cache shared across
-// requests: payloads are rebuilt from session context every request, so
-// without it a conversation's images would re-upload on every turn. Keys are
-// content hashes rather than the data URLs themselves so the cache does not
-// retain every image's base64 payload in memory. Failures are not cached and
-// retry on the next request.
+// Successful uploads are remembered in the caller-supplied cache (WS-F:
+// ctx.uploadCache, owned by the factory's KimiRuntimeState) so a conversation's
+// images do not re-upload on every turn — payloads are rebuilt from session
+// context each request. Keys are content hashes rather than the data URLs
+// themselves so the cache does not retain every image's base64 payload in
+// memory. Failures are not cached and retry on the next request.
 // =============================================================================
 
 const MAX_UPLOADED_FILE_CACHE_ENTRIES = 512;
-const uploadedFileCache = new Map<string, string>();
 
 function uploadedFileCacheKey(cacheScope: string, mimeType: string, data: string): string {
   return createHash("sha256")
@@ -225,19 +231,13 @@ function rememberUploadedFile(
   cacheKey: string,
   url: string,
 ): void {
-  if (
-    uploadCache === uploadedFileCache &&
-    !uploadCache.has(cacheKey) &&
-    uploadCache.size >= MAX_UPLOADED_FILE_CACHE_ENTRIES
-  ) {
+  // Unconditional LRU cap on whatever Map the caller owns (the identity gate on
+  // the former module-global is gone — every per-factory cache is bounded).
+  if (!uploadCache.has(cacheKey) && uploadCache.size >= MAX_UPLOADED_FILE_CACHE_ENTRIES) {
     const oldest = uploadCache.keys().next().value;
     if (oldest !== undefined) uploadCache.delete(oldest);
   }
   uploadCache.set(cacheKey, url);
-}
-
-export function clearKimiUploadedFileCache(): void {
-  uploadedFileCache.clear();
 }
 
 async function transformOpenAIPayloadFiles(
@@ -497,7 +497,7 @@ export async function applyKimiPayloadMutations(
 
   // 2. File upload dispatch (protocol-specific).
   if (ctx.upload) {
-    const uploadCache = ctx.uploadCacheScope ? uploadedFileCache : new Map<string, string>();
+    const uploadCache = ctx.uploadCache ?? new Map<string, string>();
     const uploadCacheScope = ctx.uploadCacheScope ?? "request";
     if (ctx.api === "openai-completions") {
       await transformOpenAIPayloadFiles(payload, ctx.upload, uploadCache, uploadCacheScope);
@@ -510,7 +510,7 @@ export async function applyKimiPayloadMutations(
     normalizeOpenAIToolSchemas(payload);
   }
   if (Array.isArray(payload.tools)) {
-    payload.tools = optimizeToolSchemas(payload.tools);
+    payload.tools = optimizeToolSchemas(payload.tools, ctx.schemaCache);
   }
 
   // 3. prompt_cache_key injection. Respect any key already on the payload,
