@@ -58,6 +58,19 @@ export interface KimiResolvedModelConfig extends ModelConfig {
 // from `protocol` (D3) — an explicit, deliberate opt-in only.
 export type KimiCodeProviderMode = "native" | "kimi-override";
 
+// [services] (WS-G/WS-H, plan PR 7): per-service base URL and auth
+// reference for the Moonshot tools. `authRef` is always a *reference* —
+// `env:VAR` (read from process.env) or a named Pi credential resolved
+// through getProviderAuth(authRef) — never a raw secret value (I4). No
+// `apiKey`/`key` field exists on this shape; validateServicesConfig
+// actively rejects one.
+export type KimiServiceName = "search" | "fetch";
+
+export interface KimiServiceConfig {
+  baseUrl?: string;
+  authRef?: string;
+}
+
 export interface KimiCodeConfig {
   model: ModelConfig;
   tools: Record<KimiToolName, { enabled: boolean; default_collapsed: boolean }>;
@@ -66,6 +79,7 @@ export interface KimiCodeConfig {
   // the upload threshold, which then acts on the compressed bytes.
   image: { max_edge_px: number };
   provider: { mode: KimiCodeProviderMode; identityHeaders: IdentityMode };
+  services: Record<KimiServiceName, KimiServiceConfig>;
   // System-prompt addenda (WS-L, plan PR 6). Keyed by PromptAddendum.id; a
   // present key not enabled explicitly (or absent entirely) means off. Never
   // env-overridable — enablement is a deliberate, file-only opt-in.
@@ -84,6 +98,7 @@ export type KimiCodeConfigPatch = Partial<{
   uploads: Partial<{ thresholdBytes: unknown }>;
   image: Partial<{ max_edge_px: unknown }>;
   provider: Partial<{ mode: unknown; identityHeaders: unknown }>;
+  services: Partial<Record<KimiServiceName, Partial<{ baseUrl: unknown; authRef: unknown }>>>;
   prompts: Partial<Record<string, Partial<{ enabled: unknown }>>>;
 }>;
 
@@ -103,6 +118,7 @@ export interface KimiCodeConfigSources {
   uploads: { thresholdBytes: KimiConfigSource };
   image: { max_edge_px: KimiConfigSource };
   provider: { mode: KimiConfigSource; identityHeaders: KimiConfigSource };
+  services: Record<KimiServiceName, { baseUrl: KimiConfigSource; authRef: KimiConfigSource }>;
 }
 
 export interface LoadKimiCodeConfigOptions {
@@ -164,6 +180,7 @@ export const DEFAULT_KIMI_CODE_CONFIG: KimiCodeConfig = {
   uploads: { thresholdBytes: 1048576 },
   image: { max_edge_px: 2000 },
   provider: { mode: "native", identityHeaders: "native" },
+  services: { search: {}, fetch: {} },
   prompts: defaultPromptsConfig(),
 };
 
@@ -460,6 +477,13 @@ export function validateKimiCodeConfig(
       ),
     },
     provider: validateProviderConfig(config.provider, configPath, "/provider"),
+    // Migration: a config predating `services` (or one that omits it)
+    // defaults to both services empty (no baseUrl/authRef override).
+    services: validateServicesConfig(
+      config.services ?? { search: {}, fetch: {} },
+      configPath,
+      "/services",
+    ),
     // Migration: a config predating `prompts` (or one that omits it) defaults
     // to all-off, mirroring the provider.identityHeaders precedent above.
     // Unknown addendum ids are accepted and preserved (forward-compat) —
@@ -471,6 +495,65 @@ export function validateKimiCodeConfig(
       "/prompts",
     ),
   };
+}
+
+const KIMI_SERVICE_NAMES = ["search", "fetch"] as const satisfies readonly KimiServiceName[];
+
+function requireOptionalNonEmptyString(
+  raw: unknown,
+  configPath: string,
+  pointer: string,
+): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw === "string" && raw.length > 0) return raw;
+  return fail(configPath, pointer, `expected a non-empty string, got ${JSON.stringify(raw)}`);
+}
+
+function validateServicesConfig(
+  raw: unknown,
+  configPath: string,
+  pointer: string,
+): KimiCodeConfig["services"] {
+  const services = requireRecord(raw, configPath, pointer);
+  const result = {} as KimiCodeConfig["services"];
+  for (const name of KIMI_SERVICE_NAMES) {
+    const entryPointer = `${pointer}/${name}`;
+    const service = requireRecord(services[name] ?? {}, configPath, entryPointer);
+    // I4: raw service API keys must never be persisted — a `apiKey`/`key`
+    // field is rejected outright, naming `authRef` (env:VAR or a named Pi
+    // credential) as the only supported way to point at a credential.
+    if (Object.hasOwn(service, "apiKey")) {
+      fail(
+        configPath,
+        `${entryPointer}/apiKey`,
+        "raw service API keys are not supported; use `authRef` " +
+          '("env:VAR" or a named Pi credential) instead',
+      );
+    }
+    if (Object.hasOwn(service, "key")) {
+      fail(
+        configPath,
+        `${entryPointer}/key`,
+        "raw service API keys are not supported; use `authRef` " +
+          '("env:VAR" or a named Pi credential) instead',
+      );
+    }
+    const entry: KimiServiceConfig = {};
+    const baseUrl = requireOptionalNonEmptyString(
+      service.baseUrl,
+      configPath,
+      `${entryPointer}/baseUrl`,
+    );
+    if (baseUrl !== undefined) entry.baseUrl = baseUrl;
+    const authRef = requireOptionalNonEmptyString(
+      service.authRef,
+      configPath,
+      `${entryPointer}/authRef`,
+    );
+    if (authRef !== undefined) entry.authRef = authRef;
+    result[name] = entry;
+  }
+  return result;
 }
 
 function validatePromptsConfig(
@@ -554,6 +637,16 @@ function buildSources(
     provider: {
       mode: sourceForPath(layers, ["provider", "mode"]),
       identityHeaders: sourceForPath(layers, ["provider", "identityHeaders"]),
+    },
+    services: {
+      search: {
+        baseUrl: sourceForPath(layers, ["services", "search", "baseUrl"]),
+        authRef: sourceForPath(layers, ["services", "search", "authRef"]),
+      },
+      fetch: {
+        baseUrl: sourceForPath(layers, ["services", "fetch", "baseUrl"]),
+        authRef: sourceForPath(layers, ["services", "fetch", "authRef"]),
+      },
     },
   };
 }

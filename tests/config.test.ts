@@ -468,3 +468,115 @@ describe("layer config file helpers", () => {
     assert.deepEqual(loadProjectKimiCodeConfig(cwd), next);
   });
 });
+
+describe("services config (WS-G/WS-H, plan PR 7)", () => {
+  it("defaults to both services empty", () => {
+    const cwd = tempDir("kimi-config-cwd");
+    const home = tempDir("kimi-config-home");
+
+    const loaded = loadKimiCodeConfig({ cwd, home, env: {} });
+
+    assert.deepEqual(loaded.services, { search: {}, fetch: {} });
+    assert.deepEqual(DEFAULT_KIMI_CODE_CONFIG.services, { search: {}, fetch: {} });
+  });
+
+  it("round-trips baseUrl and authRef from a home config", () => {
+    const cwd = tempDir("kimi-config-cwd");
+    const home = tempDir("kimi-config-home");
+    writeJson(getGlobalKimiCodeConfigPath(home), {
+      services: {
+        search: { baseUrl: "https://x/", authRef: "env:MY_KEY" },
+        fetch: { authRef: "other-provider" },
+      },
+    });
+
+    const loaded = loadKimiCodeConfig({ cwd, home, env: {} });
+
+    assert.deepEqual(loaded.services.search, { baseUrl: "https://x/", authRef: "env:MY_KEY" });
+    assert.deepEqual(loaded.services.fetch, { authRef: "other-provider" });
+  });
+
+  it("reports effective field sources for services", () => {
+    const cwd = tempDir("kimi-config-cwd");
+    const home = tempDir("kimi-config-home");
+    writeJson(getGlobalKimiCodeConfigPath(home), {
+      services: { search: { baseUrl: "https://x/" } },
+    });
+    writeJson(getProjectKimiCodeConfigPath(cwd), {
+      services: { fetch: { authRef: "env:F" } },
+    });
+
+    const sources = loadKimiCodeConfigSources({ cwd, home, env: {} });
+
+    assert.equal(sources.services.search.baseUrl, "home");
+    assert.equal(sources.services.search.authRef, "default");
+    assert.equal(sources.services.fetch.authRef, "project");
+    assert.equal(sources.services.fetch.baseUrl, "default");
+  });
+
+  it("throws ConfigError with pointer /services/search/baseUrl on a non-string baseUrl", () => {
+    const cwd = tempDir("kimi-config-cwd");
+    const home = tempDir("kimi-config-home");
+    writeJson(getGlobalKimiCodeConfigPath(home), { services: { search: { baseUrl: 5 } } });
+
+    assert.throws(
+      () => loadKimiCodeConfig({ cwd, home, env: {} }),
+      (error: unknown) =>
+        error instanceof ConfigError && error.pointer === "/services/search/baseUrl",
+    );
+  });
+
+  it("throws ConfigError with pointer /services/fetch/authRef on a non-string authRef", () => {
+    const cwd = tempDir("kimi-config-cwd");
+    const home = tempDir("kimi-config-home");
+    writeJson(getGlobalKimiCodeConfigPath(home), { services: { fetch: { authRef: true } } });
+
+    assert.throws(
+      () => loadKimiCodeConfig({ cwd, home, env: {} }),
+      (error: unknown) =>
+        error instanceof ConfigError && error.pointer === "/services/fetch/authRef",
+    );
+  });
+
+  it("I4 guard: rejects a raw apiKey field, naming authRef in the error", () => {
+    const cwd = tempDir("kimi-config-cwd");
+    const home = tempDir("kimi-config-home");
+    writeJson(getGlobalKimiCodeConfigPath(home), {
+      services: { search: { apiKey: "sk-should-not-be-here" } },
+    });
+
+    assert.throws(
+      () => loadKimiCodeConfig({ cwd, home, env: {} }),
+      (error: unknown) =>
+        error instanceof ConfigError &&
+        error.pointer === "/services/search/apiKey" &&
+        error.message.includes("authRef"),
+    );
+  });
+
+  it("I4 guard: rejects a raw key field too, naming authRef in the error", () => {
+    const cwd = tempDir("kimi-config-cwd");
+    const home = tempDir("kimi-config-home");
+    writeJson(getGlobalKimiCodeConfigPath(home), {
+      services: { fetch: { key: "sk-should-not-be-here" } },
+    });
+
+    assert.throws(
+      () => loadKimiCodeConfig({ cwd, home, env: {} }),
+      (error: unknown) =>
+        error instanceof ConfigError &&
+        error.pointer === "/services/fetch/key" &&
+        error.message.includes("authRef"),
+    );
+  });
+
+  it("migration-tolerant: a config predating `services` still loads with empty defaults", () => {
+    const cwd = tempDir("kimi-config-cwd");
+    const home = tempDir("kimi-config-home");
+    writeJson(getGlobalKimiCodeConfigPath(home), { uploads: { thresholdBytes: 2048 } });
+
+    const loaded = loadKimiCodeConfig({ cwd, home, env: {} });
+
+    assert.deepEqual(loaded.services, { search: {}, fetch: {} });
+  });
+});

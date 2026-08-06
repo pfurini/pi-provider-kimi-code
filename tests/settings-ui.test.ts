@@ -57,6 +57,10 @@ function sources(overrides: Partial<KimiCodeConfigSources> = {}): KimiCodeConfig
     uploads: { thresholdBytes: "runtime" },
     image: { max_edge_px: "default" },
     provider: { mode: "default", identityHeaders: "default" },
+    services: {
+      search: { baseUrl: "default", authRef: "default" },
+      fetch: { baseUrl: "default", authRef: "default" },
+    },
     ...overrides,
   };
 }
