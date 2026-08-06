@@ -60,12 +60,19 @@ function buildNormalizeCtx(
 // event.model.provider (the REQUEST's model, never ctx.model) so it fires for a
 // bare Agent / subagent streaming a Kimi model through another session's
 // pipeline, and stays inert for non-Kimi models (B3). Registered once per
-// factory (mode-independent, provider-scoped).
+// factory (mode-independent, provider-scoped). Replacement contract (WS-E
+// "return a new payload"): the handler returns a fresh payload and never mutates
+// the caller's object.
 export function registerKimiProviderHooks(pi: ExtensionAPI, state: KimiRuntimeState): void {
   pi.on("before_provider_request", (event: BeforeProviderRequestEvent) => {
     if (event.model.provider !== PROVIDER_ID) return undefined;
     if (!isRecord(event.payload)) return undefined;
-    return normalizeKimiPayload(event.payload as JsonRecord, buildNormalizeCtx(state, event.model));
+    // Deep-clone before normalizing: normalizeKimiPayload mutates in place and
+    // some nested normalizers reach into message/tool objects, so a shallow copy
+    // would leak nested mutation back into the runner's input. The fork threads
+    // this return into currentPayload; the caller's payload stays untouched.
+    const draft = structuredClone(event.payload) as JsonRecord;
+    return normalizeKimiPayload(draft, buildNormalizeCtx(state, event.model));
   });
 
   // before_provider_headers: apply the mode's chat identity to the request

@@ -116,15 +116,25 @@ async function runRequestChain(
 }
 
 describe("before_provider_request hook (WS-E)", () => {
-  it("normalizes the payload when event.model.provider is kimi-coding", () => {
+  it("returns a new normalized payload without mutating the caller's (WS-E §10: replacement not mutation)", () => {
     const handler = captureRequestHook(makeState());
     const payload: JsonRecord = {
       messages: [
         { role: "developer", content: "rules" },
+        // An assistant tool-call turn with empty content: normalizeKimiPayload's
+        // normalizeOpenAIAssistantToolCalls deletes the empty content on a nested
+        // message object. Including it pins that the hook deep-clones — a shallow
+        // copy would let that nested deletion reach the caller's message.
+        {
+          role: "assistant",
+          content: "",
+          tool_calls: [{ id: "c1", type: "function", function: { name: "x", arguments: "{}" } }],
+        },
         { role: "user", content: "hi" },
       ],
       max_tokens: 4096,
     };
+    const before = structuredClone(payload);
 
     const result = handler({
       type: "before_provider_request",
@@ -136,9 +146,11 @@ describe("before_provider_request hook (WS-E)", () => {
     assert.equal((result.messages as JsonRecord[])[0]?.role, "system");
     assert.equal(result.max_completion_tokens, 4096);
     assert.equal("max_tokens" in result, false);
-    // Replacement contract: the handler returns the normalized payload the
-    // runner assigns to currentPayload (same reference, mutated in place).
-    assert.strictEqual(result, payload);
+    // Replacement, not mutation: the effect rides on the returned object (which
+    // the runner assigns to currentPayload) and the caller's payload is left
+    // byte-identical (WS-E "return a new payload").
+    assert.notStrictEqual(result, payload);
+    assert.deepEqual(payload, before, "the hook must not mutate the caller's payload");
   });
 
   it("leaves a non-Kimi request byte-identical and returns undefined (B3 scoping)", () => {
@@ -186,13 +198,13 @@ describe("before_provider_request hook (WS-E)", () => {
   it("threads through a second extension in chain order (WS-E §10: ordering with a second extension)", async () => {
     const kimi = captureRequestHook(makeState());
     // A foreign, provider-agnostic extension's before_provider_request handler:
-    // records the payload it received and returns its own replacement carrying a
-    // marker. Recording what it saw proves the runner threaded the prior
-    // handler's output into it, not merely that both effects landed on the
-    // original input.
-    let seenByExt2: JsonRecord | undefined;
+    // records the payload it received (in a holder to sidestep control-flow
+    // narrowing) and returns its own replacement carrying a marker. Recording
+    // what it saw proves the runner threaded the prior handler's output into it,
+    // not merely that both effects landed on the original input.
+    const captured: { ext2?: JsonRecord } = {};
     const ext2 = (event: BeforeProviderRequestEvent): JsonRecord => {
-      seenByExt2 = event.payload as JsonRecord;
+      captured.ext2 = event.payload as JsonRecord;
       return { ...(event.payload as JsonRecord), marker_from_ext2: "present" };
     };
     const makePayload = (): JsonRecord => ({
@@ -205,10 +217,11 @@ describe("before_provider_request hook (WS-E)", () => {
     const m = model({ api: "openai-completions" });
 
     // Kimi first: the second extension must observe the already-normalized payload.
-    seenByExt2 = undefined;
     const kimiFirst = await runRequestChain([kimi, ext2], m, makePayload());
-    assert.equal(seenByExt2?.max_completion_tokens, 4096, "ext2 must see Kimi's normalized output");
-    assert.equal((seenByExt2?.messages as JsonRecord[])[0]?.role, "system");
+    const ext2Saw = captured.ext2 as JsonRecord;
+    assert.ok(ext2Saw, "the second extension must run after the Kimi hook");
+    assert.equal(ext2Saw.max_completion_tokens, 4096, "ext2 must see Kimi's normalized output");
+    assert.equal((ext2Saw.messages as JsonRecord[])[0]?.role, "system");
     assert.equal(
       kimiFirst.marker_from_ext2,
       "present",
@@ -218,7 +231,6 @@ describe("before_provider_request hook (WS-E)", () => {
 
     // Ext2 first: the Kimi hook normalizes the prior extension's output and the
     // foreign marker survives the normalization.
-    seenByExt2 = undefined;
     const ext2First = await runRequestChain([ext2, kimi], m, makePayload());
     assert.equal((ext2First.messages as JsonRecord[])[0]?.role, "system");
     assert.equal(ext2First.max_completion_tokens, 4096);
