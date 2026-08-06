@@ -57,11 +57,11 @@ import {
   KIMI_CODING_MODEL_ID,
   assertNativeKimiApiMatchesOverlay,
   buildOverrideModels,
-  discoverKimiModelMetadata,
   getKimiModelMetadata,
   hasKimiModelMetadata,
   resolveKimiModelConfig,
 } from "./src/models.ts";
+import { discoverKimiModelMetadata } from "./src/catalog.ts";
 import { assertKimiForkCapabilities } from "./src/fork-capabilities.ts";
 import { isKimiProjectConfigApproved } from "./src/project-trust.ts";
 import {

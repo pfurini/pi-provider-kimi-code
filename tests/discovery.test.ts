@@ -6,10 +6,9 @@ import {
   applyKimiOAuthExtrasToModel,
   buildKimiModelFromConfig,
   buildKimiThinkingLevelMap,
-  discoverKimiModelMetadata,
-  isOfficialKimiModelsUrl,
   resolveKimiModelConfig,
 } from "../src/models.ts";
+import { discoverKimiModelMetadata, isOfficialKimiModelsUrl } from "../src/catalog.ts";
 import { isKimiAuthErrorMessage } from "../src/auth.ts";
 import type { Api, Model } from "@earendil-works/pi-ai";
 

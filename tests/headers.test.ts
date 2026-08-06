@@ -10,7 +10,7 @@ import {
   getKimiProviderHeaders,
   getOsVersion,
 } from "../src/device.ts";
-import { buildModelsUrl } from "../src/models.ts";
+import { buildModelsUrl } from "../src/catalog.ts";
 
 // The device model has to keep matching what the retired `sw_vers` call
 // produced: it is part of the identity Kimi Code sends upstream.
