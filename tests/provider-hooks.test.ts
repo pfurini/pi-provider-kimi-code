@@ -93,6 +93,28 @@ async function collect<T>(iterable: AsyncIterable<T>): Promise<T[]> {
   return out;
 }
 
+// Faithful emulation of the fork runner's before_provider_request chain
+// (packages/coding-agent/src/core/extensions/runner.ts emitBeforeProviderRequest):
+// handlers run in extension order and each handler's non-undefined return
+// replaces currentPayload for the next handler. Async to mirror the runner's
+// awaited dispatch.
+async function runRequestChain(
+  handlers: Array<(event: BeforeProviderRequestEvent) => unknown>,
+  m: Model<Api>,
+  initial: JsonRecord,
+): Promise<JsonRecord> {
+  let currentPayload: unknown = initial;
+  for (const handler of handlers) {
+    const result = await handler({
+      type: "before_provider_request",
+      model: m,
+      payload: currentPayload as JsonRecord,
+    });
+    if (result !== undefined) currentPayload = result;
+  }
+  return currentPayload as JsonRecord;
+}
+
 describe("before_provider_request hook (WS-E)", () => {
   it("normalizes the payload when event.model.provider is kimi-coding", () => {
     const handler = captureRequestHook(makeState());
@@ -159,6 +181,52 @@ describe("before_provider_request hook (WS-E)", () => {
     assert.equal(twice.tool_choice, "auto");
     assert.equal(twice.foo, "bar");
     assert.equal("extra_body" in twice, false);
+  });
+
+  it("threads through a second extension in chain order (WS-E §10: ordering with a second extension)", async () => {
+    const kimi = captureRequestHook(makeState());
+    // A foreign, provider-agnostic extension's before_provider_request handler:
+    // records the payload it received and returns its own replacement carrying a
+    // marker. Recording what it saw proves the runner threaded the prior
+    // handler's output into it, not merely that both effects landed on the
+    // original input.
+    let seenByExt2: JsonRecord | undefined;
+    const ext2 = (event: BeforeProviderRequestEvent): JsonRecord => {
+      seenByExt2 = event.payload as JsonRecord;
+      return { ...(event.payload as JsonRecord), marker_from_ext2: "present" };
+    };
+    const makePayload = (): JsonRecord => ({
+      messages: [
+        { role: "developer", content: "rules" },
+        { role: "user", content: "hi" },
+      ],
+      max_tokens: 4096,
+    });
+    const m = model({ api: "openai-completions" });
+
+    // Kimi first: the second extension must observe the already-normalized payload.
+    seenByExt2 = undefined;
+    const kimiFirst = await runRequestChain([kimi, ext2], m, makePayload());
+    assert.equal(seenByExt2?.max_completion_tokens, 4096, "ext2 must see Kimi's normalized output");
+    assert.equal((seenByExt2?.messages as JsonRecord[])[0]?.role, "system");
+    assert.equal(
+      kimiFirst.marker_from_ext2,
+      "present",
+      "the Kimi hook must compose with a later extension's field",
+    );
+    assert.equal(kimiFirst.max_completion_tokens, 4096);
+
+    // Ext2 first: the Kimi hook normalizes the prior extension's output and the
+    // foreign marker survives the normalization.
+    seenByExt2 = undefined;
+    const ext2First = await runRequestChain([ext2, kimi], m, makePayload());
+    assert.equal((ext2First.messages as JsonRecord[])[0]?.role, "system");
+    assert.equal(ext2First.max_completion_tokens, 4096);
+    assert.equal(
+      ext2First.marker_from_ext2,
+      "present",
+      "Kimi normalization must preserve a prior extension's field",
+    );
   });
 
   it("overlay applies normalizeKimiPayload fail-closed even when the caller's onPayload throws (B4)", async () => {
