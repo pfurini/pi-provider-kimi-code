@@ -206,6 +206,21 @@ export function resolveKimiApiKey(apiKey: string | undefined): string {
 // shapes; defined locally because ProviderHeaders is not exported on old pi.
 type HeaderMap = Record<string, string | null>;
 
+// pi-ai's ProviderResponse.headers is a plain Record; fetch Headers lowercases
+// keys but an SDK-copied record may not. Read case-insensitively.
+function readHeaderCaseInsensitive(
+  headers: Record<string, string>,
+  name: string,
+): string | undefined {
+  const direct = headers[name];
+  if (direct !== undefined) return direct;
+  const lower = name.toLowerCase();
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === lower) return headers[key];
+  }
+  return undefined;
+}
+
 // Resolve the request's model config: the factory's resolved coding-model
 // config overlaid with the per-request model's own fields (context/max/input/
 // reasoning) and any discovered thinking capabilities riding on the model
@@ -325,6 +340,7 @@ function streamKimi(
   const apiProtocol: "anthropic-messages" | "openai-completions" =
     model.api === OVERRIDE_KIMI_API ? OVERRIDE_KIMI_API : NATIVE_KIMI_API;
   const originalOnPayload = options?.onPayload;
+  const originalOnResponse = options?.onResponse;
   // The pi-side model id ("kimi-for-coding") is what users select via /model
   // and what gets persisted into sessions. A discovered wire model id (e.g. a
   // versioned alias the server exposes) may ride on the model object
@@ -419,6 +435,16 @@ function streamKimi(
         }
 
         return nextPayload;
+      },
+      onResponse: async (response, modelData) => {
+        // Capture the server troubleshooting id off the real streaming path
+        // (R3). headersToRecord lowercases keys (fetch Headers.entries()), but a
+        // case-insensitive read costs nothing and survives an SDK that preserves
+        // casing. Capture first, then chain so a throwing caller handler cannot
+        // drop the id.
+        const traceId = readHeaderCaseInsensitive(response.headers, "x-trace-id");
+        if (traceId) state.lastTraceId = traceId;
+        if (originalOnResponse) await originalOnResponse(response, modelData);
       },
     };
   };

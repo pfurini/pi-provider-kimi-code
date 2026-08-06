@@ -40,4 +40,9 @@ export interface KimiRuntimeState {
   // route through the fork's composed default stream function, WS-P). The
   // sole entry point for every auth-consuming call in this file.
   modelRegistry?: ModelRegistry;
+  // Last `x-trace-id` response header captured off the streaming path (R3),
+  // for surfacing in settings-ui/error troubleshooting (the surface lands in a
+  // later WS-I PR; the capture lives here). Last-write-wins: a 401→refresh→retry
+  // rebuilds the onResponse binding, so this holds the most recent attempt's id.
+  lastTraceId?: string;
 }
