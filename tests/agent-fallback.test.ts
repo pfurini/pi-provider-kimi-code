@@ -249,7 +249,9 @@ describe("bare Agent without streamFn gets composed behavior (WS-P fork, plan §
 
       const stream = await agent.streamFunction(
         model,
-        { messages: [] },
+        // Seed an unconfigured temperature; the package middleware's step 6
+        // deletes it, which is the normalization witness below.
+        { messages: [], temperature: 0.7 } as unknown as { messages: unknown[] },
         {
           apiKey: "test-key",
           fetch: fakeFetch,
@@ -268,13 +270,13 @@ describe("bare Agent without streamFn gets composed behavior (WS-P fork, plan §
         "fakeFetch aborts before a response; streamSimpleKimi surfaces that as an error event, not a rejection",
       );
 
-      // prompt_cache_key injection (normalizeKimiPayload step 3) proves the
-      // request went through the package's own streamSimple middleware, not
-      // pi-ai's raw compat serializer. (Identity headers are no longer a proof
-      // here: streamSimpleKimi's ephemeral default state resolves to the native
-      // identity mode, which injects no X-Msh-* on the chat class by design —
-      // D5. The kimi-code-compatible set is asserted in headers.test.ts.)
-      assert.equal(captured?.body?.prompt_cache_key, "kimi-bare-agent-probe");
+      // The dropped temperature (normalizeKimiPayload step 6) proves the request
+      // went through the package's own streamSimple middleware, not pi-ai's raw
+      // compat serializer. (prompt_cache_key is no longer auto-injected from
+      // sessionId — C3.2 — so it cannot be the witness; identity headers are not
+      // a proof either since the ephemeral default state resolves to the native
+      // identity mode, D5 — see headers.test.ts.)
+      assert.equal(captured?.body?.temperature, undefined);
     });
   });
 });

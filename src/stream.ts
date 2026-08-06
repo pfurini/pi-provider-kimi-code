@@ -305,10 +305,16 @@ function streamKimi(
   const isBearerMode = !initialApiKey;
   const initialKey = initialApiKey || stripBearer(options?.headers?.Authorization) || "";
 
+  // No auto-injection of prompt_cache_key by default (§4.4 cache row; C3.2):
+  // only an explicit options.prompt_cache_key override seeds it. sessionId no
+  // longer feeds the cache key — Pi's native cache-control stays authoritative.
   const cacheKeyOverride = (
     options as (SimpleStreamOptions & { prompt_cache_key?: unknown }) | undefined
   )?.prompt_cache_key;
-  const cacheKey = (typeof cacheKeyOverride === "string" && cacheKeyOverride) || options?.sessionId;
+  const cacheKey =
+    typeof cacheKeyOverride === "string" && cacheKeyOverride.length > 0
+      ? cacheKeyOverride
+      : undefined;
   const cacheRetention = resolveCacheRetention(options?.cacheRetention);
   const modelConfig = buildKimiRequestModelConfig(state.resolvedModel, model);
   // Dispatch keys off the model's own canonical `api` — never a module-global

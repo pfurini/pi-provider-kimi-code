@@ -24,6 +24,10 @@ import { buildKimiRequestModelConfig, createKimiStreamSimple } from "../src/stre
 import { registerKimiProviderHooks } from "../src/companion.ts";
 import type { KimiRuntimeState } from "../src/runtime-state.ts";
 
+// The overlay's stream context param (Message[] carries a required timestamp
+// the wire tests here don't care about); cast test payloads through this.
+type StreamContext = Parameters<ReturnType<typeof createKimiStreamSimple>>[1];
+
 function makeState(overrides: Partial<KimiRuntimeState> = {}): KimiRuntimeState {
   return {
     cwd: "/tmp/kimi-hooks",
@@ -246,7 +250,9 @@ describe("before_provider_request hook (WS-E)", () => {
     let captured: JsonRecord | undefined;
     const stream = createKimiStreamSimple(state)(
       model({ api: "anthropic-messages" }),
-      { messages: [] },
+      // Seed an unconfigured temperature; the overlay's step 6 deletes it. Its
+      // absence in the captured payload is the normalization witness.
+      { messages: [], temperature: 0.7 } as unknown as StreamContext,
       {
         apiKey: "test-key",
         sessionId: "sess-b4",
@@ -259,9 +265,47 @@ describe("before_provider_request hook (WS-E)", () => {
     await collect(stream);
 
     assert.ok(captured, "the overlay must normalize before the caller's onPayload runs");
-    // prompt_cache_key injection (step 3) proves normalization already happened
-    // at the overlay before the caller's throwing onPayload ran.
-    assert.equal(captured?.prompt_cache_key, "sess-b4");
+    // Temperature dropped proves normalizeKimiPayload already ran at the overlay
+    // before the caller's throwing onPayload. (prompt_cache_key is no longer
+    // auto-injected — C3.2 — so it cannot serve as the witness anymore.)
+    assert.equal(captured?.temperature, undefined);
+  });
+
+  it("does not auto-inject prompt_cache_key from sessionId, but honors an explicit override (C3.2)", async () => {
+    const state = makeState();
+
+    let fromSession: JsonRecord | undefined;
+    await collect(
+      createKimiStreamSimple(state)(
+        model({ api: "openai-completions" }),
+        { messages: [{ role: "user", content: "hi" }] } as unknown as StreamContext,
+        {
+          apiKey: "test-key",
+          sessionId: "sess-only",
+          onPayload: (payload) => {
+            fromSession = payload as JsonRecord;
+          },
+        },
+      ),
+    );
+    assert.equal(fromSession?.prompt_cache_key, undefined);
+
+    let fromOverride: JsonRecord | undefined;
+    await collect(
+      createKimiStreamSimple(state)(
+        model({ api: "openai-completions" }),
+        { messages: [{ role: "user", content: "hi" }] } as unknown as StreamContext,
+        {
+          apiKey: "test-key",
+          sessionId: "sess-only",
+          prompt_cache_key: "explicit-key",
+          onPayload: (payload) => {
+            fromOverride = payload as JsonRecord;
+          },
+        } as Parameters<ReturnType<typeof createKimiStreamSimple>>[2],
+      ),
+    );
+    assert.equal(fromOverride?.prompt_cache_key, "explicit-key");
   });
 
   it("the overlay's fail-closed second pass restores the effort a reasoning-less hook clobbered (only-thinking model)", async () => {
