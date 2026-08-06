@@ -257,6 +257,52 @@ table in `src/identity-modes.ts` — regenerate it with
 **Pending live verification:** only `kimi-code-compatible` (the pre-PR-4 wire behavior) has been checked against the live Kimi server. `native` and `minimal` are shipped but not yet server-verified — see docs/identity-truth-table.md "Live-probe status".
 <!-- END:privacy-table -->
 
+## Migration & rollback
+
+### Upgrading from 0.6.x to 0.7.0 (breaking)
+
+0.7.0 replaced the replacement-provider design (a `protocol` config key, a single-file
+extension, its own OAuth device-code flow) with the companion design this document describes.
+The extension never rewrites your config files; each of the following is handled automatically
+the next time it loads one:
+
+- **No `provider.mode` in your config.** Defaults to `native` — the parity baseline. If you
+  relied on the old default OpenAI-compatible transport, set `provider.mode: "kimi-override"`
+  explicitly to keep the equivalent wire shape.
+- **A config file still carrying the legacy `protocol` key.** Loads fine; the key is ignored and a
+  one-time console notice points at `provider.mode: "kimi-override"` as the replacement
+  (`LEGACY_PROTOCOL_MIGRATION_MESSAGE`, `src/config.ts`).
+- **A programmatic `KimiCode({ protocol: ... })` call.** Throws a `ConfigError` with the same
+  migration message — a code change is under your direct control, so this is a hard error rather
+  than a deferred warning.
+- **A config file still carrying `tools.kimi_datasource`.** Loads fine; the key is ignored and a
+  one-time notice points at the official Kimi datasource MCP plugin (see [Datasource
+  tool](#datasource-tool)).
+- **Existing sessions.** A session persisted under 0.6.x resolves its model by `(provider, id)`
+  against the live registry on reload — the fork re-resolves the canonical `api` from the current
+  registration, so an old session referencing a 0.6.x custom `api` id still loads correctly under
+  native mode.
+- **Image handling.** An unsupported inline image format is now refused up front with an
+  actionable notice, instead of silently poisoning the session later in the conversation.
+  Oversized images are compressed to fit under `KIMI_IMAGE_MAX_EDGE_PX` before the upload
+  threshold applies (previously: upload threshold only, no compression).
+
+### Rolling back from 0.7.0 to 0.6.x
+
+**Pi-owned shared state is safe to roll back.** 0.7.0 never persists `kimi-override`-transport
+model data into Pi's shared model store — only native-shaped models are ever written
+(`isCompatibleStoredModel`, `src/catalog.ts`), and 0.7.0 no longer writes catalog extras into
+credentials at all (that data now lives in the Pi model store, WS-C). So a downgraded 0.6.x reads
+back clean native-shaped models and unmodified credentials; nothing 0.7.0 wrote will confuse it.
+
+**This extension's own `config.json` is version-specific, and does not round-trip.** 0.6.9's
+config validator is whitelist-based (it silently drops unknown 0.7.0 keys like `provider`,
+`services`, `prompts`) but also *requires* a `protocol` key with no default — a 0.7.0-only config
+file that never had `protocol` written to it will fail to load under 0.6.9. If you need to roll
+back, **remove `~/.pi/providers/kimi-coding/config.json`** (and any project-level override) and
+let 0.6.9 regenerate its own default, or hand-restore a 0.6.9-shaped file from backup. Do not
+expect the 0.7.0 file to load as-is.
+
 ## Notes
 
 ### Kimi Code vs Pi
@@ -289,6 +335,15 @@ differently from `curl`. Check the proxy variables in the Pi process's environme
 
 Your Moonshot account needs an active Kimi Code Plan. If the same account works in `kimi-code`,
 re-run `/login kimi-coding` to refresh credentials.
+
+### Where does the `x-trace-id` response header go for support?
+
+The extension captures the response `x-trace-id` header off the streaming path into internal
+state (`state.lastTraceId`, `src/stream.ts`), for troubleshooting correlation with Moonshot
+support. As of this release **it is not yet surfaced anywhere user-visible** — no `/kimi-settings`
+line, no log line, even with `KIMI_CODE_DEBUG=1` (that flag only covers payload/upload debug logs,
+`src/payload.ts`). Until a surface ships, there is no way to read a specific request's trace id
+from the running extension; correlate by request timestamp if Moonshot support asks for one.
 
 ### Tools do not show up or return errors
 
