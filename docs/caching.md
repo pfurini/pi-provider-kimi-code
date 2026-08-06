@@ -22,8 +22,9 @@ using `kimi-for-coding`.
 - Cache identity does not include the **`X-Msh-Device-Id` header** (Test 4s).
   Different device ids on the same account share cache; the no-header
   bucket and explicit device ids land in the same slot. Rotating
-  `~/.pi/providers/kimi-coding/device_id` or running parallel agents on
-  separate machines does not force a cold prefix.
+  `$KIMI_CODE_HOME/device_id` (default `~/.kimi-code/device_id`) or
+  running parallel agents on separate machines does not force a cold
+  prefix.
 - Prefix matching aligns to **256-token chunks** (confirmed at prompt sizes
   from 800 to 32 000 tokens). The tail past the last chunk boundary
   re-processes each turn.

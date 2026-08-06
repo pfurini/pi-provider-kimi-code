@@ -12,12 +12,13 @@
  *
  * `parseRetryAfterMs` / `parseTraceId` are copied verbatim from upstream
  * `kosong/contract/errors.ts` at the manifest pin so `classifyKimiQuotaError`
- * behaves faithfully.
+ * behaves faithfully. `code` carries upstream's `PROVIDER_API_ERROR_CODE`
+ * value, which is what upstream's class passes to `super`.
  */
 
 export class APIProviderQuotaExhaustedError extends Error {
   readonly status = 429;
-  readonly code = "provider_api_error";
+  readonly code = "provider.api_error";
   readonly requestId: string | null;
   readonly retryAfterMs: number | null;
   readonly traceId: string | null;

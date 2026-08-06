@@ -6,6 +6,6 @@
 
 export const ProtocolErrors = {
   codes: {
-    PROVIDER_API_ERROR: "provider_api_error",
+    PROVIDER_API_ERROR: "provider.api_error",
   },
 } as const;
