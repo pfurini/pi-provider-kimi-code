@@ -1,7 +1,26 @@
 // K3 system-prompt addenda mechanism (WS-L, plan PR 6). A mechanism + scaffold
-// only: every addendum in KIMI_PROMPT_ADDENDA ships `enabled: false`. This
-// module's catalog + data-driven family match land first (Slice A); the
-// before_agent_start handler that consumes them lands in Slice B.
+// only: every addendum in KIMI_PROMPT_ADDENDA ships `enabled: false`, so with
+// default config buildKimiPromptAddendum never returns text and the effective
+// system prompt is unchanged for every model and mode. An addendum only ever
+// gets promoted to default-on after a corpus/A-B run (src/prompt-ab.ts,
+// corpus/prompt-addenda/) shows it beats sampling noise against a non-K3
+// control (D9).
+//
+// Known limits (documented per PR-6 requirement; restated in
+// corpus/prompt-addenda/README.md):
+//   1. Fires once per user prompt (before_agent_start), not per model call.
+//   2. Compaction/summarization bypass it: they call the stream fn directly
+//      and never go through before_agent_start (§4.3).
+//   3. Ordering relative to other prompt-modifying extensions is not
+//      guaranteed (runner extension-registration order); append-only design
+//      makes the mechanism compose correctly regardless of order.
+
+import type { Api, Model } from "@earendil-works/pi-ai";
+import type { BeforeAgentStartEvent, ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+import type { KimiCodeConfig } from "./config.ts";
+import { PROVIDER_ID } from "./constants.ts";
+import type { KimiRuntimeState } from "./runtime-state.ts";
 
 export type KimiModelFamily = "k3" | "kimi-for-coding";
 
@@ -58,3 +77,78 @@ export const KIMI_PROMPT_ADDENDA: readonly PromptAddendum[] = [
     ].join(" "),
   },
 ];
+
+// Dedup/warn state is module-level, not KimiRuntimeState (WS-F isolates
+// request-shaping state; this is documentation, like the
+// datasourceMigrationNoticeShown precedent in config.ts).
+const warnedOnce = new Set<string>();
+
+function warnOnce(key: string, message: string): void {
+  if (warnedOnce.has(key)) return;
+  warnedOnce.add(key);
+  console.warn(message);
+}
+
+// Builds the appended addendum text for one prompt build. Pure: no config
+// mutation, no I/O. Returns undefined whenever nothing applies (unknown model
+// family, no enabled+matching addendum, or every candidate skipped by caps) —
+// callers must translate "undefined" into "do not touch the prompt", never
+// into an empty-string append (see registerKimiPromptAddenda).
+export function buildKimiPromptAddendum(
+  config: KimiCodeConfig,
+  model: Pick<Model<Api>, "id">,
+  catalog: readonly PromptAddendum[] = KIMI_PROMPT_ADDENDA,
+): string | undefined {
+  const family = resolveKimiModelFamily(model.id);
+  if (!family) return undefined;
+
+  const kept: string[] = [];
+  let aggregate = 0;
+  for (const addendum of catalog) {
+    if (!config.prompts[addendum.id]?.enabled) continue;
+    if (!addendum.appliesTo.includes(family)) continue;
+
+    const bytes = Buffer.byteLength(addendum.text, "utf8");
+    if (bytes > PROMPT_ADDENDUM_MAX_BYTES) {
+      warnOnce(
+        `oversize:${addendum.id}`,
+        `[kimi-coding] prompt addendum "${addendum.id}" exceeds ${PROMPT_ADDENDUM_MAX_BYTES} bytes and was skipped.`,
+      );
+      continue;
+    }
+    // 64 KB aggregate = our addenda only, per prompt build; never base + addenda.
+    if (aggregate + bytes > PROMPT_ADDENDA_AGGREGATE_MAX_BYTES) {
+      warnOnce(
+        `budget:${addendum.id}`,
+        `[kimi-coding] prompt addendum "${addendum.id}" was skipped: aggregate addenda budget (${PROMPT_ADDENDA_AGGREGATE_MAX_BYTES} bytes) exceeded.`,
+      );
+      continue;
+    }
+    aggregate += bytes;
+    kept.push(addendum.text);
+  }
+
+  return kept.length > 0 ? kept.join("\n\n") : undefined;
+}
+
+// Registers the before_agent_start handler that appends the effective K3
+// addendum text. Gated on ctx.model (R2): this event carries no request
+// model and is session-scoped, so ctx.model — the session's selected model —
+// is the correct discriminator here (matches the existing image `input`/
+// `context` handlers in companion.ts; the B3 "never ctx.model" rule governs
+// only before_provider_request/headers, which are request-scoped).
+//
+// Contract (never violate):
+//   - Append, never replace: always `event.systemPrompt + "\n\n" + addendum`.
+//   - Return undefined, not `{ systemPrompt: event.systemPrompt }`, on every
+//     non-applying path — returning the unchanged prompt would still set
+//     systemPromptModified and defeat the session's reset-to-base self-clean
+//     (agent-session.ts:1401-1402).
+export function registerKimiPromptAddenda(pi: ExtensionAPI, state: KimiRuntimeState): void {
+  pi.on("before_agent_start", (event: BeforeAgentStartEvent, ctx) => {
+    if (ctx.model?.provider !== PROVIDER_ID) return undefined;
+    const addendum = buildKimiPromptAddendum(state.config, ctx.model);
+    if (addendum === undefined) return undefined;
+    return { systemPrompt: `${event.systemPrompt}\n\n${addendum}` };
+  });
+}

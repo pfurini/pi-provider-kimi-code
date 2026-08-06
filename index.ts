@@ -60,6 +60,7 @@ import {
   registerKimiProviderHooks,
   registerNativeKimiOverlay,
 } from "./src/companion.ts";
+import { registerKimiPromptAddenda } from "./src/prompt-addenda.ts";
 import {
   captureNativeSnapshotAndAssert,
   registerKimiOverrideProvider,
@@ -553,6 +554,10 @@ export function KimiCode(overrides?: KimiCodeConfigPatch): ExtensionFactory {
     // WS-E §4.5: early image gate + compression on the input and context events
     // (the overlay backstop in payload.ts remains the fail-closed wire owner).
     registerKimiImageIngestion(pi, state);
+    // WS-L (plan PR 6): K3 system-prompt addenda, all off by default. Register
+    // only here (not KimiTools()) — KimiTools() layers tools/settings on
+    // another provider and must not inject a system prompt.
+    registerKimiPromptAddenda(pi, state);
 
     registerConfiguredMoonshotTools(pi, state, { updateActiveTools: false });
 
