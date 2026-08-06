@@ -432,7 +432,6 @@ describe("extension tool registration", () => {
       JSON.stringify({
         tools: {
           moonshot_search: { enabled: true },
-          kimi_datasource: { enabled: false },
         },
       }),
       "utf8",
@@ -481,22 +480,18 @@ describe("extension tool registration", () => {
       assert.match(rendered, /Auth source: KIMI_API_KEY/);
       assert.deepEqual(
         items
-          .filter(
-            (i) =>
-              i.id === "moonshot_search" || i.id === "moonshot_fetch" || i.id === "kimi_datasource",
-          )
+          .filter((i) => i.id === "moonshot_search" || i.id === "moonshot_fetch")
           .map((i) => [i.id, i.label]),
         [
           ["moonshot_search", "Search tool"],
           ["moonshot_fetch", "Fetch tool"],
-          ["kimi_datasource", "Real-world data API"],
         ],
       );
       assert.equal(
         items.find((i) => i.id === "moonshot_search")?.currentValue,
         "enabled without preview",
       );
-      assert.equal(items.find((i) => i.id === "kimi_datasource")?.currentValue, "disabled");
+      assert.equal(items.find((i) => i.id === "moonshot_fetch")?.currentValue, "disabled");
       assert.equal(items.find((i) => i.id === "scope")?.currentValue, "project");
       assert.equal(
         items.some((i) => i.id === "moonshot_search:enabled"),

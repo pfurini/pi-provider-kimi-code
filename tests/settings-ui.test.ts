@@ -56,7 +56,6 @@ function sources(overrides: Partial<KimiCodeConfigSources> = {}): KimiCodeConfig
     tools: {
       moonshot_search: { enabled: "home", default_collapsed: "home" },
       moonshot_fetch: { enabled: "project", default_collapsed: "default" },
-      kimi_datasource: { enabled: "default", default_collapsed: "default" },
     },
     uploads: { thresholdBytes: "runtime" },
     protocol: "env",
@@ -91,7 +90,6 @@ describe("settings title, status, and menu helpers", () => {
     tools: {
       moonshot_search: { enabled: true, default_collapsed: false },
       moonshot_fetch: { enabled: false, default_collapsed: true },
-      kimi_datasource: { enabled: true, default_collapsed: true },
     },
   });
 
@@ -108,7 +106,6 @@ describe("settings title, status, and menu helpers", () => {
         "Effective tools:",
         "- moonshot_search: enabled (home)",
         "- moonshot_fetch: disabled (project)",
-        "- kimi_datasource: enabled (default)",
       ].join("\n"),
     );
   });
@@ -125,7 +122,6 @@ describe("settings title, status, and menu helpers", () => {
         "",
         "moonshot_search: enabled, default expanded",
         "moonshot_fetch: disabled, default collapsed",
-        "kimi_datasource: enabled, default collapsed",
       ].join("\n"),
     );
     assert.equal(formatProtocolStatus(effectiveConfig), "protocol: anthropic");
@@ -142,7 +138,6 @@ describe("settings title, status, and menu helpers", () => {
       [
         "moonshot_search: enabled, default expanded",
         "moonshot_fetch: disabled, default collapsed",
-        "kimi_datasource: enabled, default collapsed",
       ].join("\n"),
     );
     assert.equal(

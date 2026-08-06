@@ -60,7 +60,6 @@ KimiCode({
   tools: {
     moonshot_search: { enabled: true, default_collapsed: false },
     moonshot_fetch: { enabled: true, default_collapsed: true },
-    kimi_datasource: { enabled: false },
   },
 
   // Model parameters (rarely needed — server-side discovery handles most of this)

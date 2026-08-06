@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { PROVIDER_ID } from "./constants.ts";
 import type { IdentityMode } from "./identity-modes.ts";
 
-export const KIMI_TOOL_NAMES = ["moonshot_search", "moonshot_fetch", "kimi_datasource"] as const;
+export const KIMI_TOOL_NAMES = ["moonshot_search", "moonshot_fetch"] as const;
 
 export type KimiToolName = (typeof KIMI_TOOL_NAMES)[number];
 
@@ -546,6 +546,26 @@ function loadLayers(
   return layers;
 }
 
+// D10: kimi_datasource was removed in favor of the official Kimi datasource MCP
+// plugin. validateToolsConfig only reads KIMI_TOOL_NAMES, so a lingering
+// `tools.kimi_datasource` key is silently ignored and the config still loads —
+// but warn once so users know their key is a no-op and where the tool went. The
+// dedupe is process-global (not per file/path): the notice is documentation, not
+// a per-reload diagnostic, and config reloads on every settings change.
+let datasourceMigrationNoticeShown = false;
+
+function warnDatasourceRemovedOnce(merged: Record<string, unknown>): void {
+  const tools = merged.tools;
+  if (!isRecord(tools) || !Object.hasOwn(tools, "kimi_datasource")) return;
+  if (datasourceMigrationNoticeShown) return;
+  datasourceMigrationNoticeShown = true;
+  console.warn(
+    "[kimi-coding] The built-in kimi_datasource tool has been removed; its " +
+      "`tools.kimi_datasource` config key is ignored. Install the official Kimi " +
+      "datasource MCP plugin to keep those datasource APIs.",
+  );
+}
+
 export function loadKimiCodeConfig(
   options: LoadKimiCodeConfigOptions,
   overrides?: KimiCodeConfigPatch,
@@ -557,6 +577,7 @@ export function loadKimiCodeConfig(
   if (overrides) {
     merged = mergeConfigPatch(merged, overrides as Record<string, unknown>);
   }
+  warnDatasourceRemovedOnce(merged);
   return validateKimiCodeConfig(merged);
 }
 

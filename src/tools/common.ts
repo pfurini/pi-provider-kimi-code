@@ -100,12 +100,6 @@ export function getKimiBaseV1(): string {
   return base.endsWith("/v1") ? base : `${base}/v1`;
 }
 
-export function getKimiDatasourceUrl(): string {
-  const explicit = process.env.KIMI_DATASOURCE_API_URL?.trim();
-  if (explicit) return explicit;
-  return `${getKimiBaseV1()}/tools`;
-}
-
 // X-Msh-Tool-Call-Id is the datasource tool-call protocol header, NOT identity —
 // it is always sent regardless of mode. The D5 identity set (UA / X-Msh-*) rides
 // on top per (mode, requestClass).

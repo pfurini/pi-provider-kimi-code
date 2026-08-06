@@ -3,7 +3,7 @@
 [![npm](https://img.shields.io/npm/v/pi-provider-kimi-code)](https://www.npmjs.com/package/pi-provider-kimi-code)
 [![license](https://img.shields.io/npm/l/pi-provider-kimi-code)](./LICENSE)
 
-> **Kimi Code harness extension for Pi.** Pi v0.82.0 ships a built-in `kimi-coding` provider that handles the LLM layer — K3, adaptive thinking, and a generated model catalog — plus native OAuth sign-in via `/login`. This extension brings the rest of the Kimi Code surface into Pi: shared login state with the official `kimi-code` CLI, Kimi Files API uploads, and Kimi-native tools such as `moonshot_search`, `moonshot_fetch`, and `kimi_datasource`.
+> **Kimi Code harness extension for Pi.** Pi v0.82.0 ships a built-in `kimi-coding` provider that handles the LLM layer — K3, adaptive thinking, and a generated model catalog — plus native OAuth sign-in via `/login`. This extension brings the rest of the Kimi Code surface into Pi: shared login state with the official `kimi-code` CLI, Kimi Files API uploads, and Kimi-native tools such as `moonshot_search` and `moonshot_fetch`.
 
 Pi's built-in `kimi-coding` provider handles the LLM. This extension covers the rest: shared login state with the official CLI, file uploads through Kimi's Files API, and Kimi-native tools. It also keeps a legacy provider registration so existing model sessions still load. New users should use Pi's built-in model provider.
 
@@ -11,13 +11,13 @@ Pi's built-in `kimi-coding` provider handles the LLM. This extension covers the 
 
 ## Why this exists
 
-Pi is a small harness you adapt to your own workflow. Kimi Code is Moonshot's official coding agent. Pi now ships a built-in `kimi-coding` provider that covers the LLM, including OAuth login. This extension is for the parts of Kimi Code that Pi's built-in provider does not cover: the account session, file uploads, and Kimi's own tools/datasource APIs.
+Pi is a small harness you adapt to your own workflow. Kimi Code is Moonshot's official coding agent. Pi now ships a built-in `kimi-coding` provider that covers the LLM, including OAuth login. This extension is for the parts of Kimi Code that Pi's built-in provider does not cover: the account session, file uploads, and Kimi's own tools.
 
 Use the built-in provider if you only want to chat with Kimi models. Install this extension when you also want the full Kimi Code surface inside Pi:
 
 - **Share a session with the official `kimi-code` CLI.** Reuse an existing `kimi-code` login, or sync Pi's OAuth login back to `kimi-code` so both CLIs stay authenticated.
 - **Send files the Kimi way.** Large inline images go through Kimi's Files API and become `ms://` references instead of huge base64 payloads.
-- **Use Kimi-native tools.** `moonshot_search`, `moonshot_fetch`, and `kimi_datasource` are opt-in tools that call Moonshot's server-side services.
+- **Use Kimi-native tools.** `moonshot_search` and `moonshot_fetch` are opt-in tools that call Moonshot's server-side services. (Kimi's datasource APIs now ship as the official Kimi datasource MCP plugin — install it through Pi's MCP support.)
 - **Keep Pi's tools working.** Moonshot's API rejects tool schemas over 15 KB — a limit that Pi's extension ecosystem regularly hits ([#16](https://github.com/Leechael/pi-provider-kimi-code/issues/16), [#21](https://github.com/Leechael/pi-provider-kimi-code/issues/21)). This extension automatically deduplicates schemas with `$ref`/`$defs` before sending, so subagents and other extensions don't break.
 - **Embed in your own build.** The `KimiCode()` factory lets you ship Kimi Code support inside a custom Pi agent with programmatic config overrides — no file-based extension path needed.
 
@@ -27,7 +27,7 @@ Use the built-in provider if you only want to chat with Kimi models. Install thi
 - **Kimi account login in Pi.** `/login kimi-coding` stores credentials in `~/.pi/agent/auth.json`; tokens refresh automatically.
 - **`KIMI_API_KEY` fallback.** For CI or key-based access.
 - **Kimi Files API uploads.** Uploads large inline images and references them as `ms://` instead of inline base64.
-- **Optional Kimi-native tools.** `moonshot_search`, `moonshot_fetch`, and `kimi_datasource` via `/kimi-settings`.
+- **Optional Kimi-native tools.** `moonshot_search` and `moonshot_fetch` via `/kimi-settings`. (The former built-in `kimi_datasource` is now the official Kimi datasource MCP plugin.)
 - **Tool schema dedup.** Collapses repeated `$ref`/`$defs` structures to stay under Moonshot's 15 KB per-tool limit.
 - **Legacy provider registration.** Keeps existing model sessions loading; new users should use Pi's built-in provider.
 - **Programmatic `KimiCode()` factory.** Embed Kimi Code in a custom Pi build with config overrides.
@@ -136,7 +136,6 @@ Project config overrides home config with a deep merge. Missing files or missing
 | ----------------- | ---------------------------------------------- |
 | `moonshot_search` | Web search through Kimi's Moonshot service     |
 | `moonshot_fetch`  | Web page fetch through Kimi's Moonshot service |
-| `kimi_datasource` | Unified Kimi datasource tool                   |
 
 ### Example config
 
@@ -146,30 +145,14 @@ Project config overrides home config with a deep merge. Missing files or missing
   "uploads": { "thresholdBytes": 1048576 },
   "tools": {
     "moonshot_search": { "enabled": true, "default_collapsed": true },
-    "moonshot_fetch": { "enabled": true, "default_collapsed": true },
-    "kimi_datasource": { "enabled": true, "default_collapsed": true }
+    "moonshot_fetch": { "enabled": true, "default_collapsed": true }
   }
 }
 ```
 
 ### Datasource tool
 
-`kimi_datasource` calls Kimi's `/tools` endpoint. It accepts `data_source_name` plus optional `api_name` and `params`:
-
-- Without `api_name`: returns the datasource description (available APIs).
-- With `api_name` and `params`: calls the specified API.
-
-Supported datasource names:
-
-| Datasource             | Description                           |
-| ---------------------- | ------------------------------------- |
-| `stock_finance_data`   | Chinese stock and financial data      |
-| `yahoo_finance`        | Yahoo Finance market data             |
-| `world_bank_open_data` | World Bank open statistics            |
-| `tianyancha`           | Chinese enterprise and corporate data |
-| `arxiv`                | Academic paper search and metadata    |
-| `scholar`              | Academic literature search            |
-| `yuandian_law`         | Chinese legal database and case law   |
+The built-in `kimi_datasource` tool has been removed. Kimi's datasource APIs (stocks/finance, macro data, corporate registries, papers, legal data) now ship as the official Kimi datasource **MCP plugin** — install it through Pi's MCP plugin support instead of this extension. A config still carrying a `tools.kimi_datasource` key loads fine: the key is ignored with a one-time notice pointing here.
 
 ### Common notes
 

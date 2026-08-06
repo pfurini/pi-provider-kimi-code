@@ -115,7 +115,7 @@ describe("loadKimiCodeConfig", () => {
     // WS-F removed the process-global "runtime" layer; the overrides argument
     // is not a tracked source, so an unset field reports "default".
     assert.equal(sources.uploads.thresholdBytes, "default");
-    assert.equal(sources.tools.kimi_datasource.enabled, "default");
+    assert.equal(sources.tools.moonshot_search.default_collapsed, "home");
   });
 
   it("maps KIMI_MODEL_* env vars into config", () => {

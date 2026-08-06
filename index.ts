@@ -73,7 +73,6 @@ import {
 import { createToolSchemaCache } from "./src/tool-schema.ts";
 import { fetchKimiUsageSnapshot, getKimiUsageToken } from "./src/usage.ts";
 import { buildMoonshotFetchTool, buildMoonshotSearchTool } from "./src/tools/moonshot.ts";
-import { buildKimiDatasourceTool } from "./src/tools/datasource.ts";
 
 function buildKimiTool(toolName: KimiToolName, state: KimiRuntimeState) {
   const opts = {
@@ -83,7 +82,6 @@ function buildKimiTool(toolName: KimiToolName, state: KimiRuntimeState) {
   };
   if (toolName === "moonshot_search") return buildMoonshotSearchTool(opts);
   if (toolName === "moonshot_fetch") return buildMoonshotFetchTool(opts);
-  if (toolName === "kimi_datasource") return buildKimiDatasourceTool(opts);
   return undefined;
 }
 
