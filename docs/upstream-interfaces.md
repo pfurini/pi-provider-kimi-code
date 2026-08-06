@@ -12,6 +12,15 @@ shims beside them (`_base/errors/errors.ts`, `kosong/protocol/errors.ts`,
 `kosong/contract/provider.ts`, `oauth/types.ts`) are our code and satisfy the
 `#/...` and `./types` imports the vendored files carry.
 
+**Strip-safety (runtime loadability).** This package runs `.ts` under Node's
+type-strip loader (no transpile step), and the verification gate does the same
+(`node --test tests/*.test.ts`). Five of the six vendored files load cleanly and
+ARE consumed at runtime; only `reasoning-key.ts` is **not** loadable because it
+uses a TypeScript parameter property (see its row below). `vendor/manifest.json`
+records a `stripSafe` flag per entry. A future implementer wiring a
+not-yet-consumed vendored file (e.g. the oauth pair for D5) can rely on
+`stripSafe: true` meaning "safe to import at runtime as-is".
+
 ## `kosong/provider/providers/kimi/kimi-schema.ts`
 
 - `normalizeKimiToolSchema(schema: Record<string, unknown>): Record<string, unknown>`

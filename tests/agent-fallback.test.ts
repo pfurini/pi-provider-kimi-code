@@ -249,9 +249,7 @@ describe("bare Agent without streamFn gets composed behavior (WS-P fork, plan §
 
       const stream = await agent.streamFunction(
         model,
-        // Seed an unconfigured temperature; the package middleware's step 6
-        // deletes it, which is the normalization witness below.
-        { messages: [], temperature: 0.7 } as unknown as { messages: unknown[] },
+        { messages: [] },
         {
           apiKey: "test-key",
           fetch: fakeFetch,
@@ -270,13 +268,17 @@ describe("bare Agent without streamFn gets composed behavior (WS-P fork, plan §
         "fakeFetch aborts before a response; streamSimpleKimi surfaces that as an error event, not a rejection",
       );
 
-      // The dropped temperature (normalizeKimiPayload step 6) proves the request
-      // went through the package's own streamSimple middleware, not pi-ai's raw
-      // compat serializer. (prompt_cache_key is no longer auto-injected from
-      // sessionId — C3.2 — so it cannot be the witness; identity headers are not
-      // a proof either since the ephemeral default state resolves to the native
-      // identity mode, D5 — see headers.test.ts.)
-      assert.equal(captured?.body?.temperature, undefined);
+      // The `thinking` field (normalizeKimiPayload's reasoning mapping) proves the
+      // request went through the package's own streamSimple middleware: pi-ai's
+      // raw anthropic serializer emits only {model, messages, max_tokens, stream}
+      // and never adds `thinking`. (prompt_cache_key is no longer auto-injected
+      // from sessionId — C3.2 — so it cannot be the witness; identity headers are
+      // not a proof either since the ephemeral default state resolves to the
+      // native identity mode, D5 — see headers.test.ts.)
+      assert.ok(
+        (captured?.body as Record<string, unknown> | undefined)?.thinking !== undefined,
+        "the overlay must add a thinking object the raw compat serializer never emits",
+      );
     });
   });
 });
