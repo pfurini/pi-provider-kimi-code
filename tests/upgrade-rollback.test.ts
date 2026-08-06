@@ -39,7 +39,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { Credential, ModelsStoreEntry, RefreshModelsContext } from "@earendil-works/pi-ai";
@@ -67,8 +67,23 @@ function tempDir(name: string): string {
 }
 
 function writeJson(path: string, value: unknown): void {
-  mkdirSync(join(path, ".."), { recursive: true });
+  mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, JSON.stringify(value), "utf8");
+}
+
+// Captures console.warn output around `fn`, then restores it. Returns the
+// FIRST call's result — callers that invoke `fn`'s inner load twice (to
+// assert a migration notice dedupes across reloads) rely on this being the
+// initial, pre-dedupe load, not the second, already-silenced one.
+function captureWarnings<T>(fn: () => T): { result: T; warnings: string[] } {
+  const warnings: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "));
+  try {
+    return { result: fn(), warnings };
+  } finally {
+    console.warn = originalWarn;
+  }
 }
 
 // =============================================================================
@@ -87,15 +102,9 @@ describe("migration notices shown once, upgrade-path framing (plan §10 group 4,
     const home = tempDir("kimi-upgrade-mode-home");
     writeJson(getGlobalKimiCodeConfigPath(home), { uploads: { thresholdBytes: 2048 } });
 
-    const warnings: string[] = [];
-    const originalWarn = console.warn;
-    console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "));
-    let loaded: ReturnType<typeof loadKimiCodeConfig>;
-    try {
-      loaded = loadKimiCodeConfig({ cwd, home, env: {} });
-    } finally {
-      console.warn = originalWarn;
-    }
+    const { result: loaded, warnings } = captureWarnings(() =>
+      loadKimiCodeConfig({ cwd, home, env: {} }),
+    );
 
     assert.equal(loaded.provider.mode, "native");
     assert.equal(
@@ -112,20 +121,14 @@ describe("migration notices shown once, upgrade-path framing (plan §10 group 4,
     // the user never edited it, so `protocol` is still there.
     writeJson(getGlobalKimiCodeConfigPath(home), { protocol: "openai" });
 
-    const warnings: string[] = [];
-    const originalWarn = console.warn;
-    console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "));
-    let loaded: ReturnType<typeof loadKimiCodeConfig>;
-    try {
-      loaded = loadKimiCodeConfig({ cwd, home, env: {} });
-      // Re-loading (e.g. a config reload during the same process) with the
-      // key still present must stay silent — this is the upgrade-path
-      // invariant: the notice documents the migration once, it does not
-      // spam on every reload of an unedited legacy file.
+    // Loads twice: the notice must fire once total, not once per load — this
+    // is the upgrade-path invariant, that the notice documents the migration
+    // once and does not spam on every reload of an unedited legacy file.
+    const { result: loaded, warnings } = captureWarnings(() => {
+      const first = loadKimiCodeConfig({ cwd, home, env: {} });
       loadKimiCodeConfig({ cwd, home, env: {} });
-    } finally {
-      console.warn = originalWarn;
-    }
+      return first;
+    });
 
     assert.equal(
       Object.hasOwn(loaded, "protocol"),
@@ -143,16 +146,11 @@ describe("migration notices shown once, upgrade-path framing (plan §10 group 4,
       tools: { kimi_datasource: { enabled: true, default_collapsed: false } },
     });
 
-    const warnings: string[] = [];
-    const originalWarn = console.warn;
-    console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "));
-    let loaded: ReturnType<typeof loadKimiCodeConfig>;
-    try {
-      loaded = loadKimiCodeConfig({ cwd, home, env: {} });
+    const { result: loaded, warnings } = captureWarnings(() => {
+      const first = loadKimiCodeConfig({ cwd, home, env: {} });
       loadKimiCodeConfig({ cwd, home, env: {} });
-    } finally {
-      console.warn = originalWarn;
-    }
+      return first;
+    });
 
     assert.deepEqual(Object.keys(loaded.tools).sort(), ["moonshot_fetch", "moonshot_search"]);
     assert.equal(warnings.length, 1, "the notice fires exactly once across two loads");
