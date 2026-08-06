@@ -181,9 +181,10 @@ export function classifyKimiResponseError(status: number, parsedBody: unknown): 
 
 // Consumes (or cancels) a response body that will never be read again, so a
 // 401/402/403/quota-exhausted response never leaves a dangling stream behind
-// before this helper retries or throws. Returns the drained text when it was
+// before a caller retries or throws. Returns the drained text when it was
 // actually read (never when only cancelled), so a caller that needs the real
-// reason (auth-no-refresh — see below) can still surface it.
+// reason (e.g. tools/common.ts's auth-no-refresh 402/403 handling) can still
+// surface it.
 export async function drainResponseBody(response: Response): Promise<string | undefined> {
   if (response.bodyUsed) return undefined;
   try {
