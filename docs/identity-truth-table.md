@@ -67,8 +67,18 @@ reserved-filtered: it can never override auth, content-negotiation, or any
 
 ## Live-probe status
 
-† Server acceptance of the `native`/`minimal` identity and of the
-`kimi_code_desktop`-style platform token on the `/coding/v1` endpoint is
-**pending the PR 1 live identity probe (committed, not yet run)**. Until that
-probe runs, `kimi-code-compatible` (the pre-PR-4 behavior) is the only mode
-verified against the live server.
+† **Verified live on 2026-08-06** (subscription OAuth bearer, `/coding/v1`). The
+PR 1 identity probe and a follow-up per-mode sweep both ran green:
+
+- `tests/live-contracts.test.ts` — `GET /models` returns 200 for a request
+  carrying an unknown User-Agent product (`pi-provider-kimi-code-probe/0.0.0`)
+  and an unknown platform token (`X-Msh-Platform: pi_extension_probe`).
+- Per-mode sweep through `resolveKimiIdentityHeaders` — every identity mode
+  (`native`, `minimal`, `kimi-code-compatible`) returned 200 on the `chat`,
+  `catalog`, `usage`, and `search` request classes.
+
+So the server authorizes on the bearer alone and does not gate on client
+identity: minting a Pi-specific `productName`/`platform` (the upstream-conformant
+pattern since kimi-code 0.33.0) is accepted, and `native`/`minimal` are safe
+defaults rather than an untested risk. `uploads` was exercised separately by the
+`purpose:"image"` contract test, which sends the `uploads`-class identity.

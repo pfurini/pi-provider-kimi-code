@@ -53,12 +53,12 @@ export function renderPrivacyTable(): string {
     "This table covers the `chat` request class only — the five non-chat classes " +
     "(catalog/uploads/usage/search/fetch) and the per-header breakdown live in " +
     "[docs/identity-truth-table.md](docs/identity-truth-table.md).";
-  const pendingProbe =
-    "**Pending live verification:** only `kimi-code-compatible` (the pre-PR-4 wire " +
-    "behavior) has been checked against the live Kimi server. `native` and `minimal` " +
-    "are shipped but not yet server-verified — see docs/identity-truth-table.md " +
-    '"Live-probe status".';
-  return [BEGIN_MARKER, header, separator, ...rows, "", legend, "", pendingProbe, END_MARKER].join(
+  const probeStatus =
+    "**Live-verified (2026-08-06):** all three modes were accepted by the live Kimi server " +
+    "(`/coding/v1` chat, catalog, usage, and search all returned 200), including an unknown " +
+    "User-Agent product and an unknown `X-Msh-Platform` token — the server gates on the bearer, " +
+    'not on client identity. See docs/identity-truth-table.md "Live-probe status".';
+  return [BEGIN_MARKER, header, separator, ...rows, "", legend, "", probeStatus, END_MARKER].join(
     "\n",
   );
 }

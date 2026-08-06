@@ -16,6 +16,25 @@ All live suites require `KIMI_API_KEY`. `scripts/test_e2e.sh` is the run-all ent
 KIMI_API_KEY=sk-... ./scripts/test_e2e.sh
 ```
 
+The two `node:test` live suites take a subscription bearer instead. Pi will mint one from its own
+credential store (refreshing under its lock — never read `~/.pi/agent/auth.json` directly):
+
+```bash
+KIMI_LIVE=1 KIMI_LIVE_BEARER="$(pi auth print-bearer-token --model k3 --provider kimi-coding --min-expiry 2m)" \
+  node --test tests/live-contracts.test.ts tests/live-e2e.test.ts
+```
+
+Kimi access tokens are short-lived (~15 minutes), so a `--min-expiry` above their remaining
+lifetime fails with `Failed to resolve credential` rather than forcing a refresh — keep it small.
+
+### Known live-run caveats (observed 2026-08-06)
+
+| Symptom | Cause | Action |
+| --- | --- | --- |
+| `moonshot fetch` fails with `500 server_error` | The Moonshot `/fetch` service was returning `server_error` for every URL (bare `curl` reproduces it); `/search` was unaffected | Server-side outage — no package change; re-run when the service recovers |
+| `deferred tools` fails on a K2.7 model | The server rejects `messages[].tools` on `kimi-for-coding`/`-highspeed` with `400 tokenization failed` | Expected: the probe runs on `k3`. See the README deferred-tools note |
+| `/files` upload returns `500` for a hand-crafted minimal PNG | Content-specific server rejection; well-formed encodings up to 12 MiB upload fine | Keep image fixtures as real encoder output |
+
 ### Native vs override framing (WS-J)
 
 The full live matrix (plan §7 WS-J) runs in **`kimi-override` mode as the operative path** —

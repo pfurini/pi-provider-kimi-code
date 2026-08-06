@@ -149,6 +149,18 @@ both modes — `kimi-override` never registers its own `oauth` or `apiKey` eithe
 declarations mid-conversation, `reasoning_content`/`reasoning` dialect echo, etc.); otherwise the
 `native` default is the parity baseline and the easiest to uninstall cleanly.
 
+> **Server limitation — deferred tools are K3-only (observed 2026-08-06).** `deferredToolsMode:
+> "kimi"` is set on every override model, but the server accepts mid-conversation
+> `messages[].tools` declarations on `k3`/`k3-256k` only: both K2.7 models
+> (`kimi-for-coding`, `kimi-for-coding-highspeed`) reject any request carrying them with
+> `400 invalid_request_error: tokenization failed`. This is a server-side capability gap, not a
+> package behavior — the official `kimi-code` client sends the same shape and hits the same wall,
+> so the flag stays on for wire parity. A K2.7 session only trips it if tools are added
+> mid-conversation; K3 (this package's reliability bar) is unaffected. Two further wire rules the
+> live probe pinned: the declarations must ride on a **system-role** message, and their names must
+> not duplicate a request-level tool (`400 duplicate tool name`). See
+> `tests/live-e2e.test.ts` ("deferred tools via messages[].tools").
+
 ### Bare-Agent and background-agent traffic
 
 A bare `Agent` constructed with no explicit `streamFn` — background agents, subagents, anything
@@ -261,7 +273,7 @@ table in `src/identity-modes.ts` — regenerate it with
 
 `<P>` = `PROVIDER_VERSION`, `<V>` = `KIMI_UPSTREAM_VERSION` (`src/constants.ts`). This table covers the `chat` request class only — the five non-chat classes (catalog/uploads/usage/search/fetch) and the per-header breakdown live in [docs/identity-truth-table.md](docs/identity-truth-table.md).
 
-**Pending live verification:** only `kimi-code-compatible` (the pre-PR-4 wire behavior) has been checked against the live Kimi server. `native` and `minimal` are shipped but not yet server-verified — see docs/identity-truth-table.md "Live-probe status".
+**Live-verified (2026-08-06):** all three modes were accepted by the live Kimi server (`/coding/v1` chat, catalog, usage, and search all returned 200), including an unknown User-Agent product and an unknown `X-Msh-Platform` token — the server gates on the bearer, not on client identity. See docs/identity-truth-table.md "Live-probe status".
 <!-- END:privacy-table -->
 
 ## Migration & rollback
