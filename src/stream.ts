@@ -52,7 +52,12 @@ const streamSimpleOpenAICompletions: KimiStreamSimple =
   piAiRuntime.openAICompletionsApi?.().streamSimple ??
   piAiRuntime.streamSimpleOpenAICompletions ??
   piAiRuntime.lazyApi?.(() => import(openAICompletionsModule)).streamSimple!;
-import { type KimiAuthRegistry, forceRefreshKimiAuth, stripBearer } from "./auth.ts";
+import {
+  type KimiAuthRegistry,
+  forceRefreshKimiAuth,
+  isKimiAuthErrorMessage,
+  stripBearer,
+} from "./auth.ts";
 import {
   DEFAULT_KIMI_CODE_CONFIG,
   type KimiCodeConfig,
@@ -61,7 +66,6 @@ import {
 
 import { ENV_KIMI_CODE_PROTOCOL, NATIVE_KIMI_API, OVERRIDE_KIMI_API } from "./constants.ts";
 import { getKimiProviderHeaders } from "./device.ts";
-import { isKimiAuthErrorMessage } from "./oauth.ts";
 import {
   type Uploader,
   applyKimiPayloadMutations,
@@ -285,10 +289,11 @@ export function streamSimpleKimi(
     model.api === OVERRIDE_KIMI_API ? OVERRIDE_KIMI_API : NATIVE_KIMI_API;
   const originalOnPayload = options?.onPayload;
   // The pi-side model id ("kimi-for-coding") is what users select via /model
-  // and what gets persisted into sessions. The wire model id discovered at
-  // OAuth login (e.g. a versioned alias the server exposes) gets carried on
-  // the model object via modifyModels and rewritten into the request payload
-  // here so /v1/chat/completions and /v1/messages see the real wire id.
+  // and what gets persisted into sessions. A discovered wire model id (e.g. a
+  // versioned alias the server exposes) may ride on the model object
+  // (models.ts applies catalog extras onto it at registration time) and gets
+  // rewritten into the request payload here so /v1/chat/completions and
+  // /v1/messages see the real wire id.
   const wireModelId = (model as Model<Api> & { wireModelId?: unknown }).wireModelId;
   const boundRefreshAccessToken = (token: string) =>
     forceRefreshKimiAuth(streamConfig.modelRegistry, token, { signal: options?.signal });

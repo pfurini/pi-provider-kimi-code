@@ -1,7 +1,9 @@
 // Model identity: discovery against the server's /v1/models endpoint, plus the
-// extras-merging helpers used by both registration and the OAuth modifyModels hook.
+// extras-merging helpers used by provider registration. Historically also fed
+// pi's OAuth modifyModels hook; that hook was retired in plan PR 2/3 — Pi's
+// own getProviderAuth resolution replaces it (src/auth.ts).
 
-import type { Api, Model, OAuthCredentials, ThinkingLevelMap } from "@earendil-works/pi-ai";
+import type { Api, Model, ThinkingLevelMap } from "@earendil-works/pi-ai";
 import type {
   KimiInputModality,
   KimiResolvedModelConfig,
@@ -61,15 +63,15 @@ export interface KimiOAuthExtras extends KimiModelMetadata {
   modelCatalogVersion?: number;
 }
 
-export type KimiOAuthCredentials = OAuthCredentials & KimiOAuthExtras;
-
 const DEFAULT_DISCOVERY_TIMEOUT_MS = 2500;
 
 export interface DiscoverKimiModelMetadataOptions {
   timeoutMs?: number;
-  // 401 recovery for runtime callers (extension startup, settings menu).
-  // oauth.ts's login/refresh flows must NOT pass this: they call discovery
-  // while holding the OAuth lock, and refreshKimiAuthToken would re-enter it.
+  // 401 recovery for runtime callers (extension startup, settings menu):
+  // bound to forceRefreshKimiAuth(state.modelRegistry, ...) by the caller
+  // (index.ts, plan PR 3). Pi's CredentialStore owns refresh concurrency —
+  // this module never holds a lock, so there is nothing this callback could
+  // re-enter.
   refreshAccessToken?: (currentToken: string) => Promise<string | null>;
 }
 

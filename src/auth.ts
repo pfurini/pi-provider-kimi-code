@@ -178,3 +178,31 @@ export function classifyKimiResponseError(status: number, parsedBody: unknown): 
   if (RETRYABLE_REFRESH_STATUSES.has(status)) return "retryable";
   return "other";
 }
+
+// =============================================================================
+// Stream-event auth-error detection (moved from oauth.ts, plan PR 3 Slice 4)
+// =============================================================================
+// Stream events/thrown exceptions are not HTTP responses, so they cannot go
+// through classifyKimiResponseError above; this pattern-matches the error
+// message pi-ai surfaces for a 401 on the streaming path.
+
+export function isKimiAuthErrorMessage(message: unknown): boolean {
+  const text = String(message ?? "").toLowerCase();
+  const isMembershipPermissionError =
+    text.includes("current subscription does not have access to k3") ||
+    text.includes("current plan supports only kimi-k3 up to 256k context") ||
+    text.includes("current subscription does not have access to kimi-for-coding-highspeed");
+  if (isMembershipPermissionError) return false;
+  return (
+    /\b401\b/.test(text) ||
+    text.includes("unauthorized") ||
+    text.includes("incorrect api key") ||
+    text.includes("invalid api key") ||
+    // Kimi's production 401 body: "The API Key appears to be invalid or may
+    // have expired..." with type "invalid_authentication_error". Neither
+    // contains the substrings above, so without these the digit fallback is
+    // the only match and vanishes when a transport strips the status prefix.
+    text.includes("api key appears to be invalid") ||
+    text.includes("invalid_authentication_error")
+  );
+}
