@@ -14,6 +14,7 @@ import {
   KIMI_UPSTREAM_VERSION,
   KIMI_PLATFORM,
 } from "./constants.ts";
+import { type IdentityMode, type RequestClass, identityDescriptorFor } from "./identity-modes.ts";
 
 function createDeviceId(): string {
   return randomBytes(16).toString("hex");
@@ -239,13 +240,47 @@ function isReservedProviderHeader(name: string): boolean {
   return RESERVED_PROVIDER_HEADERS.has(normalized) || normalized.startsWith("x-msh-");
 }
 
-export function getKimiProviderHeaders(
-  env: NodeJS.ProcessEnv = process.env,
-): Record<string, string> {
-  const customHeaders = Object.fromEntries(
+// Custom headers (KIMI_CODE_CUSTOM_HEADERS) reserved-filtered — applied at the
+// lowest precedence in EVERY identity mode (D5), so they can never override
+// auth, content-negotiation, or any X-Msh-* header.
+function customProviderHeaders(env: NodeJS.ProcessEnv): Record<string, string> {
+  return Object.fromEntries(
     Object.entries(parseKimiCodeCustomHeaders(env)).filter(
       ([name]) => !isReservedProviderHeader(name),
     ),
   );
-  return { ...customHeaders, ...getCommonHeaders() };
+}
+
+export function getKimiProviderHeaders(
+  env: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  return { ...customProviderHeaders(env), ...getCommonHeaders() };
+}
+
+// D5 identity resolver: the single place that decides which identity headers a
+// request carries, driven by the src/identity-modes.ts truth table. Both the
+// before_provider_headers hook and the stream overlay's mergeKimiRequestHeaders
+// call it for the chat class; the five non-chat request classes each call it
+// with their own class. Only kimi-code-compatible emits the X-Msh-* set and
+// reads/creates ~/.kimi-code/device_id (via getCommonHeaders → getStableDeviceId);
+// native/minimal never touch the device-id file. Custom headers apply in all
+// modes at lowest precedence. X-Msh-Tool-Call-Id is NOT identity — the datasource
+// tools add it on top of this resolver's output regardless of mode.
+export function resolveKimiIdentityHeaders(
+  mode: IdentityMode,
+  requestClass: RequestClass,
+  env: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  const descriptor = identityDescriptorFor(mode, requestClass);
+  const custom = customProviderHeaders(env);
+  if (descriptor.mshIdentity) {
+    // kimi-code-compatible: full upstream identity (UA + six X-Msh-* + lazy
+    // device id) over custom headers — identical to getKimiProviderHeaders.
+    return { ...custom, ...getCommonHeaders() };
+  }
+  const identity: Record<string, string> = {};
+  if (descriptor.userAgent !== null) {
+    identity["User-Agent"] = asciiHeaderValue(descriptor.userAgent);
+  }
+  return { ...custom, ...identity };
 }

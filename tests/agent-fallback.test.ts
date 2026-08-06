@@ -265,13 +265,12 @@ describe("bare Agent without streamFn gets composed behavior (WS-P fork, plan §
         "fakeFetch aborts before a response; streamSimpleKimi surfaces that as an error event, not a rejection",
       );
 
-      // Device headers (src/device.ts, merged in by streamSimpleKimi via
-      // mergeKimiRequestHeaders) prove the request went through the
-      // package's own streamSimple, not pi-ai's raw compat serializer.
-      assert.equal(captured?.headers?.get("X-Msh-Platform"), "kimi_code_cli");
-
-      // prompt_cache_key injection (applyKimiPayloadMutations step 3) proves
-      // the package's payload-normalization middleware ran on this request.
+      // prompt_cache_key injection (normalizeKimiPayload step 3) proves the
+      // request went through the package's own streamSimple middleware, not
+      // pi-ai's raw compat serializer. (Identity headers are no longer a proof
+      // here: streamSimpleKimi's ephemeral default state resolves to the native
+      // identity mode, which injects no X-Msh-* on the chat class by design —
+      // D5. The kimi-code-compatible set is asserted in headers.test.ts.)
       assert.equal(captured?.body?.prompt_cache_key, "kimi-bare-agent-probe");
     });
   });

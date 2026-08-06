@@ -9,9 +9,15 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { Api, Model } from "@earendil-works/pi-ai";
-import type { BeforeProviderRequestEvent, ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type {
+  BeforeProviderHeadersEvent,
+  BeforeProviderRequestEvent,
+  ExtensionAPI,
+} from "@earendil-works/pi-coding-agent";
 
 import { DEFAULT_KIMI_CODE_CONFIG } from "../src/config.ts";
+import { KIMI_CODE_USER_AGENT } from "../src/constants.ts";
+import type { IdentityMode } from "../src/identity-modes.ts";
 import { type JsonRecord, normalizeKimiPayload } from "../src/payload.ts";
 import { createToolSchemaCache } from "../src/schema-dedup.ts";
 import { buildKimiRequestModelConfig, createKimiStreamSimple } from "../src/stream.ts";
@@ -59,6 +65,25 @@ function captureRequestHook(
   registerKimiProviderHooks(pi, state);
   assert.ok(handler, "expected registerKimiProviderHooks to register before_provider_request");
   return handler;
+}
+
+// Capture the before_provider_headers handler registered on a fake ExtensionAPI.
+function captureHeadersHook(state: KimiRuntimeState): (event: BeforeProviderHeadersEvent) => void {
+  let handler: ((event: BeforeProviderHeadersEvent) => void) | undefined;
+  const pi = {
+    on(name: string, fn: (event: BeforeProviderHeadersEvent) => void) {
+      if (name === "before_provider_headers") handler = fn;
+    },
+  } as unknown as ExtensionAPI;
+  registerKimiProviderHooks(pi, state);
+  assert.ok(handler, "expected registerKimiProviderHooks to register before_provider_headers");
+  return handler;
+}
+
+function stateWithIdentityMode(mode: IdentityMode): KimiRuntimeState {
+  return makeState({
+    config: { ...DEFAULT_KIMI_CODE_CONFIG, provider: { mode: "native", identityHeaders: mode } },
+  });
 }
 
 async function collect<T>(iterable: AsyncIterable<T>): Promise<T[]> {
@@ -205,5 +230,71 @@ describe("before_provider_request hook (WS-E)", () => {
       "high",
       "the overlay's second pass must restore the chosen effort",
     );
+  });
+});
+
+describe("before_provider_headers hook (WS-E identity middleware)", () => {
+  const invoke = (state: KimiRuntimeState, event: Partial<BeforeProviderHeadersEvent> = {}) => {
+    const headers: Record<string, string | null> =
+      (event.headers as Record<string, string | null>) ?? {};
+    captureHeadersHook(state)({
+      type: "before_provider_headers",
+      model: model(),
+      headers,
+      ...event,
+    });
+    return headers;
+  };
+
+  it("injects the full kimi-code identity in kimi-code-compatible mode", () => {
+    const headers = invoke(stateWithIdentityMode("kimi-code-compatible"));
+    assert.equal(headers["X-Msh-Platform"], "kimi_code_cli");
+    assert.equal(headers["User-Agent"], KIMI_CODE_USER_AGENT);
+  });
+
+  it("injects no X-Msh-* and no kimi UA in native mode", () => {
+    const headers = invoke(stateWithIdentityMode("native"));
+    assert.equal(headers["X-Msh-Platform"], undefined);
+    assert.equal(headers["User-Agent"], undefined);
+  });
+
+  it("is scoped on event.model.provider: a non-Kimi request is untouched (B3)", () => {
+    const headers = invoke(stateWithIdentityMode("kimi-code-compatible"), {
+      model: model({ provider: "openai" }),
+    });
+    assert.deepEqual(headers, {});
+  });
+
+  it("fires for a Kimi model the session did not select (cross-provider bare Agent)", () => {
+    // The event's model is kimi-coding even though this factory's state is a
+    // different session — identity still applies (scoping is on event.model).
+    const headers = invoke(stateWithIdentityMode("kimi-code-compatible"), {
+      model: model({ id: "k3" }),
+    });
+    assert.equal(headers["X-Msh-Platform"], "kimi_code_cli");
+  });
+
+  it("preserves a caller's deliberate null suppression", () => {
+    const headers = invoke(stateWithIdentityMode("kimi-code-compatible"), {
+      headers: { "X-Msh-Platform": null },
+    });
+    assert.equal(headers["X-Msh-Platform"], null);
+  });
+
+  it("never lets custom headers override auth / content-negotiation / X-Msh-*", () => {
+    const original = process.env.KIMI_CODE_CUSTOM_HEADERS;
+    process.env.KIMI_CODE_CUSTOM_HEADERS =
+      "authorization: leaked\nx-msh-version: fake\ncontent-type: text/plain\nX-Gateway: internal";
+    try {
+      const headers = invoke(stateWithIdentityMode("kimi-code-compatible"));
+      assert.equal(headers.authorization, undefined);
+      assert.equal(headers["content-type"], undefined);
+      assert.notEqual(headers["X-Msh-Version"], "fake");
+      // A non-reserved custom header still lands.
+      assert.equal(headers["X-Gateway"], "internal");
+    } finally {
+      if (original === undefined) delete process.env.KIMI_CODE_CUSTOM_HEADERS;
+      else process.env.KIMI_CODE_CUSTOM_HEADERS = original;
+    }
   });
 });

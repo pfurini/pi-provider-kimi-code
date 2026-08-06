@@ -976,11 +976,22 @@ describe("resolveKimiApiKey", () => {
 });
 
 describe("mergeKimiRequestHeaders", () => {
-  it("adds Kimi identity headers while preserving caller overrides", () => {
-    const headers = mergeKimiRequestHeaders({ "User-Agent": "custom-agent", "X-Custom": "yes" });
+  it("adds the kimi-code-compatible chat identity while preserving caller overrides", () => {
+    const headers = mergeKimiRequestHeaders("kimi-code-compatible", {
+      "User-Agent": "custom-agent",
+      "X-Custom": "yes",
+    });
 
     assert.equal(headers["User-Agent"], "custom-agent");
     assert.equal(headers["X-Msh-Platform"], "kimi_code_cli");
+    assert.equal(headers["X-Custom"], "yes");
+  });
+
+  it("injects no X-Msh-* and no kimi UA in native mode (defers to model/provider)", () => {
+    const headers = mergeKimiRequestHeaders("native", { "X-Custom": "yes" });
+
+    assert.equal(headers["X-Msh-Platform"], undefined);
+    assert.equal(headers["User-Agent"], undefined);
     assert.equal(headers["X-Custom"], "yes");
   });
 });

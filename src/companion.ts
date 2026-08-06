@@ -8,9 +8,18 @@
 // constructs or projects model metadata itself (WS-B item 1).
 
 import type { Api, Model } from "@earendil-works/pi-ai";
-import type { BeforeProviderRequestEvent, ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type {
+  BeforeProviderHeadersEvent,
+  BeforeProviderRequestEvent,
+  ExtensionAPI,
+} from "@earendil-works/pi-coding-agent";
+
+// ProviderHeaders (Record<string, string | null>, null = suppress) is not
+// re-exported by pi-coding-agent; declare the shape the event carries locally.
+type ProviderHeaders = Record<string, string | null>;
 
 import { NATIVE_KIMI_API, OVERRIDE_KIMI_API, PROVIDER_ID } from "./constants.ts";
+import { resolveKimiIdentityHeaders } from "./device.ts";
 import {
   type JsonRecord,
   type NormalizeKimiPayloadContext,
@@ -58,4 +67,25 @@ export function registerKimiProviderHooks(pi: ExtensionAPI, state: KimiRuntimeSt
     if (!isRecord(event.payload)) return undefined;
     return normalizeKimiPayload(event.payload as JsonRecord, buildNormalizeCtx(state, event.model));
   });
+
+  // before_provider_headers: apply the mode's chat identity to the request
+  // headers in place (the fork ignores the return value; null deletes a
+  // header). Scoped on event.model.provider (B3). Applied without clobbering any
+  // header the caller / pi-ai already set — including a deliberately-suppressed
+  // null and any reserved auth / content-negotiation / X-Msh-* value — so this
+  // matches the overlay's caller-wins precedence. The resolver already
+  // reserved-filters custom headers, so nothing reserved can leak in here.
+  pi.on("before_provider_headers", (event: BeforeProviderHeadersEvent) => {
+    if (event.model.provider !== PROVIDER_ID) return;
+    const identity = resolveKimiIdentityHeaders(state.config.provider.identityHeaders, "chat");
+    applyIdentityHeaders(event.headers, identity);
+  });
+}
+
+function applyIdentityHeaders(target: ProviderHeaders, identity: Record<string, string>): void {
+  const present = new Set(Object.keys(target).map((name) => name.toLowerCase()));
+  for (const [name, value] of Object.entries(identity)) {
+    if (present.has(name.toLowerCase())) continue;
+    target[name] = value;
+  }
 }

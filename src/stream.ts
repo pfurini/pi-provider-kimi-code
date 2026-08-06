@@ -61,7 +61,8 @@ import {
 import { DEFAULT_KIMI_CODE_CONFIG, type KimiResolvedModelConfig } from "./config.ts";
 
 import { NATIVE_KIMI_API, OVERRIDE_KIMI_API } from "./constants.ts";
-import { getKimiProviderHeaders } from "./device.ts";
+import { resolveKimiIdentityHeaders } from "./device.ts";
+import type { IdentityMode } from "./identity-modes.ts";
 import {
   type JsonRecord,
   type KimiPayloadContext,
@@ -234,11 +235,14 @@ export function buildKimiRequestModelConfig(
   };
 }
 
-export function mergeKimiRequestHeaders(headers?: HeaderMap): HeaderMap {
-  // Caller values override our Kimi defaults. Nulls are retained rather than
-  // deleted so the suppression semantics reach pi-ai, which strips null
-  // entries (including its own defaults) when building the request.
-  return { ...getKimiProviderHeaders(), ...headers };
+export function mergeKimiRequestHeaders(mode: IdentityMode, headers?: HeaderMap): HeaderMap {
+  // The overlay is a fail-closed co-owner of identity (advisor #3): it merges
+  // the mode's chat identity so compaction / branch-summary / direct callers
+  // still carry it. In native mode the resolver returns only a (possibly empty)
+  // custom-header set, so this merge is effectively a no-op there. Caller values
+  // override our defaults; nulls are retained so pi-ai's null-suppression
+  // semantics reach the request builder.
+  return { ...resolveKimiIdentityHeaders(mode, "chat"), ...headers };
 }
 
 // Factory-owned stream function (WS-F). The returned closure reads request
@@ -358,7 +362,7 @@ function streamKimi(
       ...apiKeyOverride,
       // Cast to whatever headers shape the installed pi-ai declares:
       // Record<string, string> on pi <=0.79, ProviderHeaders on >=0.80.8.
-      headers: mergeKimiRequestHeaders({
+      headers: mergeKimiRequestHeaders(state.config.provider.identityHeaders, {
         ...(options?.headers as HeaderMap | undefined),
         ...headerOverride,
       }) as SimpleStreamOptions["headers"],
