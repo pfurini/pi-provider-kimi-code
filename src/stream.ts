@@ -73,7 +73,7 @@ import {
   resolveCacheRetention,
   uploadKimiFile,
 } from "./payload.ts";
-import type { KimiRuntimeState } from "./runtime-state.ts";
+import { KNOWN_REASONING_KEYS, type KimiRuntimeState } from "./runtime-state.ts";
 import { createToolSchemaCache } from "./tool-schema.ts";
 
 // =============================================================================
@@ -452,6 +452,34 @@ function streamKimi(
     };
   };
 
+  // R2 inbound observation: echo back the reasoning-key dialect the peer speaks.
+  // Pi's openai-completions parser records the winning wire reasoning field name
+  // verbatim in each thinking block's `thinkingSignature`
+  // (openai-completions.ts:499-506); it reaches us here on the streamed event's
+  // `partial` message. Persisting it on factory state lets the next turn's
+  // preserved-thinking back-fill (payload.ts) echo the same key. Gated to
+  // openai-completions: on anthropic-messages `thinkingSignature` carries an
+  // opaque encrypted payload, not a field name (pi-ai types.ts:343-347), and one
+  // factory serves both protocols, so an unguarded write would cross-contaminate
+  // the dialect (review I6). Only the known reasoning keys are accepted; anything
+  // else (Pi's "reasoning_text", an encrypted blob) falls through to the default.
+  const observeReasoningKey = (event: AssistantMessageEvent): void => {
+    if (apiProtocol !== OVERRIDE_KIMI_API) return;
+    const content = (event as { partial?: { content?: unknown } }).partial?.content;
+    if (!Array.isArray(content)) return;
+    for (const block of content) {
+      if (
+        isRecord(block) &&
+        block.type === "thinking" &&
+        typeof block.thinkingSignature === "string" &&
+        (KNOWN_REASONING_KEYS as readonly string[]).includes(block.thinkingSignature)
+      ) {
+        state.reasoningKey = block.thinkingSignature;
+        return;
+      }
+    }
+  };
+
   void (async () => {
     let attempt = 0;
     let currentKey = initialKey;
@@ -490,6 +518,9 @@ function streamKimi(
             prefixBuffer.push(event);
             continue;
           }
+
+          // R2: learn the reasoning-key dialect from the response as it streams.
+          observeReasoningKey(event);
 
           // Speculative OAuth refresh on the first auth error. We retry once
           // so short-lived Kimi tokens invalidated before the local expires

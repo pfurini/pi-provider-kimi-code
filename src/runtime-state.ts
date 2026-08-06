@@ -11,6 +11,23 @@ import type { KimiCodeConfig, KimiCodeConfigPatch, KimiResolvedModelConfig } fro
 import type { KimiOAuthExtras } from "./models.ts";
 import type { ToolSchemaCache } from "./tool-schema.ts";
 
+// R2 reasoning-key dialect. Mirrors the vendored reasoning-key.ts constants
+// (src/vendor/kimi-code/kosong/provider/bases/openai/reasoning-key.ts @ pin
+// 7c919f0376): the priority scan order, whose first entry is the default
+// outbound dialect. We cannot import them from the vendored file at runtime —
+// it uses a TypeScript parameter property (`stripSafe: false`) that Node's
+// strip-only loader rejects — so they are re-declared here and pinned to the
+// vendored values by a drift assertion in tests/vendor-drift.test.ts.
+export const KNOWN_REASONING_KEYS = [
+  "reasoning_content",
+  "reasoning_details",
+  "reasoning",
+] as const;
+
+export type ReasoningKey = (typeof KNOWN_REASONING_KEYS)[number];
+
+export const DEFAULT_REASONING_KEY: ReasoningKey = KNOWN_REASONING_KEYS[0];
+
 export interface KimiRuntimeState {
   cwd: string;
   config: KimiCodeConfig;
@@ -43,10 +60,12 @@ export interface KimiRuntimeState {
   // Outbound reasoning/thinking wire key echoed to preserved-thinking Kimi
   // endpoints (R2). Per-factory (never module-global, plan §667-669), so
   // interleaved factories/endpoints cannot cross-contaminate the dialect.
-  // Seeded to the vendored DEFAULT_REASONING_KEY ("reasoning_content", pin
-  // 7c919f0376) at construction; true inbound observation that would flip it to
-  // "reasoning" is the §8 `post` response-stream middleware, deferred. Omitted →
-  // normalizeKimiPayload resolves the same default at the read site (fail-closed).
+  // Seeded to DEFAULT_REASONING_KEY ("reasoning_content") at construction and
+  // re-derived from each response: the streaming overlay (stream.ts) observes
+  // the winning inbound wire key — Pi records it verbatim in every thinking
+  // block's `thinkingSignature` — and writes it here so the next turn echoes the
+  // same key. Omitted → normalizeKimiPayload resolves the same default at the
+  // read site (fail-closed).
   reasoningKey?: string;
   // Last `x-trace-id` response header captured off the streaming path (R3),
   // for surfacing in settings-ui/error troubleshooting (the surface lands in a

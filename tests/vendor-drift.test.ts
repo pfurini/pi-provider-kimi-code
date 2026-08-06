@@ -6,6 +6,10 @@ import { stripTypeScriptTypes } from "node:module";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { normalizeKimiToolSchema } from "../src/vendor/kimi-code/kosong/provider/providers/kimi/kimi-schema.ts";
+import {
+  DEFAULT_REASONING_KEY as RUNTIME_DEFAULT_REASONING_KEY,
+  KNOWN_REASONING_KEYS as RUNTIME_KNOWN_REASONING_KEYS,
+} from "../src/runtime-state.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(here, "..");
@@ -130,7 +134,11 @@ describe("normalizeKimiToolSchema contract (kimi-schema.ts @ 53c832dfd)", () => 
 // Contract test for the vendored reasoning-key dialect (reasoning-key.ts @ pin
 // 7c919f0376 / byte-identical 53c832dfd; §10 "reasoning-key dialect" row, R2
 // item (a)). This exercises the REAL vendored observe/outboundKey method bodies,
-// not a re-implementation.
+// pinning the semantics our runtime port mirrors. The runtime cannot import this
+// file directly (its parameter-property constructor is not strip-safe), so it
+// re-declares KNOWN_REASONING_KEYS/DEFAULT_REASONING_KEY in runtime-state.ts; the
+// "runtime dialect constants match the vendored source" test below is the drift
+// tripwire binding the two copies together.
 //
 // Loading mechanism: reasoning-key.ts uses a TypeScript *parameter property*
 // (`constructor(private readonly _explicitKey?: string)`) which Node's strip-only
@@ -181,10 +189,7 @@ describe("ReasoningKeyDialect contract (reasoning-key.ts @ 53c832dfd, R2 item (a
     )) as unknown as ReasoningKeyModule;
   });
 
-  it("pins the default outbound key to the literal index.ts seeds", () => {
-    // The live coupling: index.ts hard-codes "reasoning_content" as the seeded
-    // reasoningKey (the class is vendored-but-unused). If upstream reorders the
-    // known keys, this catches the drift against our seed.
+  it("pins the default outbound key to the vendored source of truth", () => {
     assert.equal(mod.DEFAULT_REASONING_KEY, "reasoning_content");
     assert.equal(mod.DEFAULT_REASONING_KEY, mod.KNOWN_REASONING_KEYS[0]);
     assert.deepEqual(mod.KNOWN_REASONING_KEYS, [
@@ -192,6 +197,15 @@ describe("ReasoningKeyDialect contract (reasoning-key.ts @ 53c832dfd, R2 item (a
       "reasoning_details",
       "reasoning",
     ]);
+  });
+
+  it("runtime dialect constants match the vendored source (drift tripwire)", () => {
+    // The runtime observe/echo (stream.ts + payload.ts) validates against these
+    // re-declared constants because reasoning-key.ts is not strip-safe to import.
+    // If a re-vendor changes the vendored keys or order, this fails until the
+    // runtime copy in src/runtime-state.ts is updated to match.
+    assert.deepEqual([...RUNTIME_KNOWN_REASONING_KEYS], [...mod.KNOWN_REASONING_KEYS]);
+    assert.equal(RUNTIME_DEFAULT_REASONING_KEY, mod.DEFAULT_REASONING_KEY);
   });
 
   it("echoes the default before any observation", () => {

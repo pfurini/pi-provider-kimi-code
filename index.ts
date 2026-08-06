@@ -64,7 +64,7 @@ import {
   captureNativeSnapshotAndAssert,
   registerKimiOverrideProvider,
 } from "./src/provider-override.ts";
-import type { KimiRuntimeState } from "./src/runtime-state.ts";
+import { DEFAULT_REASONING_KEY, type KimiRuntimeState } from "./src/runtime-state.ts";
 import { assertKimiForkCapabilities } from "./src/fork-capabilities.ts";
 import { isKimiProjectConfigApproved } from "./src/project-trust.ts";
 import {
@@ -539,9 +539,9 @@ export function KimiCode(overrides?: KimiCodeConfigPatch): ExtensionFactory {
       overrides,
       uploadCache: new Map(),
       schemaCache: createToolSchemaCache(),
-      // Vendored DEFAULT_REASONING_KEY (reasoning-key.ts @ pin 7c919f0376); the
-      // §8 `post` middleware may later flip it per observed endpoint (R2).
-      reasoningKey: "reasoning_content",
+      // Seed the R2 reasoning-key dialect to the default; the streaming overlay
+      // re-derives it per response from the observed inbound wire key.
+      reasoningKey: DEFAULT_REASONING_KEY,
       registersProvider: true,
     };
     reloadEffectiveKimiRuntimeConfig(state, cwd, false);
@@ -615,7 +615,7 @@ export function KimiTools(overrides?: KimiCodeConfigPatch): ExtensionFactory {
       overrides,
       uploadCache: new Map(),
       schemaCache: createToolSchemaCache(),
-      reasoningKey: "reasoning_content",
+      reasoningKey: DEFAULT_REASONING_KEY,
       registersProvider: false,
     };
     reloadEffectiveKimiRuntimeConfig(state, cwd, false);

@@ -70,19 +70,25 @@ not-yet-consumed vendored file (e.g. the oauth pair for D5) can rely on
 - `class ReasoningKeyDialect` — `observe(source)` learns the inbound key,
   `outboundKey()` echoes it (explicit ?? detected ?? default). No imports.
 
-  **Outbound echo — WIRED (R2, as-built).** `src/payload.ts`'s preserved-thinking
-  back-fill no longer hard-codes `"reasoning_content"`; it reads the per-factory
-  `reasoningKey` threaded through `NormalizeKimiPayloadContext` from
-  `KimiRuntimeState.reasoningKey` (seeded to the vendored `DEFAULT_REASONING_KEY`
-  at both factory sites, resolved to the same default at the read site so an
-  absent field is fail-closed, B4). The seam is per-factory (never module-global,
-  plan §667-669), so the §8 `post` middleware can later set it per observed
-  endpoint without touching the payload code. Behaviorally identical today
-  (`DEFAULT_REASONING_KEY === "reasoning_content"`, the only key Moonshot Kimi
-  speaks). We deliberately do NOT instantiate `ReasoningKeyDialect`: threading a
-  plain string keeps a single source of truth and avoids a strip-unsafe import
-  (below), and today `_detected` would always be undefined anyway (observe is
-  never called with a response body).
+  **Observe + echo — WIRED (R2, as-built).** Both halves of the dialect run at
+  runtime. Outbound: `src/payload.ts`'s preserved-thinking back-fill reads the
+  per-factory `reasoningKey` threaded through `NormalizeKimiPayloadContext` from
+  `KimiRuntimeState.reasoningKey`, falling back to `DEFAULT_REASONING_KEY` so an
+  absent field is fail-closed (B4). Inbound: the streaming overlay
+  (`src/stream.ts`) observes the wire key the peer actually spoke and writes it
+  onto factory state, so the next turn echoes it. The seam is per-factory (never
+  module-global, plan §667-669), so interleaved factories/endpoints cannot
+  cross-contaminate the dialect.
+
+  We do NOT instantiate the vendored `ReasoningKeyDialect` class: it is not
+  strip-safe (its parameter-property constructor is rejected by Node's strip-only
+  loader — see the contract-test row below), so importing it at runtime would
+  break the gate. Instead `src/runtime-state.ts` re-declares
+  `KNOWN_REASONING_KEYS`/`DEFAULT_REASONING_KEY` (pinned to the vendored values by
+  a drift tripwire in `tests/vendor-drift.test.ts`), and the overlay implements
+  the same observe→echo behavior directly. Because Pi's parser already runs the
+  vendored priority scan for us (next paragraph), a class instance would only
+  re-detect the single key Pi handed us — no behavior is lost.
 
   **`ReasoningKeyDialect` contract test — WIRED (R2 item (a),
   `tests/vendor-drift.test.ts`).** `reasoning-key.ts` uses a TypeScript *parameter
@@ -103,12 +109,19 @@ not-yet-consumed vendored file (e.g. the oauth pair for D5) can rely on
   data-URI load works because `reasoning-key.ts` is import-free — it is NOT a general
   loader for vendored files that carry `#/` imports.
 
-  **Inbound observation — deferred (R2, fork post-work).**
-  `StreamOptions.onResponse` / `after_provider_response` expose only
-  `{status, headers}`, never the response body, so the overlay cannot learn which
-  key the server sent. True observation (flipping `reasoningKey` to `"reasoning"`
-  for a peer that speaks it) belongs to the §8 `post` response-stream middleware
-  that retires the overlay.
+  **Inbound observation — WIRED (R2).** `StreamOptions.onResponse` /
+  `after_provider_response` expose only `{status, headers}`, but the overlay does
+  not need the raw body: Pi's `openai-completions` parser records the winning wire
+  reasoning field name verbatim in every thinking block's `thinkingSignature`
+  (upstream pi-ai `api/openai-completions.ts:499-506`), and that reaches the
+  overlay on each streamed event's `partial` message. `src/stream.ts`'s
+  `observeReasoningKey` reads it as the stream flows and writes
+  `state.reasoningKey`, flipping the dialect to `"reasoning"` (or any other known
+  key) for a peer that speaks it. It is gated to `openai-completions` and
+  validated against `KNOWN_REASONING_KEYS`: on `anthropic-messages`
+  `thinkingSignature` is an opaque encrypted payload, not a field name, and one
+  factory serves both protocols (review I6). No fork change and no §8 middleware
+  is required.
 
 ## `oauth/identity.ts` and `oauth/constants.ts`
 

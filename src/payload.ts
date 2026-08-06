@@ -21,6 +21,7 @@ import {
 } from "./image-policy.ts";
 import { type ToolSchemaCache, optimizeToolSchemas } from "./tool-schema.ts";
 import { normalizeKimiToolCallIds } from "./tool-call-id.ts";
+import { DEFAULT_REASONING_KEY } from "./runtime-state.ts";
 
 // =============================================================================
 // Shared types + small utilities
@@ -789,9 +790,10 @@ export function normalizeKimiPayload(
   // carry the reasoning field, including turns whose reasoning delta was empty.
   // pi-ai drops empty thinking blocks while building Chat Completions history,
   // so restore the explicit empty field after the final thinking mode is known.
-  // The wire key is the per-factory dialect (R2): default "reasoning_content"
-  // resolved here so an absent ctx.reasoningKey can never change behavior (B4
-  // fail-closed) — Moonshot Kimi speaks "reasoning_content" today.
+  // The wire key is the per-factory dialect (R2): the overlay observes the
+  // inbound key and threads it via ctx.reasoningKey; an absent field falls back
+  // to DEFAULT_REASONING_KEY ("reasoning_content", the key Moonshot Kimi speaks
+  // today) so it can never change behavior (B4 fail-closed).
   if (
     ctx.api === "openai-completions" &&
     isRecord(payload.thinking) &&
@@ -799,7 +801,7 @@ export function normalizeKimiPayload(
     payload.thinking.keep === "all" &&
     Array.isArray(payload.messages)
   ) {
-    const reasoningKey = ctx.reasoningKey ?? "reasoning_content";
+    const reasoningKey = ctx.reasoningKey ?? DEFAULT_REASONING_KEY;
     for (const message of payload.messages) {
       if (
         isRecord(message) &&
