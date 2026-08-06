@@ -86,6 +86,7 @@ describe("discoverKimiModelMetadata", () => {
   // contract — one retry on 401, with whatever callback the caller injects
   // — is unchanged, so it is exercised here with a plain fake callback.
   it("retries once with a refreshed token when the models endpoint returns 401", async () => {
+    const unauthorized = jsonResponse({ error: { type: "invalid_authentication_error" } }, 401);
     mock = mockFetch((call) => {
       const headers = call.init?.headers as Record<string, string>;
       return headers.Authorization === "Bearer tok-new"
@@ -94,7 +95,7 @@ describe("discoverKimiModelMetadata", () => {
               { id: "kimi-for-coding", display_name: "Kimi For Coding", context_length: 262144 },
             ],
           })
-        : jsonResponse({ error: { type: "invalid_authentication_error" } }, 401);
+        : unauthorized;
     });
     const refreshCalls: string[] = [];
 
@@ -110,19 +111,31 @@ describe("discoverKimiModelMetadata", () => {
     assert.equal(mock.calls.length, 2);
     const retryHeaders = mock.calls[1]?.init?.headers as Record<string, string>;
     assert.equal(retryHeaders.Authorization, "Bearer tok-new");
+    assert.equal(
+      unauthorized.bodyUsed,
+      true,
+      "the 401 body must be drained before the refresh + retry (WS-D item 3)",
+    );
   });
 
   it("returns empty on 401 when no refreshAccessToken is provided", async () => {
-    mock = mockFetch(() => jsonResponse({ error: { type: "invalid_authentication_error" } }, 401));
+    const unauthorized = jsonResponse({ error: { type: "invalid_authentication_error" } }, 401);
+    mock = mockFetch(() => unauthorized);
 
     const result = await discoverKimiModelMetadata("tok-stale");
 
     assert.deepEqual(result, {});
     assert.equal(mock.calls.length, 1);
+    assert.equal(
+      unauthorized.bodyUsed,
+      true,
+      "the 401 body must be drained even when there is no refresh callback to retry with",
+    );
   });
 
   it("does not retry when refresh yields no new token", async () => {
-    mock = mockFetch(() => jsonResponse({ error: { type: "invalid_authentication_error" } }, 401));
+    const unauthorized = jsonResponse({ error: { type: "invalid_authentication_error" } }, 401);
+    mock = mockFetch(() => unauthorized);
 
     const result = await discoverKimiModelMetadata("tok-stale", undefined, {
       refreshAccessToken: async () => null,
@@ -130,10 +143,16 @@ describe("discoverKimiModelMetadata", () => {
 
     assert.deepEqual(result, {});
     assert.equal(mock.calls.length, 1);
+    assert.equal(
+      unauthorized.bodyUsed,
+      true,
+      "the 401 body must be drained even when the refresh does not yield a new token",
+    );
   });
 
   it("does not retry when refresh returns the current token", async () => {
-    mock = mockFetch(() => jsonResponse({ error: { type: "invalid_authentication_error" } }, 401));
+    const unauthorized = jsonResponse({ error: { type: "invalid_authentication_error" } }, 401);
+    mock = mockFetch(() => unauthorized);
 
     const result = await discoverKimiModelMetadata("tok-stale", undefined, {
       refreshAccessToken: async () => "tok-stale",
@@ -141,6 +160,11 @@ describe("discoverKimiModelMetadata", () => {
 
     assert.deepEqual(result, {});
     assert.equal(mock.calls.length, 1);
+    assert.equal(
+      unauthorized.bodyUsed,
+      true,
+      "the 401 body must be drained even when the refresh returns the same (rejected) token",
+    );
   });
 
   it("uses a fresh timeout controller for the request after a slow refresh", async () => {

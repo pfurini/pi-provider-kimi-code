@@ -77,6 +77,85 @@ describe("fetchKimiUsageSnapshot", () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it("drains the 401 response body before forcing a refresh and retrying (WS-D item 3)", async () => {
+    const originalFetch = globalThis.fetch;
+    const unauthorized = new Response("unauthorized", { status: 401 });
+    let callCount = 0;
+    globalThis.fetch = async () => {
+      callCount++;
+      if (callCount === 1) return unauthorized;
+      return new Response(JSON.stringify({ usage: { limit: 100, remaining: 100 } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    const registry = {
+      async getProviderAuth() {
+        return { auth: { headers: { Authorization: "Bearer fresh-token" } }, source: "OAuth" };
+      },
+    };
+
+    try {
+      await fetchKimiUsageSnapshot({ token: "stale-token", registry });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    assert.equal(callCount, 2);
+    assert.equal(
+      unauthorized.bodyUsed,
+      true,
+      "the 401 body must be drained before the retry, no dangling stream",
+    );
+  });
+
+  it("drains the 401 response body even when the refresh does not yield a new token", async () => {
+    const originalFetch = globalThis.fetch;
+    const unauthorized = new Response("unauthorized", { status: 401 });
+    globalThis.fetch = async () => unauthorized;
+    const registry = {
+      async getProviderAuth() {
+        // Forced refresh keeps returning the same (already-rejected) token.
+        return { auth: { headers: { Authorization: "Bearer stale-token" } }, source: "OAuth" };
+      },
+    };
+
+    try {
+      const snapshot = await fetchKimiUsageSnapshot({ token: "stale-token", registry });
+      assert.equal(snapshot.summary, "Usage: fetch failed (401)");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    assert.equal(
+      unauthorized.bodyUsed,
+      true,
+      "the 401 body must be drained even when the refresh does not rotate the credential",
+    );
+  });
+
+  it("drains the 401 response body even when refreshOnUnauthorized is false", async () => {
+    const originalFetch = globalThis.fetch;
+    const unauthorized = new Response("unauthorized", { status: 401 });
+    globalThis.fetch = async () => unauthorized;
+
+    try {
+      const snapshot = await fetchKimiUsageSnapshot({
+        token: "stale-token",
+        refreshOnUnauthorized: false,
+      });
+      assert.equal(snapshot.summary, "Usage: fetch failed (401)");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    assert.equal(
+      unauthorized.bodyUsed,
+      true,
+      "the 401 body must be drained even when a refresh is not attempted at all",
+    );
+  });
 });
 
 describe("parseUsageSummary", () => {

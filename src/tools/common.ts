@@ -6,6 +6,7 @@ import {
   type KimiAuthRegistry,
   KimiQuotaExhaustedError,
   classifyKimiResponseError,
+  drainResponseBody,
   forceRefreshKimiAuth,
   resolveKimiAuth,
 } from "../auth.ts";
@@ -117,25 +118,6 @@ export function errorResult<T>(message: string): AgentToolResult<T> {
 
 export async function readErrorBody(response: Response): Promise<string> {
   return response.text().catch(() => "");
-}
-
-// Consumes (or cancels) a response body that will never be read again, so a
-// 401/402/403/quota-exhausted response never leaves a dangling stream behind
-// before this helper retries or throws. Returns the drained text when it was
-// actually read (never when only cancelled), so a caller that needs the real
-// reason (auth-no-refresh — see below) can still surface it.
-async function drainResponseBody(response: Response): Promise<string | undefined> {
-  if (response.bodyUsed) return undefined;
-  try {
-    return await response.text();
-  } catch {
-    try {
-      response.body?.cancel();
-    } catch {
-      // Best-effort: the response is being discarded either way.
-    }
-    return undefined;
-  }
 }
 
 async function parseJsonBody(response: Response): Promise<unknown> {

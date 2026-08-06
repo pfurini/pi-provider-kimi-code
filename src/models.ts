@@ -11,6 +11,7 @@ import type {
   ModelReasoningMap,
 } from "./config.ts";
 import { DEFAULT_KIMI_CODE_CONFIG } from "./config.ts";
+import { drainResponseBody } from "./auth.ts";
 
 import {
   type KimiWireProtocol,
@@ -303,16 +304,24 @@ export async function discoverKimiModelMetadata(
     });
   try {
     let response = await requestModels(accessToken, controller.signal);
-    if (response.status === 401 && options.refreshAccessToken) {
-      const refreshed = await options.refreshAccessToken(accessToken);
-      if (refreshed && refreshed !== accessToken) {
-        const retryController = new AbortController();
-        const retryTimeout =
-          timeoutMs > 0 ? setTimeout(() => retryController.abort(), timeoutMs).unref() : undefined;
-        try {
-          response = await requestModels(refreshed, retryController.signal);
-        } finally {
-          if (retryTimeout) clearTimeout(retryTimeout);
+    if (response.status === 401) {
+      // Drain before the forced refresh + retry (or before falling through
+      // to `!response.ok`), whether or not a refresh callback was supplied
+      // — the 401 body must never be left dangling either way (WS-D item 3).
+      await drainResponseBody(response);
+      if (options.refreshAccessToken) {
+        const refreshed = await options.refreshAccessToken(accessToken);
+        if (refreshed && refreshed !== accessToken) {
+          const retryController = new AbortController();
+          const retryTimeout =
+            timeoutMs > 0
+              ? setTimeout(() => retryController.abort(), timeoutMs).unref()
+              : undefined;
+          try {
+            response = await requestModels(refreshed, retryController.signal);
+          } finally {
+            if (retryTimeout) clearTimeout(retryTimeout);
+          }
         }
       }
     }

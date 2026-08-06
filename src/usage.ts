@@ -1,4 +1,9 @@
-import { type KimiAuthRegistry, forceRefreshKimiAuth, resolveKimiAuth } from "./auth.ts";
+import {
+  type KimiAuthRegistry,
+  drainResponseBody,
+  forceRefreshKimiAuth,
+  resolveKimiAuth,
+} from "./auth.ts";
 import { getBaseUrl } from "./constants.ts";
 import { getKimiProviderHeaders } from "./device.ts";
 
@@ -338,11 +343,17 @@ export async function fetchKimiUsageSnapshot(
   const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? 15_000);
   try {
     let response = await fetchKimiUsage(token, controller.signal);
-    if (response.status === 401 && options.refreshOnUnauthorized !== false) {
-      const refreshed = await forceRefreshKimiAuth(options.registry, token, {
-        signal: controller.signal,
-      });
-      if (refreshed) response = await fetchKimiUsage(refreshed, controller.signal);
+    if (response.status === 401) {
+      // Drain before the forced refresh + retry (or before falling through
+      // to `!response.ok`) — the 401 body must never be left dangling,
+      // whether or not a refresh is even attempted (WS-D item 3).
+      await drainResponseBody(response);
+      if (options.refreshOnUnauthorized !== false) {
+        const refreshed = await forceRefreshKimiAuth(options.registry, token, {
+          signal: controller.signal,
+        });
+        if (refreshed) response = await fetchKimiUsage(refreshed, controller.signal);
+      }
     }
     if (!response.ok) {
       return { summary: `Usage: fetch failed (${response.status})` };
