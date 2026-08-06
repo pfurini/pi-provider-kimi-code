@@ -150,6 +150,10 @@ export function isCompatibleStoredModel(model: unknown): model is Model<Api> {
   if (typeof model.id !== "string" || !model.id) return false;
   if (typeof model.contextWindow !== "number" || !(model.contextWindow > 0)) return false;
   if (!isRecord(model.cost)) return false;
+  // modelToKimiModelMetadata reads input.includes(...) on the restored
+  // entry; a missing/non-array input would throw there instead of being
+  // discarded here.
+  if (!Array.isArray(model.input)) return false;
   if (model.api !== NATIVE_KIMI_API) return false;
   if (typeof model.baseUrl === "string" && model.baseUrl === getDefaultBaseUrl()) return false;
   return true;
@@ -321,7 +325,12 @@ export function createKimiRefreshModels(
     try {
       json = await response.json();
     } catch {
-      json = undefined;
+      // Body-read failure (abort mid-body, truncated or non-JSON payload) is
+      // a failure, not an authoritative empty catalog: keep the last valid
+      // snapshot (§6), never persist over it. A well-formed 200 whose JSON
+      // merely has an unexpected shape still parses to empty below — that
+      // one is an authoritative server answer.
+      return cachedModels;
     }
     const extras = parseCatalogResponse(json);
     const etag = response.headers.get("etag");

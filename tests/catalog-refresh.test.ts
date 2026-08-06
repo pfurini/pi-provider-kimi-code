@@ -360,6 +360,23 @@ describe("createKimiRefreshModels — online refresh (allowNetwork:true)", () =>
     assert.equal(publishCalls.length, 0);
   });
 
+  it("200 with an unparseable (non-JSON) body: keeps the cached list, no persist", async () => {
+    const state = makeState();
+    const refreshModels = createKimiRefreshModels(state);
+    mock = mockFetch(
+      () =>
+        new Response("<html>gateway error</html>", {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        }),
+    );
+    const { context, publishCalls } = fakeContext({ allowNetwork: true, force: true });
+
+    await refreshModels(context);
+
+    assert.equal(publishCalls.length, 0, "a body-read failure must never persist over the cache");
+  });
+
   it("malformed 200 body: parses to empty, returns native clone, no crash", async () => {
     const state = makeState();
     const refreshModels = createKimiRefreshModels(state);
@@ -673,6 +690,15 @@ describe("isCompatibleStoredModel", () => {
       isCompatibleStoredModel({ id: "x", api: "anthropic-messages", contextWindow: 0, cost: {} }),
       false,
     );
+  });
+
+  it("rejects entries with a missing or non-array input (discarded, not crashed on restore)", () => {
+    const [native] = nativeSnapshot();
+    const { input: _input, ...withoutInput } = native as unknown as Record<string, unknown>;
+    assert.equal(isCompatibleStoredModel(withoutInput), false);
+    assert.equal(isCompatibleStoredModel({ ...native, input: "text" }), false);
+    // storedModelsToExtras is only ever fed models that passed the filter;
+    // a discarded entry therefore never reaches its input.includes() reads.
   });
 });
 
