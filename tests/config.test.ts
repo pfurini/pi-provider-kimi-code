@@ -264,6 +264,60 @@ describe("provider.identityHeaders", () => {
   });
 });
 
+describe("prompts config (WS-L, plan PR 6)", () => {
+  it("loads with all addenda off when the config file omits prompts (migration-tolerant)", () => {
+    const cwd = tempDir("kimi-config-cwd");
+    const home = tempDir("kimi-config-home");
+    writeJson(getGlobalKimiCodeConfigPath(home), { protocol: "anthropic" });
+
+    const loaded = loadKimiCodeConfig({ cwd, home, env: {} });
+
+    assert.deepEqual(loaded.prompts, DEFAULT_KIMI_CODE_CONFIG.prompts);
+    for (const entry of Object.values(loaded.prompts)) {
+      assert.equal(entry.enabled, false);
+    }
+  });
+
+  it("round-trips prompts.<id>.enabled = true from a home config", () => {
+    const cwd = tempDir("kimi-config-cwd");
+    const home = tempDir("kimi-config-home");
+    const [firstId] = Object.keys(DEFAULT_KIMI_CODE_CONFIG.prompts);
+    writeJson(getGlobalKimiCodeConfigPath(home), {
+      prompts: { [firstId]: { enabled: true } },
+    });
+
+    const loaded = loadKimiCodeConfig({ cwd, home, env: {} });
+
+    assert.equal(loaded.prompts[firstId]?.enabled, true);
+  });
+
+  it("preserves an unknown prompts key rather than rejecting it", () => {
+    const cwd = tempDir("kimi-config-cwd");
+    const home = tempDir("kimi-config-home");
+    writeJson(getGlobalKimiCodeConfigPath(home), {
+      prompts: { "future-x": { enabled: true } },
+    });
+
+    const loaded = loadKimiCodeConfig({ cwd, home, env: {} });
+
+    assert.equal(loaded.prompts["future-x"]?.enabled, true);
+  });
+
+  it("throws ConfigError with pointer /prompts/<id>/enabled on a malformed value", () => {
+    const cwd = tempDir("kimi-config-cwd");
+    const home = tempDir("kimi-config-home");
+    writeJson(getGlobalKimiCodeConfigPath(home), {
+      prompts: { "some-addendum": { enabled: "yes" } },
+    });
+
+    assert.throws(
+      () => loadKimiCodeConfig({ cwd, home, env: {} }),
+      (error: unknown) =>
+        error instanceof ConfigError && error.pointer === "/prompts/some-addendum/enabled",
+    );
+  });
+});
+
 describe("validateKimiCodeConfig", () => {
   it("accepts complete config and skips null generation values", () => {
     const loaded = validateKimiCodeConfig(

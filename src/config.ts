@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 
 import { PROVIDER_ID } from "./constants.ts";
 import type { IdentityMode } from "./identity-modes.ts";
+import { KIMI_PROMPT_ADDENDA } from "./prompt-addenda.ts";
 
 export const KIMI_TOOL_NAMES = ["moonshot_search", "moonshot_fetch"] as const;
 
@@ -60,6 +61,10 @@ export interface KimiCodeConfig {
   image: { max_edge_px: number };
   protocol: "openai" | "anthropic";
   provider: { mode: KimiCodeProviderMode; identityHeaders: IdentityMode };
+  // System-prompt addenda (WS-L, plan PR 6). Keyed by PromptAddendum.id; a
+  // present key not enabled explicitly (or absent entirely) means off. Never
+  // env-overridable — enablement is a deliberate, file-only opt-in.
+  prompts: Record<string, { enabled: boolean }>;
 }
 
 export type KimiCodeConfigPatch = Partial<{
@@ -77,6 +82,7 @@ export type KimiCodeConfigPatch = Partial<{
   image: Partial<{ max_edge_px: unknown }>;
   protocol: unknown;
   provider: Partial<{ mode: unknown; identityHeaders: unknown }>;
+  prompts: Partial<Record<string, Partial<{ enabled: unknown }>>>;
 }>;
 
 export interface KimiCodeConfigSources {
@@ -127,6 +133,17 @@ function makeDefaultTools(): KimiCodeConfig["tools"] {
   return tools;
 }
 
+// Keeps DEFAULT_KIMI_CODE_CONFIG.prompts in sync with the addendum catalog:
+// one { enabled: false } entry per KIMI_PROMPT_ADDENDA id (WS-L "every
+// addendum ships OFF until proven").
+export function defaultPromptsConfig(): KimiCodeConfig["prompts"] {
+  const prompts: KimiCodeConfig["prompts"] = {};
+  for (const addendum of KIMI_PROMPT_ADDENDA) {
+    prompts[addendum.id] = { enabled: false };
+  }
+  return prompts;
+}
+
 export const DEFAULT_KIMI_CODE_CONFIG: KimiCodeConfig = {
   model: {
     contextWindow: 262144,
@@ -151,6 +168,7 @@ export const DEFAULT_KIMI_CODE_CONFIG: KimiCodeConfig = {
   image: { max_edge_px: 2000 },
   protocol: "openai",
   provider: { mode: "native", identityHeaders: "native" },
+  prompts: defaultPromptsConfig(),
 };
 
 export function getGlobalKimiCodeConfigPath(home: string): string {
@@ -468,7 +486,32 @@ export function validateKimiCodeConfig(
     },
     protocol: requireProtocol(config.protocol, configPath, "/protocol"),
     provider: validateProviderConfig(config.provider, configPath, "/provider"),
+    // Migration: a config predating `prompts` (or one that omits it) defaults
+    // to all-off, mirroring the provider.identityHeaders precedent above.
+    // Unknown addendum ids are accepted and preserved (forward-compat) —
+    // buildKimiPromptAddendum iterates the catalog, not the config keys, so an
+    // unrecognized id is simply never applied.
+    prompts: validatePromptsConfig(
+      config.prompts ?? defaultPromptsConfig(),
+      configPath,
+      "/prompts",
+    ),
   };
+}
+
+function validatePromptsConfig(
+  raw: unknown,
+  configPath: string,
+  pointer: string,
+): KimiCodeConfig["prompts"] {
+  const record = requireRecord(raw, configPath, pointer);
+  const result: KimiCodeConfig["prompts"] = {};
+  for (const [id, value] of Object.entries(record)) {
+    const entryPointer = `${pointer}/${id}`;
+    const entry = requireRecord(value, configPath, entryPointer);
+    result[id] = { enabled: requireBoolean(entry.enabled, configPath, `${entryPointer}/enabled`) };
+  }
+  return result;
 }
 
 function validateProviderConfig(
