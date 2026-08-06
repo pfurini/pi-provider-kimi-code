@@ -5,13 +5,17 @@ This document mirrors the machine-readable table in
 of truth consumed by the identity middleware (`src/device.ts` resolver). Keep the
 two in lockstep; the middleware reads the data module, not this file.
 
-> The README privacy table (WS-I / PR 9) is generated from **this** file. Update
-> the data module and this doc together.
+> The README privacy table (WS-I / PR 9) is generated from `src/identity-modes.ts` (the
+> machine-readable D5 table in code — the same source of truth this document mirrors), via
+> `scripts/generate-privacy-table.ts`. Update the data module and this doc together; the README
+> table regenerates itself (`node scripts/generate-privacy-table.ts --write`) and needs no manual
+> edit.
 
 `provider.identityHeaders` selects the mode. Default: `native`.
 
-- `<V>` = `KIMI_UPSTREAM_VERSION` (currently `0.29.1`, not bumped in PR 4).
-- `<P>` = `PROVIDER_VERSION` (currently `0.6.9`).
+- `<V>` = `KIMI_UPSTREAM_VERSION` (`src/constants.ts` — no fixed value quoted here; this doc is not
+  test-gated the way the README table is, and a hardcoded snapshot would just rot again).
+- `<P>` = `PROVIDER_VERSION` (`src/constants.ts`, same note).
 - "none" = the header is not sent.
 
 ## Axes
