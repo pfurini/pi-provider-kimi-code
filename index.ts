@@ -630,6 +630,9 @@ export function KimiCode(overrides?: KimiCodeConfigPatch): ExtensionFactory {
 // (one install per ExtensionAPI handle); separate handles stay isolated.
 export function KimiTools(overrides?: KimiCodeConfigPatch): ExtensionFactory {
   return async (pi: ExtensionAPI) => {
+    // Same D1 gate as KimiCode(): the Moonshot tools use the fork-only forced-
+    // refresh path, which degrades silently on a published Pi.
+    assertKimiForkCapabilities(piForkCapabilities);
     claimSingleInstall(pi, "KimiTools");
     const cwd = process.cwd();
     const config = loadKimiCodeConfig(

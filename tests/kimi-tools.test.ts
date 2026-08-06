@@ -7,8 +7,10 @@
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
+import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 import type {
   ExtensionAPI,
@@ -20,6 +22,10 @@ import { KimiTools } from "../index.ts";
 
 function tempDir(name: string): string {
   return mkdtempSync(join(tmpdir(), `${name}-`));
+}
+
+function freshIndexModule(tag: string): Promise<typeof import("../index.ts")> {
+  return import(`../index.ts?${tag}`);
 }
 
 async function withHomeCwd<T>(dir: string, fn: () => T | Promise<T>): Promise<T> {
@@ -238,5 +244,51 @@ describe("duplicate tool-name detection (WS-G item 3, plan PR 7)", () => {
       assert.ok(rec.tools.includes("moonshot_search"));
       assert.ok(rec.activeTools.includes("moonshot_search"));
     });
+  });
+});
+
+// D1 fail-loudly activation policy. KimiTools' Moonshot tools use the same
+// fork-only forced-refresh path as KimiCode, so on a published (non-fork) Pi
+// they degrade silently: the refresh options are ignored and every stale-token
+// 401 surfaces as login-required. The pinned fork always satisfies the real
+// gate, so the only way to observe the failure path is to swap the gate module
+// for a throwing stub.
+describe("KimiTools() fork-capability gate (D1)", () => {
+  it("fails activation before registering anything when the gate rejects the build", async () => {
+    const gateUrl = pathToFileURL(
+      join(import.meta.dirname, "..", "src", "fork-capabilities.ts"),
+    ).href;
+    const stubUrl = pathToFileURL(
+      join(import.meta.dirname, "fork-capabilities-throwing-stub.ts"),
+    ).href;
+
+    const hooks = registerHooks({
+      resolve(specifier, context, nextResolve) {
+        const resolved = nextResolve(specifier, context);
+        return resolved.url === gateUrl ? { ...resolved, url: stubUrl } : resolved;
+      },
+    });
+
+    try {
+      const dir = tempDir("kimi-tools-gate");
+      const rec = makeRecordingPi();
+      // Fresh module graph so the stub is picked up rather than the copy the
+      // other cases in this file already loaded.
+      const { KimiTools: GatedKimiTools } = await freshIndexModule("kimi-tools-gate");
+
+      await withHomeCwd(dir, async () => {
+        await assert.rejects(
+          async () => {
+            await GatedKimiTools()(rec.pi);
+          },
+          (error: unknown) => error instanceof Error && /piForkCapabilities/.test(error.message),
+        );
+      });
+
+      assert.deepEqual(rec.tools, [], "the gate must run before any tool registration");
+      assert.deepEqual(rec.commands, [], "the gate must run before the settings command");
+    } finally {
+      hooks.deregister();
+    }
   });
 });

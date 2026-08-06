@@ -149,18 +149,29 @@ function kimiOverlayModel(overrides: Partial<Model<Api>> = {}): Model<Api> {
   } as Model<Api>;
 }
 
+// The gate must cover every marker package code depends on, not just one taken
+// as a proxy for the others: a build carrying a subset degrades silently
+// (ignored refresh options, mis-scoped hooks, unhardened OAuth errors).
+const REQUIRED_MARKERS = [
+  "composed-default-stream-fn",
+  "provider-event-model",
+  "force-oauth-refresh",
+  "kimi-oauth-error-hardening",
+  "unscoped-bare-agent-ambiguity",
+];
+
 describe("assertKimiForkCapabilities", () => {
   it("throws an actionable error naming the fork requirement when caps is undefined", () => {
     assert.throws(
       () => assertKimiForkCapabilities(undefined),
       (error: unknown) =>
         error instanceof Error &&
-        error.message.includes("composed-default-stream-fn") &&
+        REQUIRED_MARKERS.every((marker) => error.message.includes(marker)) &&
         /fork/i.test(error.message),
     );
   });
 
-  it("throws when caps is present but lacks the marker", () => {
+  it("throws when caps carries an unrelated marker only", () => {
     assert.throws(
       () => assertKimiForkCapabilities(new Set(["some-other-capability"])),
       (error: unknown) =>
@@ -168,15 +179,34 @@ describe("assertKimiForkCapabilities", () => {
     );
   });
 
-  it("resolves cleanly when caps has the marker", () => {
-    assert.doesNotThrow(() => assertKimiForkCapabilities(new Set(["composed-default-stream-fn"])));
+  for (const missing of REQUIRED_MARKERS) {
+    it(`throws naming only the missing marker when caps lacks ${missing}`, () => {
+      const partial = new Set(REQUIRED_MARKERS.filter((marker) => marker !== missing));
+      assert.throws(
+        () => assertKimiForkCapabilities(partial),
+        (error: unknown) => {
+          assert.ok(error instanceof Error);
+          assert.ok(error.message.includes(missing), `expected ${missing} to be named`);
+          for (const present of partial) {
+            assert.ok(!error.message.includes(present), `${present} is present, must not be named`);
+          }
+          return true;
+        },
+      );
+    });
+  }
+
+  it("resolves cleanly when caps has every required marker", () => {
+    assert.doesNotThrow(() => assertKimiForkCapabilities(new Set(REQUIRED_MARKERS)));
   });
 });
 
 describe("installed Pi build (guards dev/CI runs against the fork)", () => {
-  it("exposes piForkCapabilities containing composed-default-stream-fn", () => {
+  it("exposes piForkCapabilities containing every marker the gate requires", () => {
     assert.ok(piForkCapabilities, "expected piForkCapabilities to be exported by the fork build");
-    assert.ok(piForkCapabilities.has("composed-default-stream-fn"));
+    for (const marker of REQUIRED_MARKERS) {
+      assert.ok(piForkCapabilities.has(marker), `pinned fork must expose ${marker}`);
+    }
   });
 });
 
