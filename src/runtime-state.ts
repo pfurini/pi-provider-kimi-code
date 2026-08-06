@@ -7,7 +7,12 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 
-import type { KimiCodeConfig, KimiCodeConfigPatch, KimiResolvedModelConfig } from "./config.ts";
+import type {
+  KimiCodeConfig,
+  KimiCodeConfigPatch,
+  KimiResolvedModelConfig,
+  KimiToolName,
+} from "./config.ts";
 import type { KimiOAuthExtras } from "./models.ts";
 import type { ToolSchemaCache } from "./tool-schema.ts";
 
@@ -72,4 +77,14 @@ export interface KimiRuntimeState {
   // later WS-I PR; the capture lives here). Last-write-wins: a 401→refresh→retry
   // rebuilds the onResponse binding, so this holds the most recent attempt's id.
   lastTraceId?: string;
+  // WS-G item 3 (plan PR 7): tool names this factory has itself registered
+  // via pi.registerTool, so a later registration pass on the SAME factory
+  // (another session_start, a settings save) recognizes its own prior
+  // registration in pi.getAllTools() rather than misreading it as a foreign
+  // collision. Per-factory (WS-F), not a module global.
+  registeredKimiToolNames?: Set<KimiToolName>;
+  // Dedupe for the duplicate-tool-name warning below: per-factory (WS-F),
+  // unlike the process-global migration notices (config.ts) — this is a
+  // live registration-time diagnostic, not one-time migration documentation.
+  warnedDuplicateToolNames?: Set<KimiToolName>;
 }

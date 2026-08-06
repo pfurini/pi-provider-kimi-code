@@ -95,24 +95,56 @@ function buildKimiTool(toolName: KimiToolName, state: KimiRuntimeState) {
   return undefined;
 }
 
+// WS-G item 3 (plan PR 7): before claiming a Kimi tool's name, check whether
+// another source already provides it. A name we ourselves registered on an
+// earlier pass of THIS factory (tracked in state.registeredKimiToolNames, not
+// re-derived from pi.getAllTools()'s sourceInfo) is never a collision — only
+// a name some OTHER source owns is. On a genuine collision: warn once per
+// name (per-factory dedupe, WS-F) and skip both registration and activation,
+// so the tool stays off rather than silently shadowing (or being shadowed
+// by) the foreign one.
+function hasForeignToolNameCollision(
+  pi: ExtensionAPI,
+  state: KimiRuntimeState,
+  toolName: KimiToolName,
+): boolean {
+  if (state.registeredKimiToolNames?.has(toolName)) return false;
+  const collides = pi.getAllTools().some((tool) => tool.name === toolName);
+  if (!collides) return false;
+
+  state.warnedDuplicateToolNames ??= new Set();
+  if (!state.warnedDuplicateToolNames.has(toolName)) {
+    state.warnedDuplicateToolNames.add(toolName);
+    console.warn(
+      `[kimi-coding] "${toolName}" is already provided by another tool source; ` +
+        "skipping registration and leaving it inactive to avoid shadowing it.",
+    );
+  }
+  return true;
+}
+
 function registerConfiguredMoonshotTools(
   pi: ExtensionAPI,
   state: KimiRuntimeState,
   options: { updateActiveTools: boolean },
 ): void {
   const config = state.config;
+  const claimedByUs = new Set<KimiToolName>();
   for (const toolName of KIMI_TOOL_NAMES) {
-    if (config.tools[toolName].enabled) {
-      const tool = buildKimiTool(toolName, state);
-      if (tool) pi.registerTool(tool);
-    }
+    if (!config.tools[toolName].enabled) continue;
+    if (hasForeignToolNameCollision(pi, state, toolName)) continue;
+    const tool = buildKimiTool(toolName, state);
+    if (!tool) continue;
+    pi.registerTool(tool);
+    (state.registeredKimiToolNames ??= new Set()).add(toolName);
+    claimedByUs.add(toolName);
   }
 
   if (!options.updateActiveTools) return;
 
   const activeTools = new Set(pi.getActiveTools());
   for (const toolName of KIMI_TOOL_NAMES) {
-    if (config.tools[toolName].enabled) {
+    if (config.tools[toolName].enabled && claimedByUs.has(toolName)) {
       activeTools.add(toolName);
     } else {
       activeTools.delete(toolName);

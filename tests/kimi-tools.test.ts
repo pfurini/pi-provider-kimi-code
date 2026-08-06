@@ -10,7 +10,12 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { ExtensionAPI, ProviderConfig, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ProviderConfig,
+  ToolDefinition,
+  ToolInfo,
+} from "@earendil-works/pi-coding-agent";
 import { KimiTools } from "../index.ts";
 
 function tempDir(name: string): string {
@@ -38,15 +43,34 @@ interface Recorder {
   events: string[];
   counts: { registerProvider: number; unregisterProvider: number };
   sessionStart?: (event: unknown, ctx: unknown) => Promise<void> | void;
+  activeTools: string[];
 }
 
-function makeRecordingPi(): Recorder {
+function foreignToolInfo(name: string): ToolInfo {
+  // Distinct sourceInfo from anything this package would produce — the point
+  // is that name collision detection (WS-G item 3) must not depend on this
+  // shape, only on the name itself plus our own per-factory registration
+  // tracking (state.registeredKimiToolNames).
+  return {
+    name,
+    sourceInfo: {
+      path: "/some/other/extension.ts",
+      source: "some-other-extension",
+      scope: "user",
+      origin: "package",
+    },
+  } as unknown as ToolInfo;
+}
+
+function makeRecordingPi(options: { foreignTools?: string[] } = {}): Recorder {
+  const foreignTools = options.foreignTools ?? [];
   const rec: Recorder = {
     tools: [],
     commands: [],
     events: [],
     counts: { registerProvider: 0, unregisterProvider: 0 },
     pi: undefined as unknown as ExtensionAPI,
+    activeTools: [],
   };
   rec.pi = {
     registerProvider(_name: string, _config: ProviderConfig) {
@@ -56,7 +80,7 @@ function makeRecordingPi(): Recorder {
       rec.counts.unregisterProvider++;
     },
     registerTool(tool: ToolDefinition) {
-      rec.tools.push(tool.name);
+      if (!rec.tools.includes(tool.name)) rec.tools.push(tool.name);
     },
     registerCommand(name: string) {
       rec.commands.push(name);
@@ -66,9 +90,28 @@ function makeRecordingPi(): Recorder {
       if (name === "session_start") rec.sessionStart = handler;
     },
     getActiveTools() {
-      return [];
+      return rec.activeTools;
     },
-    setActiveTools() {},
+    setActiveTools(toolNames: string[]) {
+      rec.activeTools = [...toolNames];
+    },
+    getAllTools() {
+      return [
+        ...foreignTools.map((name) => foreignToolInfo(name)),
+        ...rec.tools.map(
+          (name) =>
+            ({
+              name,
+              sourceInfo: {
+                path: "kimi",
+                source: "pi-provider-kimi-code",
+                scope: "user",
+                origin: "package",
+              },
+            }) as unknown as ToolInfo,
+        ),
+      ];
+    },
   } as unknown as ExtensionAPI;
   return rec;
 }
@@ -129,6 +172,71 @@ describe("KimiTools() (tools + settings, no provider)", () => {
           error.message.includes("already installed") &&
           error.message.includes("ExtensionAPI"),
       );
+    });
+  });
+});
+
+describe("duplicate tool-name detection (WS-G item 3, plan PR 7)", () => {
+  it("a foreign tool with the same name is not overridden: warns once, skips registration and activation", async () => {
+    const dir = tempDir("kimi-tools");
+    const rec = makeRecordingPi({ foreignTools: ["moonshot_search"] });
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "));
+
+    try {
+      await withHomeCwd(dir, async () => {
+        await KimiTools({ tools: { moonshot_search: { enabled: true } } })(rec.pi);
+        await rec.sessionStart?.({}, { cwd: dir, modelRegistry: {} });
+      });
+    } finally {
+      console.warn = originalWarn;
+    }
+
+    assert.ok(!rec.tools.includes("moonshot_search"), "must not register over a foreign tool");
+    assert.ok(!rec.activeTools.includes("moonshot_search"), "must not claim activation");
+    assert.equal(warnings.length, 1, "the collision notice fires once (per-factory dedupe)");
+    assert.match(warnings[0]!, /moonshot_search/);
+  });
+
+  it("no collision: registers and activates as today", async () => {
+    const dir = tempDir("kimi-tools");
+    const rec = makeRecordingPi();
+
+    await withHomeCwd(dir, async () => {
+      await KimiTools({ tools: { moonshot_search: { enabled: true } } })(rec.pi);
+      await rec.sessionStart?.({}, { cwd: dir, modelRegistry: {} });
+    });
+
+    assert.ok(rec.tools.includes("moonshot_search"));
+    assert.ok(rec.activeTools.includes("moonshot_search"));
+  });
+
+  it("a tool we ourselves registered earlier this session is not treated as a foreign collision on a later pass", async () => {
+    const dir = tempDir("kimi-tools");
+    const rec = makeRecordingPi();
+
+    await withHomeCwd(dir, async () => {
+      await KimiTools({ tools: { moonshot_search: { enabled: true } } })(rec.pi);
+      // First pass: registers moonshot_search (nothing else provides that name yet).
+      await rec.sessionStart?.({}, { cwd: dir, modelRegistry: {} });
+      assert.ok(rec.tools.includes("moonshot_search"));
+
+      const warnings: string[] = [];
+      const originalWarn = console.warn;
+      console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "));
+      try {
+        // Second pass on the SAME factory: pi.getAllTools() now reflects our
+        // own earlier registration — a naive "any entry with this name is
+        // foreign" check would misread that as a collision.
+        await rec.sessionStart?.({}, { cwd: dir, modelRegistry: {} });
+      } finally {
+        console.warn = originalWarn;
+      }
+
+      assert.equal(warnings.length, 0, "our own prior registration must not warn as a collision");
+      assert.ok(rec.tools.includes("moonshot_search"));
+      assert.ok(rec.activeTools.includes("moonshot_search"));
     });
   });
 });

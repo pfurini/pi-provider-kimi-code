@@ -161,6 +161,17 @@ function makePi() {
     setActiveTools(toolNames: string[]) {
       activeTools = [...toolNames];
     },
+    getAllTools() {
+      return tools.map((tool) => ({
+        name: tool.name,
+        sourceInfo: {
+          path: "kimi",
+          source: "pi-provider-kimi-code",
+          scope: "user",
+          origin: "package",
+        },
+      }));
+    },
   } as unknown as ExtensionAPI;
   const emit = async (eventName: string, event: unknown, ctx: unknown) => {
     for (const handler of eventHandlers.get(eventName) ?? []) {
