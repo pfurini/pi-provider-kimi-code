@@ -356,6 +356,40 @@ describe("before_provider_request hook (WS-E)", () => {
       "the overlay's second pass must restore the chosen effort",
     );
   });
+
+  it("threads state.reasoningKey through buildNormalizeCtx into the wire back-fill (R2)", () => {
+    // Pins the thread state.reasoningKey -> buildNormalizeCtx -> payload ctx: a
+    // non-default key must reach the preserved-thinking back-fill, so a future
+    // edit that drops `reasoningKey: state.reasoningKey` from buildNormalizeCtx
+    // (compiles fine — the field is optional) is caught, not masked by the
+    // fail-closed default. buildNormalizeCtx omits reasoning, so for a normal
+    // model resolveThinkingLevel is undefined and the incoming thinking block
+    // survives verbatim, letting the openai-completions back-fill run.
+    const state = makeState({ reasoningKey: "reasoning" });
+    const handler = captureRequestHook(state);
+    const payload: JsonRecord = {
+      thinking: { type: "enabled", keep: "all" },
+      messages: [
+        {
+          role: "assistant",
+          tool_calls: [
+            { id: "call-1", type: "function", function: { name: "read", arguments: "{}" } },
+          ],
+        },
+        { role: "tool", tool_call_id: "call-1", content: "ok" },
+      ],
+    };
+
+    const result = handler({
+      type: "before_provider_request",
+      model: model(),
+      payload,
+    }) as JsonRecord;
+
+    const messages = result.messages as JsonRecord[];
+    assert.equal(messages[0]?.reasoning, "", "state.reasoningKey must reach the wire back-fill");
+    assert.equal(messages[0]?.reasoning_content, undefined);
+  });
 });
 
 describe("before_provider_headers hook (WS-E identity middleware)", () => {
