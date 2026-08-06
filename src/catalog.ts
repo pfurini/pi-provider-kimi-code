@@ -332,12 +332,11 @@ export function createKimiRefreshModels(
         // The 401 body must never be left dangling, whether or not a
         // refresh is even attempted below.
         await drainResponseBody(response);
-        const rejectedToken = token;
-        const refreshed = await forceRefreshKimiAuth(state.modelRegistry, rejectedToken, {
+        const refreshed = await forceRefreshKimiAuth(state.modelRegistry, token, {
           signal,
         });
         // forceRefreshKimiAuth already returns null unless the store
-        // rotated to a token DIFFERENT from rejectedToken, so "retry only
+        // rotated to a token DIFFERENT from the rejected one, so "retry only
         // if the credential differs" is enforced by its contract — no extra
         // comparison needed here.
         if (!refreshed) return cachedModels;

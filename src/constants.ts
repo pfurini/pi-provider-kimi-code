@@ -54,8 +54,6 @@ export const KIMI_CODE_USER_AGENT = createKimiUserAgent({
   productName: "kimi-code-cli",
   version: KIMI_UPSTREAM_VERSION,
 });
-export const KIMI_PLATFORM = "kimi_code_cli";
-
 export function getKimiCodeHome(): string {
   const value = process.env.KIMI_CODE_HOME?.trim();
   return value || join(os.homedir(), ".kimi-code");
