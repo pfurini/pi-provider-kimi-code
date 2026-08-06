@@ -207,7 +207,10 @@ reasoning capability a user sees comes from Pi's own `kimi-coding` provider unto
 onto the override transport, overlaying only fields the live catalog positively advertises
 (display name, context length, thinking/effort support) — native always wins for anything the
 catalog is silent about (compat flags, cost, output limits; §6). `createKimiRefreshModels`
-(`src/catalog.ts`, WS-C) implements the fork's `RefreshModelsContext` contract: it reads
+(`src/catalog.ts`, WS-C) — registered only in `kimi-override` mode
+(`src/provider-override.ts:36`); native mode never runs this path and always reports catalog
+source `"native"` (`describeCatalogSource`) — implements the fork's `RefreshModelsContext`
+contract: it reads
 `GET {base}/v1/models`, persists **native-shaped** models only into Pi's shared model store
 (`isCompatibleStoredModel` rejects any `openai-completions`-api or override-`baseUrl` entry), and
 returns the override-shaped list for the in-memory catalog. This is the mechanism behind the
