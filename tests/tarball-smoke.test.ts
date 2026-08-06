@@ -132,6 +132,15 @@ describe("tarball manifest (npm pack --dry-run, offline)", () => {
     const notStripSafe = new Set(
       manifest.files.filter((f) => !f.stripSafe).map((f) => f.vendoredPath),
     );
+    // Pins the exception set itself (tests/vendor-drift.test.ts only pins
+    // file count + SHA-256, not the stripSafe flag values): a second file
+    // flipping to stripSafe: false must not silently drop out of this
+    // parse check without anyone noticing.
+    assert.equal(
+      notStripSafe.size,
+      1,
+      `expected exactly one stripSafe:false vendor file (reasoning-key.ts), found: ${[...notStripSafe].join(", ")}`,
+    );
 
     const tsPaths = paths.filter((p) => p.endsWith(".ts"));
     assert.ok(tsPaths.includes("index.ts"), "index.ts is packed");

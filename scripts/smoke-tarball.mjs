@@ -10,7 +10,7 @@
  * (or needs) the pinned Pi fork symlinks under node_modules/@earendil-works.
  *
  * Usage:
- *   node scripts/smoke-tarball.mjs                # installs to <scratchpad>/tarball-smoke
+ *   node scripts/smoke-tarball.mjs                # installs to <os tmpdir>/pi-provider-kimi-code-smoke
  *   SMOKE_DIR=/tmp/foo node scripts/smoke-tarball.mjs   # CI: $RUNNER_TEMP/smoke
  *
  * Exits non-zero on any failure; prints a human summary on success.
@@ -18,15 +18,13 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
+import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import process from "node:process";
 
 const packageRoot = resolve(new URL("..", import.meta.url).pathname);
 
-const defaultSmokeDir = join(
-  "/private/tmp/claude-501/-Users-paolof-Developer-ai-pi-provider-kimi-code/dc675dc3-ca3d-4dfc-84c5-737ad4cb6946/scratchpad",
-  "tarball-smoke",
-);
+const defaultSmokeDir = join(tmpdir(), "pi-provider-kimi-code-smoke");
 const smokeDir = resolve(process.env.SMOKE_DIR || defaultSmokeDir);
 
 // Same allowed set + strip-safety exception as tests/tarball-smoke.test.ts
@@ -60,6 +58,8 @@ function walk(dir, base = dir, acc = []) {
   }
   return acc;
 }
+
+mkdirSync(smokeDir, { recursive: true });
 
 console.log(`[smoke-tarball] packing ${packageRoot}`);
 const packOutput = execFileSync("npm", ["pack", "--json", "--pack-destination", smokeDir], {

@@ -57,15 +57,24 @@ per-release.
    (if run in CI via `workflow_dispatch`) or a durable local log, and the
    full tap output.
 
-4. **Trigger the release:** `!release minor` on the release PR (or
-   `workflow_dispatch` on `release-command.yml` with `release_type: minor`),
-   producing tag `v0.7.0`. `create-tag`'s idempotency guard (R1) means this
-   is safe even though `package.json` is already at `0.7.0` from this PR's
-   pre-bump — it skips `npm version` and the commit, and still creates and
-   pushes the tag.
+4. **Trigger the release: dispatch `release-command.yml` via
+   `workflow_dispatch`** with `release_type: minor` and `ref` left at its
+   default (`main`), producing tag `v0.7.0` on main's tip — the exact commit
+   whose CI just went green in step 1. `create-tag`'s idempotency guard (R1)
+   means this is safe even though `package.json` is already at `0.7.0` from
+   this PR's pre-bump — it skips `npm version` and the commit, and still
+   creates and pushes the tag.
 
-5. **Confirm `ci.yml` is green on the tag's exact commit** (not just the
-   branch head at some earlier point).
+   Do **not** use the `!release minor` PR-comment path here: `create-tag`
+   tags `pr.head.ref` (the PR branch tip), not `main`. `verify-tag-ci`
+   (`release-on-tag.yml`) requires a successful `ci.yml` run whose
+   `head_sha` equals the tag's commit exactly — after step 1's merge, that
+   run only exists for main's merge commit, not for a PR branch tip. The
+   comment path is fine mid-development (releasing a PR branch before
+   merge); it is the wrong tool for the post-merge 0.7.0 release.
+
+5. **Confirm `ci.yml` is green on the tag's exact commit** (main's merge
+   commit from step 1 — not just the branch head at some earlier point).
 
 6. **Approve the `release-live-e2e` GitHub Environment and dispatch
    `release-on-tag.yml`** (`workflow_dispatch`) with `tag: v0.7.0` and
