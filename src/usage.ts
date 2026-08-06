@@ -5,7 +5,8 @@ import {
   resolveKimiAuth,
 } from "./auth.ts";
 import { getBaseUrl } from "./constants.ts";
-import { getKimiProviderHeaders } from "./device.ts";
+import { resolveKimiIdentityHeaders } from "./device.ts";
+import type { IdentityMode } from "./identity-modes.ts";
 
 const RESET_TIME_KEYS = [
   "resetTime",
@@ -315,11 +316,11 @@ export function buildKimiUsageUrl(baseUrl = getBaseUrl("openai")): string {
   return normalized.endsWith("/v1") ? `${normalized}/usages` : `${normalized}/v1/usages`;
 }
 
-function fetchKimiUsage(token: string, signal: AbortSignal): Promise<Response> {
+function fetchKimiUsage(token: string, signal: AbortSignal, mode: IdentityMode): Promise<Response> {
   return fetch(buildKimiUsageUrl(), {
     method: "GET",
     headers: {
-      ...getKimiProviderHeaders(),
+      ...resolveKimiIdentityHeaders(mode, "usage"),
       Authorization: `Bearer ${token}`,
     },
     signal,
@@ -332,17 +333,20 @@ export async function fetchKimiUsageSnapshot(
     token?: string;
     registry?: KimiAuthRegistry;
     refreshOnUnauthorized?: boolean;
+    // D5 usage-class identity mode. Omitted → kimi-code-compatible.
+    identityHeaders?: IdentityMode;
   } = {},
 ): Promise<KimiUsageSnapshot> {
   const token = options.token ?? (await getKimiUsageToken(options.registry));
   if (!token) {
     return { summary: "Usage: missing credentials. Run /login kimi-coding." };
   }
+  const mode = options.identityHeaders ?? "kimi-code-compatible";
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? 15_000);
   try {
-    let response = await fetchKimiUsage(token, controller.signal);
+    let response = await fetchKimiUsage(token, controller.signal, mode);
     if (response.status === 401) {
       // Drain before the forced refresh + retry (or before falling through
       // to `!response.ok`) — the 401 body must never be left dangling,
@@ -352,7 +356,7 @@ export async function fetchKimiUsageSnapshot(
         const refreshed = await forceRefreshKimiAuth(options.registry, token, {
           signal: controller.signal,
         });
-        if (refreshed) response = await fetchKimiUsage(refreshed, controller.signal);
+        if (refreshed) response = await fetchKimiUsage(refreshed, controller.signal, mode);
       }
     }
     if (!response.ok) {

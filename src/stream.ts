@@ -347,6 +347,7 @@ function streamKimi(
           uploadKimiFile(token, mimeType, data, state.config.uploads.thresholdBytes, {
             refreshAccessToken: boundRefreshAccessToken,
             signal: options?.signal,
+            identityHeaders: state.config.provider.identityHeaders,
           })
       : undefined;
     // Only forward apiKey if this call is actually apiKey-mode — never

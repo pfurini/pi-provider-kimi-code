@@ -65,6 +65,30 @@ describe("moonshot_search", () => {
     ]);
   });
 
+  it("honors the D5 identity mode: native sends no X-Msh-* but keeps the tool-call id", async () => {
+    const calls: Array<{ init: RequestInit }> = [];
+    const mockFetch: typeof fetch = async (_input, init) => {
+      calls.push({ init: init ?? {} });
+      return new Response(JSON.stringify({ search_results: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+    const tool = buildMoonshotSearchTool({
+      deps: { fetch: mockFetch, getAccessToken: async () => "oauth-token" },
+      identityHeaders: "native",
+    });
+
+    await tool.execute("tool-call-2", { query: "q" }, undefined, undefined, undefined as never);
+
+    const headers = calls[0].init.headers as Record<string, string>;
+    // Identity is native → no X-Msh-* and no kimi UA on the search (fetch/search)
+    // class; the tool-call protocol header stays regardless of mode.
+    assert.equal(headers["X-Msh-Platform"], undefined);
+    assert.equal(headers["User-Agent"], "pi-provider-kimi-code/0.6.9");
+    assert.equal(headers["X-Msh-Tool-Call-Id"], "tool-call-2");
+  });
+
   it("uses KIMI_CODE_BASE_URL when provided", async () => {
     const original = process.env.KIMI_CODE_BASE_URL;
     const calls: Array<{ url: string; init: RequestInit }> = [];

@@ -132,7 +132,7 @@ export function buildMoonshotSearchTool(options: BuildKimiToolOptions = {}) {
         const response = await fetchWithAuthRetry(deps, accessToken, (token) =>
           deps.fetch(`${getKimiBaseV1()}/search`, {
             method: "POST",
-            headers: buildHeaders(token, toolCallId),
+            headers: buildHeaders(options.identityHeaders, "search", token, toolCallId),
             body: JSON.stringify({ text_query: params.query }),
             signal: timeout.signal,
           }),
@@ -189,7 +189,7 @@ export function buildMoonshotFetchTool(options: BuildKimiToolOptions = {}) {
           deps.fetch(`${getKimiBaseV1()}/fetch`, {
             method: "POST",
             headers: {
-              ...buildHeaders(token, toolCallId),
+              ...buildHeaders(options.identityHeaders, "fetch", token, toolCallId),
               Accept: "text/markdown",
             },
             body: JSON.stringify({ url: params.url }),

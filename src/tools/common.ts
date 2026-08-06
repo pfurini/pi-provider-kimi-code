@@ -11,7 +11,8 @@ import {
   resolveKimiAuth,
 } from "../auth.ts";
 import { getBaseUrl } from "../constants.ts";
-import { getKimiProviderHeaders } from "../device.ts";
+import { resolveKimiIdentityHeaders } from "../device.ts";
+import type { IdentityMode, RequestClass } from "../identity-modes.ts";
 
 export const KIMI_TOOL_TIMEOUT_MS = 180_000;
 
@@ -26,6 +27,11 @@ export interface BuildKimiToolOptions {
   defaultCollapsed?: boolean;
   /** Threaded from KimiRuntimeState.modelRegistry (index.ts). */
   registry?: KimiAuthRegistry;
+  /**
+   * D5 identity mode for the tool's request class (from
+   * state.config.provider.identityHeaders). Omitted → kimi-code-compatible.
+   */
+  identityHeaders?: IdentityMode;
 }
 
 function defaultGetAccessToken(
@@ -100,9 +106,17 @@ export function getKimiDatasourceUrl(): string {
   return `${getKimiBaseV1()}/tools`;
 }
 
-export function buildHeaders(accessToken: string, toolCallId: string): Record<string, string> {
+// X-Msh-Tool-Call-Id is the datasource tool-call protocol header, NOT identity —
+// it is always sent regardless of mode. The D5 identity set (UA / X-Msh-*) rides
+// on top per (mode, requestClass).
+export function buildHeaders(
+  mode: IdentityMode | undefined,
+  requestClass: RequestClass,
+  accessToken: string,
+  toolCallId: string,
+): Record<string, string> {
   return {
-    ...getKimiProviderHeaders(),
+    ...resolveKimiIdentityHeaders(mode ?? "kimi-code-compatible", requestClass),
     Authorization: `Bearer ${accessToken}`,
     "Content-Type": "application/json",
     "X-Msh-Tool-Call-Id": toolCallId,

@@ -183,7 +183,9 @@ export function buildKimiDatasourceTool(options: BuildKimiToolOptions = {}) {
         const response = await fetchWithAuthRetry(deps, accessToken, (token) =>
           deps.fetch(getKimiDatasourceUrl(), {
             method: "POST",
-            headers: buildHeaders(token, toolCallId),
+            // datasource is deleted in PR 5; reuse the "search" request class
+            // for its identity until then (out-of-scope churn otherwise).
+            headers: buildHeaders(options.identityHeaders, "search", token, toolCallId),
             body: JSON.stringify(body),
             signal: timeout.signal,
           }),

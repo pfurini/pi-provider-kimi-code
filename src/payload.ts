@@ -8,7 +8,8 @@ import type { CacheRetention, ThinkingLevel } from "@earendil-works/pi-ai";
 import type { KimiResolvedModelConfig, ModelReasoningEntry } from "./config.ts";
 
 import { getBaseUrl } from "./constants.ts";
-import { getKimiProviderHeaders } from "./device.ts";
+import { resolveKimiIdentityHeaders } from "./device.ts";
+import type { IdentityMode } from "./identity-modes.ts";
 import { type ToolSchemaCache, optimizeToolSchemas } from "./schema-dedup.ts";
 
 // =============================================================================
@@ -124,6 +125,8 @@ export interface UploadKimiFileDeps {
   // global.
   refreshAccessToken?: (currentToken: string) => Promise<string | null>;
   signal?: AbortSignal;
+  // D5 uploads-class identity mode. Omitted → kimi-code-compatible.
+  identityHeaders?: IdentityMode;
 }
 
 async function noRefreshAvailable(): Promise<string | null> {
@@ -168,10 +171,14 @@ export async function uploadKimiFile(
     );
   }
 
+  const uploadIdentity = resolveKimiIdentityHeaders(
+    deps?.identityHeaders ?? "kimi-code-compatible",
+    "uploads",
+  );
   const postUpload = (token: string) =>
     fetchImpl(uploadUrl, {
       method: "POST",
-      headers: { ...getKimiProviderHeaders(), Authorization: `Bearer ${token}` },
+      headers: { ...uploadIdentity, Authorization: `Bearer ${token}` },
       body: formData,
       ...(deps?.signal ? { signal: deps.signal } : {}),
     });

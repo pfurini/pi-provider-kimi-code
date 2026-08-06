@@ -7,7 +7,8 @@ import type { KimiModelMetadata, KimiOAuthExtras } from "./models.ts";
 import { KIMI_CODING_MODEL_ID, KIMI_MODEL_CATALOG_VERSION } from "./models.ts";
 
 import { type KimiWireProtocol, getBaseUrl } from "./constants.ts";
-import { getKimiProviderHeaders } from "./device.ts";
+import { resolveKimiIdentityHeaders } from "./device.ts";
+import type { IdentityMode } from "./identity-modes.ts";
 import { drainResponseBody } from "./auth.ts";
 
 const DEFAULT_DISCOVERY_TIMEOUT_MS = 2500;
@@ -20,6 +21,9 @@ export interface DiscoverKimiModelMetadataOptions {
   // this module never holds a lock, so there is nothing this callback could
   // re-enter.
   refreshAccessToken?: (currentToken: string) => Promise<string | null>;
+  // D5 catalog-class identity mode (from state.config.provider.identityHeaders).
+  // Omitted → kimi-code-compatible (the pre-PR-4 wire behavior).
+  identityHeaders?: IdentityMode;
 }
 
 interface KimiServerModel {
@@ -117,11 +121,15 @@ export async function discoverKimiModelMetadata(
   const controller = new AbortController();
   const timeout =
     timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs).unref() : undefined;
+  const identity = resolveKimiIdentityHeaders(
+    options.identityHeaders ?? "kimi-code-compatible",
+    "catalog",
+  );
   const requestModels = (token: string, signal: AbortSignal) =>
     fetch(modelsUrl, {
       signal,
       headers: {
-        ...getKimiProviderHeaders(),
+        ...identity,
         Authorization: `Bearer ${token}`,
         Accept: "application/json",
       },

@@ -74,6 +74,7 @@ function buildKimiTool(toolName: KimiToolName, state: KimiRuntimeState) {
   const opts = {
     defaultCollapsed: state.config.tools[toolName].default_collapsed,
     registry: state.modelRegistry,
+    identityHeaders: state.config.provider.identityHeaders,
   };
   if (toolName === "moonshot_search") return buildMoonshotSearchTool(opts);
   if (toolName === "moonshot_fetch") return buildMoonshotFetchTool(opts);
@@ -143,6 +144,7 @@ async function refreshModelExtras(state: KimiRuntimeState, token: string | null)
   if (!token) return false;
   const extras = await discoverKimiModelMetadata(token, state.config.protocol, {
     refreshAccessToken: (rejectedToken) => forceRefreshKimiAuth(state.modelRegistry, rejectedToken),
+    identityHeaders: state.config.provider.identityHeaders,
   });
   if (Object.keys(extras).length === 0) return false;
   Object.assign(state.modelExtras, extras);
@@ -176,7 +178,11 @@ async function openSettingsMenu(
   const resolvedAuth = await resolveKimiAuth(state.modelRegistry, "usage");
   const usageToken = resolvedAuth?.token ?? null;
   const [usageSnapshot, modelsRefreshed] = await Promise.all([
-    fetchKimiUsageSnapshot({ token: usageToken ?? undefined, registry: state.modelRegistry }),
+    fetchKimiUsageSnapshot({
+      token: usageToken ?? undefined,
+      registry: state.modelRegistry,
+      identityHeaders: state.config.provider.identityHeaders,
+    }),
     refreshModelExtras(state, usageToken),
   ]);
   if (modelsRefreshed) await registerKimiProvider(pi, state);
