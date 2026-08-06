@@ -7,10 +7,12 @@ import {
   type KimiCodeConfigSources,
 } from "../src/config.ts";
 import { PROVIDER_VERSION } from "../src/constants.ts";
+import type { PromptAddendum } from "../src/prompt-addenda.ts";
 import {
   buildConfigScopeTitle,
   buildKimiMainTitle,
   buildSettingsTheme,
+  formatActiveAddenda,
   formatByteSize,
   formatProtocolStatus,
   formatScopeDescription,
@@ -153,6 +155,62 @@ describe("settings title, status, and menu helpers", () => {
       homeRelative("C:\\Users\\kimi\\.pi\\providers\\kimi-coding\\config.json", "C:\\Users\\kimi"),
       "~\\.pi\\providers\\kimi-coding\\config.json",
     );
+  });
+});
+
+describe("formatActiveAddenda (Slice C, plan PR 6)", () => {
+  // Injected test catalog (never depends on shipped content), so these tests
+  // stay stable regardless of what the shipped catalog contains.
+  const catalog: PromptAddendum[] = [
+    {
+      id: "addendum-a",
+      version: "1.2.0",
+      appliesTo: ["k3"],
+      rationale: ["test fixture"],
+      text: "A",
+    },
+    {
+      id: "addendum-b",
+      version: "0.4.1",
+      appliesTo: ["kimi-for-coding"],
+      rationale: ["test fixture"],
+      text: "B",
+    },
+  ];
+
+  it("lists a line per enabled addendum, computed from config alone", () => {
+    // R5: no provider/handler present here — proves /kimi-settings renders
+    // identically under KimiTools(), which never registers before_agent_start.
+    const activeConfig = config({
+      prompts: { "addendum-a": { enabled: true }, "addendum-b": { enabled: false } },
+    });
+
+    assert.equal(formatActiveAddenda(activeConfig, catalog), "- addendum-a v1.2.0 (enabled)");
+  });
+
+  it("lists every enabled addendum in catalog order", () => {
+    const activeConfig = config({
+      prompts: { "addendum-a": { enabled: true }, "addendum-b": { enabled: true } },
+    });
+
+    assert.equal(
+      formatActiveAddenda(activeConfig, catalog),
+      ["- addendum-a v1.2.0 (enabled)", "- addendum-b v0.4.1 (enabled)"].join("\n"),
+    );
+  });
+
+  it("returns 'none' when every addendum is off", () => {
+    const offConfig = config({
+      prompts: { "addendum-a": { enabled: false }, "addendum-b": { enabled: false } },
+    });
+
+    assert.equal(formatActiveAddenda(offConfig, catalog), "none");
+  });
+
+  it("treats a missing prompts entry as disabled", () => {
+    const missingConfig = config({ prompts: {} });
+
+    assert.equal(formatActiveAddenda(missingConfig, catalog), "none");
   });
 });
 

@@ -71,6 +71,7 @@ import { isKimiProjectConfigApproved } from "./src/project-trust.ts";
 import {
   type KimiConfigScope,
   buildSettingsTheme,
+  formatActiveAddenda,
   formatByteSize,
   formatScopeDescription,
   parseByteSizeInput,
@@ -374,6 +375,12 @@ async function openSettingsMenu(
         const authSourceLines = authSource
           ? [truncateToWidth(theme.fg("dim", `  Auth source: ${authSource}`), width)]
           : [];
+        // WS-L (plan PR 6): computed from config alone (R5), so this renders
+        // identically under KimiTools(), which never registers
+        // registerKimiPromptAddenda.
+        const addendaLines = formatActiveAddenda(state.config)
+          .split("\n")
+          .map((line) => truncateToWidth(`  ${line}`, width));
         return [
           truncateToWidth(
             theme.fg("accent", theme.bold(`Kimi settings (provider v${PROVIDER_VERSION})`)),
@@ -383,6 +390,9 @@ async function openSettingsMenu(
           truncateToWidth(theme.fg("accent", theme.bold("Kimi usage")), width),
           ...usageLines,
           ...authSourceLines,
+          "",
+          truncateToWidth(theme.fg("accent", theme.bold("Active prompt addendum")), width),
+          ...addendaLines,
           "",
           ...list.render(width),
         ];

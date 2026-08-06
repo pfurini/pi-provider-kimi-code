@@ -13,6 +13,7 @@ import {
 } from "./config.ts";
 import { PROVIDER_VERSION } from "./constants.ts";
 import type { KimiOAuthExtras } from "./models.ts";
+import { KIMI_PROMPT_ADDENDA, type PromptAddendum } from "./prompt-addenda.ts";
 
 export type KimiConfigScope = "project" | "home";
 
@@ -60,6 +61,20 @@ export function setProtocol(
 
 export function setUploadThreshold(config: KimiCodeConfig, thresholdBytes: number): KimiCodeConfig {
   return { ...config, uploads: { ...config.uploads, thresholdBytes } };
+}
+
+// Computed from config alone (R5, WS-L / plan PR 6): no provider or
+// before_agent_start handler is consulted, so /kimi-settings renders this
+// identically under KimiCode() and KimiTools() (the latter never registers
+// registerKimiPromptAddenda).
+export function formatActiveAddenda(
+  config: KimiCodeConfig,
+  catalog: readonly PromptAddendum[] = KIMI_PROMPT_ADDENDA,
+): string {
+  const lines = catalog
+    .filter((addendum) => config.prompts[addendum.id]?.enabled === true)
+    .map((addendum) => `- ${addendum.id} v${addendum.version} (enabled)`);
+  return lines.length > 0 ? lines.join("\n") : "none";
 }
 
 export function buildKimiMainTitle(
