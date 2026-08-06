@@ -6,6 +6,10 @@ on:
     branches:
       - main
   workflow_dispatch:
+  schedule:
+    # Weekly, not per-PR (WS-K): vendor drift is slow-moving, and check:vendor
+    # needs no kimi-code checkout (R6) so this job is cheap to run on a cron.
+    - cron: "0 6 * * 1"
 
 permissions:
   contents: read
@@ -41,6 +45,8 @@ jobs:
       - name: Install pinned Pi fork build
         run: node scripts/setup-pi-fork.mjs ${{ steps.fork-cache.outputs.cache-hit == 'true' && '--no-build' || '' }}
 
+      # The tests/*.test.ts glob below already includes tests/agent-fallback.test.ts
+      # (review B2) — no separate invocation needed (plan PR 10, R7).
       - name: Test with coverage
         id: coverage
         shell: bash
@@ -117,6 +123,11 @@ jobs:
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Tarball smoke (plan PR 10)
+        env:
+          SMOKE_DIR: ${{ runner.temp }}/smoke
+        run: node scripts/smoke-tarball.mjs
+
       - name: Comment coverage and package size
         if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
         uses: actions/github-script@v9
@@ -191,3 +202,26 @@ jobs:
 
       - name: Type check
         run: npm run check
+
+  # Scheduled-only: no kimi-code checkout, no network (R6) — recomputes
+  # on-disk SHA-256 against vendor/manifest.json. Gated off pull_request/push
+  # so adding `schedule:` above does not run this on every PR/push too.
+  check-vendor:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    name: check vendor drift (scheduled)
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check vendor drift
+        run: npm run check:vendor
