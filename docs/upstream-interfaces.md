@@ -60,17 +60,28 @@ shims beside them (`_base/errors/errors.ts`, `kosong/protocol/errors.ts`,
 - `extractReasoning(source, explicitKey?): { key; value } | undefined`.
 - `class ReasoningKeyDialect` — `observe(source)` learns the inbound key,
   `outboundKey()` echoes it (explicit ?? detected ?? default). No imports.
-  **Consumer:** `src/payload.ts` replaces the hard-coded `"reasoning_content"`
-  echo literal with a per-factory `dialect.outboundKey()` held in
-  `KimiRuntimeState` (PR 5 commit 3).
+  **Intended consumer:** `src/payload.ts` would replace the hard-coded
+  `"reasoning_content"` echo literal with a per-factory `dialect.outboundKey()`.
 
-  **Deferral (R2):** PR 5 wires the *echo* side only. True inbound observation is
-  out of reach today — `StreamOptions.onResponse` / `after_provider_response`
-  expose `{status, headers}` but never the response body, so the overlay cannot
-  see which key the server actually sent. Behavior is identical against the real
-  Kimi server (Moonshot uses `reasoning_content`, the default). Inbound
-  observation belongs to the §8 `post` response-stream middleware that retires
-  the overlay.
+  **Blocker — not runtime-loadable under strip-only (deferred, R2).**
+  `reasoning-key.ts` uses a TypeScript *parameter property*
+  (`constructor(private readonly _explicitKey?: string)`), which Node's
+  type-strip loader rejects at import time (`ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX:
+  TypeScript parameter property is not supported in strip-only mode`) — the same
+  loader the verification gate uses (`node --test tests/*.test.ts`). Because the
+  vendored file must stay byte-verbatim (I9), the `ReasoningKeyDialect` class
+  cannot be instantiated at runtime until this package ships a transpile step
+  (the other three agent-core-v2 vendored files are strip-safe and ARE consumed
+  at runtime). The file is vendored for provenance and byte-drift detection; its
+  behavior is contract-tested by bytes, not by import.
+
+  This is on top of the observation deferral: `StreamOptions.onResponse` /
+  `after_provider_response` expose only `{status, headers}`, never the response
+  body, so the overlay cannot learn which key the server sent. The current
+  hard-coded `"reasoning_content"` echo is already the correct §4.4 behavior
+  against the real Kimi server (`DEFAULT_REASONING_KEY` is `reasoning_content`);
+  both the outbound dialect wiring and inbound observation belong to the §8
+  `post` response-stream middleware that retires the overlay.
 
 ## `oauth/identity.ts` and `oauth/constants.ts`
 
