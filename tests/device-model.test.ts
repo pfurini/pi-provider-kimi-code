@@ -1,5 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { computeDeviceModel, parseMacProductVersion } from "../src/device.ts";
 
 // The macOS product version comes out of SystemVersion.plist rather than a
@@ -145,5 +150,47 @@ describe("computeDeviceModel", () => {
       computeDeviceModel({ platform: "linux", release: "6.8.0", arch: "" }),
       "Linux 6.8.0",
     );
+  });
+});
+
+// Plan D5: "device ID lazy, UUID, 0o700/0o600". The file is shared with a real
+// kimi-code install, so a mint that diverges from upstream's randomUUID() is
+// wire-visible (X-Msh-Device-Id) and can hand the official CLI a malformed id.
+// DEVICE_ID_PATH is resolved at import time, so the mint has to be exercised in
+// a subprocess with its own KIMI_CODE_HOME.
+describe("device id minting (plan D5)", () => {
+  const deviceModuleUrl = pathToFileURL(join(import.meta.dirname, "..", "src", "device.ts")).href;
+
+  function mintInFreshHome(): { home: string; deviceId: string } {
+    // The home itself must NOT exist yet: mkdirSync's mode is ignored for an
+    // existing directory, so pre-creating it would make the 0o700 assertion
+    // vacuous. mkdtemp only makes the parent.
+    const home = join(mkdtempSync(join(tmpdir(), "kimi-device-id-")), "home");
+    const script = `
+      const { getKimiProviderHeaders } = await import(${JSON.stringify(deviceModuleUrl)});
+      const headers = getKimiProviderHeaders({ identityMode: "kimi-code-compatible" });
+      process.stdout.write(headers["X-Msh-Device-Id"] ?? "");
+    `;
+    const deviceId = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+      encoding: "utf-8",
+      env: { ...process.env, KIMI_CODE_HOME: home },
+    });
+    return { home, deviceId };
+  }
+
+  it("mints a UUID, not a hex blob", () => {
+    const { home, deviceId } = mintInFreshHome();
+    assert.match(deviceId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    assert.equal(readFileSync(join(home, "device_id"), "utf-8"), deviceId);
+  });
+
+  it("creates the home directory 0o700 and the device-id file 0o600", (t) => {
+    if (process.platform === "win32") {
+      t.skip("POSIX permission bits are not meaningful on win32");
+      return;
+    }
+    const { home } = mintInFreshHome();
+    assert.equal(statSync(home).mode & 0o777, 0o700);
+    assert.equal(statSync(join(home, "device_id")).mode & 0o777, 0o600);
   });
 });

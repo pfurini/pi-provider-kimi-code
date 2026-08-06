@@ -2,8 +2,8 @@
 // headers, and the cross-platform device-model string. Pure helpers live near
 // the side-effecting one-shots (file IO) they support.
 
-import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import os from "node:os";
 import { dirname } from "node:path";
@@ -17,15 +17,7 @@ import {
 import { type IdentityMode, type RequestClass, identityDescriptorFor } from "./identity-modes.ts";
 
 function createDeviceId(): string {
-  return randomBytes(16).toString("hex");
-}
-
-function ensurePrivateFile(path: string): void {
-  try {
-    chmodSync(path, 0o600);
-  } catch {
-    // Ignore chmod failures on platforms/filesystems that do not support it.
-  }
+  return randomUUID();
 }
 
 function readPersistedDeviceId(): string | null {
@@ -38,11 +30,13 @@ function readPersistedDeviceId(): string | null {
   }
 }
 
+// Modes are set at creation rather than chmod-ed afterwards (plan D5, matching
+// upstream identity.ts): the directory is shared with a real kimi-code install's
+// credentials/, and a post-hoc chmod leaves the id world-readable in between.
 function persistDeviceId(deviceId: string): void {
   try {
-    mkdirSync(dirname(DEVICE_ID_PATH), { recursive: true });
-    writeFileSync(DEVICE_ID_PATH, deviceId, "utf8");
-    ensurePrivateFile(DEVICE_ID_PATH);
+    mkdirSync(dirname(DEVICE_ID_PATH), { recursive: true, mode: 0o700 });
+    writeFileSync(DEVICE_ID_PATH, deviceId, { encoding: "utf8", mode: 0o600 });
   } catch {
     // Ignore persistence failures and fall back to the in-memory device id.
   }
