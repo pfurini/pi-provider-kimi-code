@@ -366,8 +366,12 @@ let webpDecoderReady: Promise<(bytes: Uint8Array) => Promise<DecodedWebp>> | nul
 
 // Module-level memo of the compiled+initialized decoder. This is the one
 // sanctioned module global here: it caches a codec instance, not request state.
+// Only a SUCCESSFUL init stays memoized — a rejection clears the slot, because
+// this global is shared by every factory in the process and a poisoned slot
+// would silently downgrade every later WebP to passthrough until restart.
 async function loadWebpDecoder(): Promise<(bytes: Uint8Array) => Promise<DecodedWebp>> {
-  webpDecoderReady ??= (async () => {
+  if (webpDecoderReady) return webpDecoderReady;
+  const attempt = (async () => {
     const require = createRequire(import.meta.url);
     const wasmPath = require.resolve("@jsquash/webp/codec/dec/webp_dec.wasm");
     const [decodeModule, wasmBytes] = await Promise.all([
@@ -382,7 +386,14 @@ async function loadWebpDecoder(): Promise<(bytes: Uint8Array) => Promise<Decoded
       return (await decode(copy.buffer)) as unknown as DecodedWebp;
     };
   })();
-  return webpDecoderReady;
+  webpDecoderReady = attempt;
+  // Identity-guarded so a late rejection cannot evict a newer successful memo.
+  // Handled here rather than by the caller so concurrent waiters still share
+  // the single in-flight attempt and all observe the same rejection.
+  attempt.catch(() => {
+    if (webpDecoderReady === attempt) webpDecoderReady = null;
+  });
+  return attempt;
 }
 
 async function decodeWebp(bytes: Uint8Array): Promise<DecodedWebp> {

@@ -73,6 +73,33 @@ test("isAnimatedWebp is false for a static WebP", async () => {
   assert.equal(isAnimatedWebp(webp), false);
 });
 
+// The decoder memo is a process-wide module global shared by every factory, so
+// a transient init failure must not disable WebP compression for the rest of
+// the process. A fresh module instance keeps the other cases' already-warm memo
+// out of this one.
+function freshImageCompressModule(tag: string): Promise<typeof import("../src/image-compress.ts")> {
+  return import(`../src/image-compress.ts?${tag}`);
+}
+
+test("a failed WebP decoder init is not memoized: the next call retries", async () => {
+  const module = await freshImageCompressModule("webp-memo-retry");
+  const webp = await makeWebp(1600, 1600);
+  const wasm = globalThis.WebAssembly;
+  const realCompile = wasm.compile;
+
+  wasm.compile = () => Promise.reject(new Error("transient wasm compile failure"));
+  try {
+    const failed = await module.compressImageForModel(webp, "image/webp", { maxEdge: 512 });
+    assert.equal(failed.changed, false, "decoder init failure degrades to passthrough");
+  } finally {
+    wasm.compile = realCompile;
+  }
+
+  const recovered = await module.compressImageForModel(webp, "image/webp", { maxEdge: 512 });
+  assert.equal(recovered.changed, true, "decoder init is retried after a rejection");
+  assert.ok(Math.max(recovered.width, recovered.height) <= 512);
+});
+
 test("WebP is decoded via injected wasm and re-encoded through the jimp ladder", async () => {
   const webp = await makeWebp(1600, 1600);
   const result = await compressImageForModel(webp, "image/webp", { maxEdge: 512 });
