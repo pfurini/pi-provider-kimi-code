@@ -210,6 +210,39 @@ describe("moonshot_search", () => {
     );
   });
 
+  it("regression: prompts for login when the post-refresh retry also 401s (second 401)", async () => {
+    let fetchCalls = 0;
+    const tool = buildMoonshotSearchTool({
+      deps: {
+        fetch: async () => {
+          fetchCalls++;
+          return new Response("still unauthorized", { status: 401 });
+        },
+        getAccessToken: async () => "stale-token",
+        // Returns a DIFFERENT token so the forced-refresh retry actually
+        // fires (common.ts:249-251's "refresh returned the same token"
+        // short-circuit must not be what discriminates this test).
+        refreshAccessToken: async () => "fresh-token",
+      },
+    });
+
+    const result = await tool.execute(
+      "tool-call-1",
+      { query: "kimi code" },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+
+    assert.equal(fetchCalls, 2, "one initial request plus one post-refresh retry");
+    const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+    assert.equal(
+      text,
+      "Moonshot search failed: Kimi Code authorization is no longer valid. Sign in again with /login kimi-coding.",
+    );
+    assert.doesNotMatch(text, /still unauthorized/);
+  });
+
   it("returns an error result when OAuth credentials are missing", async () => {
     const tool = buildMoonshotSearchTool({
       deps: {

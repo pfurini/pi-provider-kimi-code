@@ -249,7 +249,16 @@ export async function fetchWithAuthRetry(
       if (!refreshed || refreshed === accessToken) {
         throw new Error(KIMI_LOGIN_REQUIRED_MESSAGE);
       }
-      return request(refreshed);
+      const retried = await request(refreshed);
+      // A second 401 after a forced refresh means the credential itself is
+      // unrecoverable (upstream contract: refresh once, retry once, second
+      // 401 => login-required). Surface the actionable message, never the
+      // raw retry body — echoing it back would just repeat the same dead end.
+      if (classifyKimiResponseError(retried.status, undefined) === "auth-refresh") {
+        await drainResponseBody(retried);
+        throw new Error(KIMI_LOGIN_REQUIRED_MESSAGE);
+      }
+      return retried;
     }
 
     default:
