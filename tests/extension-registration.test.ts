@@ -305,40 +305,6 @@ describe("extension tool registration", () => {
     );
   });
 
-  it("does not read project config without saved project trust", async () => {
-    const piExports = (await import("@earendil-works/pi-coding-agent")) as Record<string, unknown>;
-    if (!piExports.ProjectTrustStore) return;
-
-    const cwd = tempDir("kimi-extension-cwd");
-    const home = tempDir("kimi-extension-home");
-    const agentDir = tempDir("kimi-extension-agent");
-    const configPath = getProjectKimiCodeConfigPath(cwd);
-    mkdirSync(join(configPath, ".."), { recursive: true });
-    writeFileSync(
-      configPath,
-      JSON.stringify({
-        tools: {
-          moonshot_search: { enabled: true },
-        },
-      }),
-      "utf8",
-    );
-    const { emit, pi, tools } = makePi();
-
-    await withAgentDir(agentDir, () =>
-      withCwd(cwd, async () => {
-        process.env.HOME = home;
-        await loadKimiExtension(pi);
-        await emit("session_start", { reason: "startup" }, { cwd, isProjectTrusted: () => true });
-      }),
-    );
-
-    assert.deepEqual(
-      tools.map((tool) => tool.name),
-      [],
-    );
-  });
-
   it("falls back to trusted project config when Pi has no project trust API", async () => {
     const cwd = tempDir("kimi-extension-cwd");
     const home = tempDir("kimi-extension-home");

@@ -237,7 +237,7 @@ async function openSettingsMenu(
   const usage = usageSnapshot.summary;
   const authSource = resolvedAuth?.source;
 
-  const projectTrusted = await isKimiProjectConfigApproved(ctx, ctx.cwd);
+  const projectTrusted = isKimiProjectConfigApproved(ctx);
   const homeDraft = loadHomeKimiCodeConfig(os.homedir());
   const drafts: Record<KimiConfigScope, KimiCodeConfig> = {
     project: projectTrusted ? loadProjectKimiCodeConfig(ctx.cwd) : homeDraft,
@@ -609,7 +609,7 @@ export function KimiCode(overrides?: KimiCodeConfigPatch): ExtensionFactory {
       ) {
         startModelDiscovery(pi, state);
       }
-      const projectTrusted = await isKimiProjectConfigApproved(ctx, ctx.cwd);
+      const projectTrusted = isKimiProjectConfigApproved(ctx);
       applyEffectiveKimiRuntimeConfig(pi, state, ctx.cwd, {
         updateActiveTools: true,
         projectTrusted,
@@ -661,7 +661,7 @@ export function KimiTools(overrides?: KimiCodeConfigPatch): ExtensionFactory {
       // Tools still need the live registry for getProviderAuth (D-A); no
       // provider registration, snapshot capture, or discovery here.
       state.modelRegistry = ctx.modelRegistry;
-      const projectTrusted = await isKimiProjectConfigApproved(ctx, ctx.cwd);
+      const projectTrusted = isKimiProjectConfigApproved(ctx);
       applyEffectiveKimiRuntimeConfig(pi, state, ctx.cwd, {
         updateActiveTools: true,
         projectTrusted,

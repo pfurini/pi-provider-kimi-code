@@ -126,6 +126,14 @@ export interface LoadKimiCodeConfigOptions {
   home: string;
   env?: NodeJS.ProcessEnv;
   includeProject?: boolean;
+  // Defense-in-depth (WS-H, plan PR 7) on top of includeProject's whole-layer
+  // gate: when the project layer IS included but this is explicitly false,
+  // SENSITIVE_PROJECT_KEYS are stripped from it before merging. Defaults to
+  // true (trusted) — today `includeProject: projectTrusted` at the call site
+  // (index.ts) means "included" already implies "trusted", so this strip is
+  // a no-op belt unless a future caller sets includeProject:true with
+  // projectTrusted:false explicitly (see R2).
+  projectTrusted?: boolean;
 }
 
 export class ConfigError extends Error {
@@ -651,6 +659,51 @@ function buildSources(
   };
 }
 
+// Sensitive project-config paths (WS-H, plan PR 7): a project config cannot
+// set the provider mode/identity or per-service endpoints/auth before trust.
+// mode = provider.mode; headers/identity = provider.identityHeaders;
+// endpoints = the new injectable services.*.baseUrl; authRef included
+// defensively (R2).
+export const SENSITIVE_PROJECT_KEYS: readonly (readonly string[])[] = [
+  ["provider", "mode"],
+  ["provider", "identityHeaders"],
+  ["services", "search", "baseUrl"],
+  ["services", "fetch", "baseUrl"],
+  ["services", "search", "authRef"],
+  ["services", "fetch", "authRef"],
+];
+
+function deletePath(
+  config: Record<string, unknown>,
+  path: readonly string[],
+): Record<string, unknown> {
+  const [head, ...rest] = path;
+  if (head === undefined || !Object.hasOwn(config, head)) return config;
+  if (rest.length === 0) {
+    const next = { ...config };
+    delete next[head];
+    return next;
+  }
+  const child = config[head];
+  if (!isRecord(child)) return config;
+  return { ...config, [head]: deletePath(child, rest) };
+}
+
+// Strips every SENSITIVE_PROJECT_KEYS path from an untrusted project layer.
+// Belt-and-suspenders on top of the primary guarantee (the whole project
+// layer is omitted while untrusted, includeProject: projectTrusted at the
+// call site) — makes the per-key contract explicit and independently
+// testable even if the whole-layer gate is ever relaxed (R2).
+export function stripSensitiveProjectConfig(
+  projectConfig: Record<string, unknown>,
+): Record<string, unknown> {
+  let result = projectConfig;
+  for (const path of SENSITIVE_PROJECT_KEYS) {
+    result = deletePath(result, path);
+  }
+  return result;
+}
+
 function loadLayers(
   options: LoadKimiCodeConfigOptions,
 ): Array<{ source: KimiConfigSource; config: Record<string, unknown> }> {
@@ -658,10 +711,10 @@ function loadLayers(
     { source: "home", config: readConfigFile(getGlobalKimiCodeConfigPath(options.home)) },
   ];
   if (options.includeProject !== false) {
-    layers.push({
-      source: "project",
-      config: readConfigFile(getProjectKimiCodeConfigPath(options.cwd)),
-    });
+    const projectTrusted = options.projectTrusted ?? true;
+    let projectConfig = readConfigFile(getProjectKimiCodeConfigPath(options.cwd));
+    if (!projectTrusted) projectConfig = stripSensitiveProjectConfig(projectConfig);
+    layers.push({ source: "project", config: projectConfig });
   }
   layers.push({
     source: "env",

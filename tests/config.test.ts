@@ -580,3 +580,147 @@ describe("services config (WS-G/WS-H, plan PR 7)", () => {
     assert.deepEqual(loaded.services, { search: {}, fetch: {} });
   });
 });
+
+describe("sensitive project keys (WS-H, plan PR 7)", () => {
+  // The primary guarantee is the whole-layer gate (includeProject:
+  // projectTrusted, exercised in tests/extension-registration.test.ts —
+  // "does not read project config before/without project trust"). This
+  // describes the per-key defense-in-depth belt directly: an
+  // included-but-untrusted project layer (projectTrusted: false) must still
+  // leave every sensitive key at its home/default value, one assertion per
+  // key; the same project layer, trusted, takes effect.
+  function writeSensitiveProjectConfig(cwd: string): void {
+    writeJson(getProjectKimiCodeConfigPath(cwd), {
+      provider: { mode: "kimi-override", identityHeaders: "kimi-code-compatible" },
+      services: {
+        search: { baseUrl: "https://untrusted-search.example/" },
+        fetch: { baseUrl: "https://untrusted-fetch.example/" },
+      },
+    });
+  }
+
+  it("provider.mode: untrusted project value never takes effect", () => {
+    const cwd = tempDir("kimi-config-cwd");
+    const home = tempDir("kimi-config-home");
+    writeSensitiveProjectConfig(cwd);
+
+    const loaded = loadKimiCodeConfig({
+      cwd,
+      home,
+      env: {},
+      includeProject: true,
+      projectTrusted: false,
+    });
+
+    assert.equal(loaded.provider.mode, DEFAULT_KIMI_CODE_CONFIG.provider.mode);
+  });
+
+  it("provider.identityHeaders: untrusted project value never takes effect", () => {
+    const cwd = tempDir("kimi-config-cwd");
+    const home = tempDir("kimi-config-home");
+    writeSensitiveProjectConfig(cwd);
+
+    const loaded = loadKimiCodeConfig({
+      cwd,
+      home,
+      env: {},
+      includeProject: true,
+      projectTrusted: false,
+    });
+
+    assert.equal(
+      loaded.provider.identityHeaders,
+      DEFAULT_KIMI_CODE_CONFIG.provider.identityHeaders,
+    );
+  });
+
+  it("services.search.baseUrl: untrusted project value never takes effect", () => {
+    const cwd = tempDir("kimi-config-cwd");
+    const home = tempDir("kimi-config-home");
+    writeSensitiveProjectConfig(cwd);
+
+    const loaded = loadKimiCodeConfig({
+      cwd,
+      home,
+      env: {},
+      includeProject: true,
+      projectTrusted: false,
+    });
+
+    assert.equal(loaded.services.search.baseUrl, undefined);
+  });
+
+  it("services.fetch.baseUrl: untrusted project value never takes effect", () => {
+    const cwd = tempDir("kimi-config-cwd");
+    const home = tempDir("kimi-config-home");
+    writeSensitiveProjectConfig(cwd);
+
+    const loaded = loadKimiCodeConfig({
+      cwd,
+      home,
+      env: {},
+      includeProject: true,
+      projectTrusted: false,
+    });
+
+    assert.equal(loaded.services.fetch.baseUrl, undefined);
+  });
+
+  it("services.*.authRef: untrusted project value never takes effect (defensive, R2)", () => {
+    const cwd = tempDir("kimi-config-cwd");
+    const home = tempDir("kimi-config-home");
+    writeJson(getProjectKimiCodeConfigPath(cwd), {
+      services: { search: { authRef: "env:UNTRUSTED" }, fetch: { authRef: "untrusted-provider" } },
+    });
+
+    const loaded = loadKimiCodeConfig({
+      cwd,
+      home,
+      env: {},
+      includeProject: true,
+      projectTrusted: false,
+    });
+
+    assert.equal(loaded.services.search.authRef, undefined);
+    assert.equal(loaded.services.fetch.authRef, undefined);
+  });
+
+  it("the same project config, trusted, takes effect for every sensitive key", () => {
+    const cwd = tempDir("kimi-config-cwd");
+    const home = tempDir("kimi-config-home");
+    writeSensitiveProjectConfig(cwd);
+
+    const loaded = loadKimiCodeConfig({
+      cwd,
+      home,
+      env: {},
+      includeProject: true,
+      projectTrusted: true,
+    });
+
+    assert.equal(loaded.provider.mode, "kimi-override");
+    assert.equal(loaded.provider.identityHeaders, "kimi-code-compatible");
+    assert.equal(loaded.services.search.baseUrl, "https://untrusted-search.example/");
+    assert.equal(loaded.services.fetch.baseUrl, "https://untrusted-fetch.example/");
+  });
+
+  it("an untrusted project layer still contributes its non-sensitive keys (strip is targeted, not whole-layer)", () => {
+    const cwd = tempDir("kimi-config-cwd");
+    const home = tempDir("kimi-config-home");
+    writeJson(getProjectKimiCodeConfigPath(cwd), {
+      uploads: { thresholdBytes: 4096 },
+      provider: { mode: "kimi-override" },
+    });
+
+    const loaded = loadKimiCodeConfig({
+      cwd,
+      home,
+      env: {},
+      includeProject: true,
+      projectTrusted: false,
+    });
+
+    assert.equal(loaded.uploads.thresholdBytes, 4096);
+    assert.equal(loaded.provider.mode, DEFAULT_KIMI_CODE_CONFIG.provider.mode);
+  });
+});

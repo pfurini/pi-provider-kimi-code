@@ -1,23 +1,14 @@
-export async function isKimiProjectConfigApproved(ctx: unknown, cwd: string): Promise<boolean> {
+// Project config approval (plan PR 7, §4.3): the fork's ctx.isProjectTrusted()
+// is synchronous (fork extensions/types.ts:338), so this collapses to a plain
+// sync check — no more async ProjectTrustStore round-trip. No trust API on
+// ctx (e.g. a bare/pre-session caller, or an older test double) ⇒ trusted
+// (matches the pre-fork default); a throwing callback fails closed.
+export function isKimiProjectConfigApproved(ctx: unknown): boolean {
   const check = (ctx as { isProjectTrusted?: () => boolean } | undefined)?.isProjectTrusted;
   if (typeof check !== "function") return true;
 
-  let sessionTrusted: boolean;
   try {
-    sessionTrusted = check.call(ctx);
-  } catch {
-    return false;
-  }
-  if (!sessionTrusted) return false;
-
-  const mod = (await import("@earendil-works/pi-coding-agent")) as unknown as {
-    ProjectTrustStore?: new (agentDir: string) => { get(cwd: string): boolean | null };
-    getAgentDir?: () => string;
-  };
-  if (!mod.ProjectTrustStore || !mod.getAgentDir) return true;
-
-  try {
-    return new mod.ProjectTrustStore(mod.getAgentDir()).get(cwd) === true;
+    return check.call(ctx);
   } catch {
     return false;
   }
