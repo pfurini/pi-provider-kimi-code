@@ -55,6 +55,9 @@ export interface KimiCodeConfig {
   model: ModelConfig;
   tools: Record<KimiToolName, { enabled: boolean; default_collapsed: boolean }>;
   uploads: { thresholdBytes: number };
+  // Longest-edge ceiling (px) for the image compression ladder. Applied before
+  // the upload threshold, which then acts on the compressed bytes.
+  image: { max_edge_px: number };
   protocol: "openai" | "anthropic";
   provider: { mode: KimiCodeProviderMode; identityHeaders: IdentityMode };
 }
@@ -71,6 +74,7 @@ export type KimiCodeConfigPatch = Partial<{
   }>;
   tools: Partial<Record<KimiToolName, Partial<{ enabled: unknown; default_collapsed: unknown }>>>;
   uploads: Partial<{ thresholdBytes: unknown }>;
+  image: Partial<{ max_edge_px: unknown }>;
   protocol: unknown;
   provider: Partial<{ mode: unknown; identityHeaders: unknown }>;
 }>;
@@ -91,6 +95,7 @@ export interface KimiCodeConfigSources {
   };
   tools: Record<KimiToolName, { enabled: KimiConfigSource; default_collapsed: KimiConfigSource }>;
   uploads: { thresholdBytes: KimiConfigSource };
+  image: { max_edge_px: KimiConfigSource };
   protocol: KimiConfigSource;
   provider: { mode: KimiConfigSource; identityHeaders: KimiConfigSource };
 }
@@ -143,6 +148,7 @@ export const DEFAULT_KIMI_CODE_CONFIG: KimiCodeConfig = {
   },
   tools: makeDefaultTools(),
   uploads: { thresholdBytes: 1048576 },
+  image: { max_edge_px: 2000 },
   protocol: "openai",
   provider: { mode: "native", identityHeaders: "native" },
 };
@@ -248,6 +254,9 @@ function envConfigPatch(env: NodeJS.ProcessEnv): KimiCodeConfigPatch {
 
   const uploadThreshold = parsePositiveNumber(env.KIMI_CODE_UPLOAD_THRESHOLD_BYTES);
   if (uploadThreshold !== undefined) patch.uploads = { thresholdBytes: uploadThreshold };
+
+  const imageMaxEdge = parsePositiveNumber(env.KIMI_IMAGE_MAX_EDGE_PX);
+  if (imageMaxEdge !== undefined) patch.image = { max_edge_px: imageMaxEdge };
 
   const protocol = env.KIMI_CODE_PROTOCOL?.trim();
   if (protocol) patch.protocol = protocol;
@@ -450,6 +459,13 @@ export function validateKimiCodeConfig(
         "/uploads/thresholdBytes",
       ),
     },
+    image: {
+      max_edge_px: requirePositiveNumber(
+        requireRecord(config.image, configPath, "/image").max_edge_px,
+        configPath,
+        "/image/max_edge_px",
+      ),
+    },
     protocol: requireProtocol(config.protocol, configPath, "/protocol"),
     provider: validateProviderConfig(config.provider, configPath, "/provider"),
   };
@@ -519,6 +535,7 @@ function buildSources(
     },
     tools,
     uploads: { thresholdBytes: sourceForPath(layers, ["uploads", "thresholdBytes"]) },
+    image: { max_edge_px: sourceForPath(layers, ["image", "max_edge_px"]) },
     protocol: sourceForPath(layers, ["protocol"]),
     provider: {
       mode: sourceForPath(layers, ["provider", "mode"]),

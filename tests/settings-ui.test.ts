@@ -58,6 +58,7 @@ function sources(overrides: Partial<KimiCodeConfigSources> = {}): KimiCodeConfig
       moonshot_fetch: { enabled: "project", default_collapsed: "default" },
     },
     uploads: { thresholdBytes: "runtime" },
+    image: { max_edge_px: "default" },
     protocol: "env",
     provider: { mode: "default", identityHeaders: "default" },
     ...overrides,

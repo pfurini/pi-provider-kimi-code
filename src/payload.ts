@@ -10,6 +10,15 @@ import type { KimiResolvedModelConfig, ModelReasoningEntry } from "./config.ts";
 import { getBaseUrl } from "./constants.ts";
 import { resolveKimiIdentityHeaders } from "./device.ts";
 import { DEFAULT_IDENTITY_MODE, type IdentityMode } from "./identity-modes.ts";
+import { compressBase64ForModel, MAX_IMAGE_EDGE_PX } from "./image-compress.ts";
+import {
+  buildMalformedImageNotice,
+  buildUnsupportedImageNotice,
+  decodeBase64Prefix,
+  isDataUrl,
+  parseImageDataUrl,
+  sniffImageMime,
+} from "./image-policy.ts";
 import { type ToolSchemaCache, optimizeToolSchemas } from "./tool-schema.ts";
 import { normalizeKimiToolCallIds } from "./tool-call-id.ts";
 
@@ -53,6 +62,13 @@ export interface KimiPayloadContext extends NormalizeKimiPayloadContext {
   // never share upload results. Omitted → a fresh request-scoped Map (no
   // cross-request memoization).
   uploadCache?: Map<string, string>;
+  // Longest-edge ceiling (px) for the compression ladder, threaded from
+  // config.image.max_edge_px. Omitted → MAX_IMAGE_EDGE_PX default. Folded into
+  // the upload cache key so a config change busts stale ms:// handles.
+  imageMaxEdgePx?: number;
+  // Aborts the CPU-bound image decode/encode stage. Threaded from the caller's
+  // stream options.
+  signal?: AbortSignal;
 }
 
 export function isRecord(value: unknown): value is JsonRecord {
@@ -231,11 +247,22 @@ export async function uploadKimiFile(
 
 const MAX_UPLOADED_FILE_CACHE_ENTRIES = 512;
 
-function uploadedFileCacheKey(cacheScope: string, mimeType: string, data: string): string {
+// Keyed on the PRE-compression bytes plus max_edge_px so a cache hit skips both
+// the (expensive) recompression and the upload, while a max_edge_px change busts
+// the key deterministically (it is IN the key, not merely reflected by different
+// output bytes).
+function uploadedFileCacheKey(
+  cacheScope: string,
+  mimeType: string,
+  data: string,
+  maxEdgePx: number,
+): string {
   return createHash("sha256")
     .update(cacheScope)
     .update("\0")
     .update(mimeType)
+    .update("\0")
+    .update(String(maxEdgePx))
     .update("\0")
     .update(data)
     .digest("hex");
@@ -255,11 +282,110 @@ function rememberUploadedFile(
   uploadCache.set(cacheKey, url);
 }
 
+// =============================================================================
+// Image format gate (fail-closed, runs before upload on every wire path)
+//
+// The provider accepts only PNG/JPEG/GIF/WebP. An unsupported inline image
+// poisons the whole session (it persists in history and fails every subsequent
+// request), so the overlay replaces it with a text notice before it can reach
+// the wire — including via compaction and bare-Agent direct callers, which both
+// route through applyKimiPayloadMutations. The decision is made on the SNIFFED
+// bytes (I6): a declared MIME is never trusted. Supported-but-mislabeled images
+// are relabeled to their canonical MIME (strict provider whitelists reject the
+// alias). Remote (non-data) URLs carry no bytes and pass through unchanged.
+//
+// The gate does NOT compress or upload — that stays inside the per-protocol
+// transformers, which run only when an uploader is present. The gate runs
+// unconditionally so a payload with no uploader is still protected.
+// =============================================================================
+
+function gateOpenAIImageBlocks(payload: JsonRecord): void {
+  if (!Array.isArray(payload.messages)) return;
+  for (const message of payload.messages) {
+    if (!isRecord(message) || !Array.isArray(message.content)) continue;
+    for (let i = 0; i < message.content.length; i++) {
+      message.content[i] = gateOpenAIImageBlock(message.content[i]);
+    }
+  }
+}
+
+function gateOpenAIImageBlock(block: unknown): unknown {
+  if (!isRecord(block) || block.type !== "image_url") return block;
+  const field = block.image_url;
+  const url =
+    typeof field === "string"
+      ? field
+      : isRecord(field) && typeof field.url === "string"
+        ? field.url
+        : null;
+  if (url === null || url.startsWith("ms://") || !isDataUrl(url)) return block;
+
+  const parsed = parseImageDataUrl(url);
+  if (parsed === null) return { type: "text", text: buildMalformedImageNotice(url) };
+
+  const canonical = sniffImageMime(decodeBase64Prefix(parsed.base64));
+  if (canonical === null) {
+    return { type: "text", text: buildUnsupportedImageNotice(parsed.mimeType) };
+  }
+  const canonicalUrl = `data:${canonical};base64,${parsed.base64}`;
+  if (canonicalUrl === url) return block;
+  return typeof field === "string"
+    ? { ...block, image_url: canonicalUrl }
+    : { ...block, image_url: { ...(field as JsonRecord), url: canonicalUrl } };
+}
+
+function gateAnthropicImageBlocks(payload: JsonRecord): void {
+  if (!Array.isArray(payload.messages)) return;
+  for (const message of payload.messages) {
+    if (!isRecord(message) || !Array.isArray(message.content)) continue;
+    for (let i = 0; i < message.content.length; i++) {
+      const block = message.content[i];
+      if (isRecord(block) && block.type === "tool_result" && Array.isArray(block.content)) {
+        for (let j = 0; j < block.content.length; j++) {
+          block.content[j] = gateAnthropicImageBlock(block.content[j]);
+        }
+        continue;
+      }
+      message.content[i] = gateAnthropicImageBlock(block);
+    }
+  }
+}
+
+function gateAnthropicImageBlock(block: unknown): unknown {
+  if (!isRecord(block) || block.type !== "image") return block;
+  const source = block.source;
+  if (!isRecord(source) || source.type !== "base64") return block;
+  const data = source.data;
+  if (typeof data !== "string" || typeof source.media_type !== "string") return block;
+
+  const canonical = sniffImageMime(decodeBase64Prefix(data));
+  if (canonical === null) {
+    return { type: "text", text: buildUnsupportedImageNotice(source.media_type as string) };
+  }
+  if (source.media_type === canonical) return block;
+  return { ...block, source: { ...source, media_type: canonical } };
+}
+
+// Compress an inline image's bytes to fit the pixel/byte budget, returning the
+// possibly-recoded { mimeType, base64 } to upload. A best-effort passthrough
+// (decode failure, already-small) returns the input unchanged.
+async function compressInlineImage(
+  mimeType: string,
+  base64: string,
+  maxEdgePx: number,
+  signal?: AbortSignal,
+): Promise<{ mimeType: string; base64: string }> {
+  const result = await compressBase64ForModel(base64, mimeType, { maxEdge: maxEdgePx, signal });
+  return { mimeType: result.mimeType, base64: result.base64 };
+}
+
 async function transformOpenAIPayloadFiles(
   payload: JsonRecord,
   upload: Uploader,
   uploadCache: Map<string, string>,
   uploadCacheScope: string,
+  maxEdgePx: number,
+  signal?: AbortSignal,
 ): Promise<void> {
   if (!Array.isArray(payload.messages)) return;
 
@@ -284,10 +410,26 @@ async function transformOpenAIPayloadFiles(
       const parsed = parseDataUrl(urlValue);
       if (!parsed) continue;
 
-      const cacheKey = uploadedFileCacheKey(uploadCacheScope, parsed.mimeType, parsed.data);
-      const uploaded = uploadCache.get(cacheKey) ?? (await upload(parsed.mimeType, parsed.data));
-      if (!uploaded) continue;
-      rememberUploadedFile(uploadCache, cacheKey, uploaded);
+      // Key on the pre-compression bytes + max_edge_px, then compress only on a
+      // cache miss so a repeat image skips both the CPU cost and the upload.
+      const cacheKey = uploadedFileCacheKey(
+        uploadCacheScope,
+        parsed.mimeType,
+        parsed.data,
+        maxEdgePx,
+      );
+      let uploaded = uploadCache.get(cacheKey);
+      if (uploaded === undefined) {
+        const isImage =
+          key === "image_url" && sniffImageMime(decodeBase64Prefix(parsed.data)) !== null;
+        const payloadData = isImage
+          ? await compressInlineImage(parsed.mimeType, parsed.data, maxEdgePx, signal)
+          : { mimeType: parsed.mimeType, base64: parsed.data };
+        const result = await upload(payloadData.mimeType, payloadData.base64);
+        if (!result) continue;
+        rememberUploadedFile(uploadCache, cacheKey, result);
+        uploaded = result;
+      }
 
       block[key] =
         typeof field === "string" ? uploaded : { ...(field as JsonRecord), url: uploaded };
@@ -346,6 +488,8 @@ async function transformAnthropicPayloadFiles(
   upload: Uploader,
   uploadCache: Map<string, string>,
   uploadCacheScope: string,
+  maxEdgePx: number,
+  signal?: AbortSignal,
 ): Promise<void> {
   if (!Array.isArray(payload.messages)) return;
 
@@ -357,10 +501,15 @@ async function transformAnthropicPayloadFiles(
     const data = source.data;
     if (typeof mediaType !== "string" || typeof data !== "string") return block;
 
-    const cacheKey = uploadedFileCacheKey(uploadCacheScope, mediaType, data);
-    const uploaded = uploadCache.get(cacheKey) ?? (await upload(mediaType, data));
-    if (!uploaded) return block;
-    rememberUploadedFile(uploadCache, cacheKey, uploaded);
+    const cacheKey = uploadedFileCacheKey(uploadCacheScope, mediaType, data, maxEdgePx);
+    let uploaded = uploadCache.get(cacheKey);
+    if (uploaded === undefined) {
+      const compressed = await compressInlineImage(mediaType, data, maxEdgePx, signal);
+      const result = await upload(compressed.mimeType, compressed.base64);
+      if (!result) return block;
+      rememberUploadedFile(uploadCache, cacheKey, result);
+      uploaded = result;
+    }
 
     const next: JsonRecord = { type: "image", source: { type: "url", url: uploaded } };
     if (block.cache_control !== undefined) next.cache_control = block.cache_control;
@@ -410,14 +559,38 @@ export async function applyKimiPayloadMutations(
   payload: JsonRecord,
   ctx: KimiPayloadContext,
 ): Promise<void> {
-  // 2. File upload dispatch (protocol-specific).
+  // 1. Image format gate (fail-closed): drops unsupported inline images before
+  // upload on EVERY wire path, including a payload with no uploader. Runs before
+  // the upload block so it sees raw base64, not ms:// handles.
+  if (ctx.api === "openai-completions") {
+    gateOpenAIImageBlocks(payload);
+  } else if (ctx.api === "anthropic-messages") {
+    gateAnthropicImageBlocks(payload);
+  }
+
+  // 2. File upload + compression dispatch (protocol-specific).
   if (ctx.upload) {
     const uploadCache = ctx.uploadCache ?? new Map<string, string>();
     const uploadCacheScope = ctx.uploadCacheScope ?? "request";
+    const maxEdgePx = ctx.imageMaxEdgePx ?? MAX_IMAGE_EDGE_PX;
     if (ctx.api === "openai-completions") {
-      await transformOpenAIPayloadFiles(payload, ctx.upload, uploadCache, uploadCacheScope);
+      await transformOpenAIPayloadFiles(
+        payload,
+        ctx.upload,
+        uploadCache,
+        uploadCacheScope,
+        maxEdgePx,
+        ctx.signal,
+      );
     } else if (ctx.api === "anthropic-messages") {
-      await transformAnthropicPayloadFiles(payload, ctx.upload, uploadCache, uploadCacheScope);
+      await transformAnthropicPayloadFiles(
+        payload,
+        ctx.upload,
+        uploadCache,
+        uploadCacheScope,
+        maxEdgePx,
+        ctx.signal,
+      );
     }
   }
   normalizeKimiPayload(payload, ctx);

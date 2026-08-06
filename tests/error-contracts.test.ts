@@ -275,6 +275,12 @@ describe("fetchWithAuthRetry (shared retry helper, src/tools/common.ts)", () => 
   });
 });
 
+// A real 2x2 PNG data URL: the image gate refuses non-image bytes before upload,
+// so this abort test must carry a genuine (canonical) image so control reaches
+// the upload stage where the abort fires.
+const ABORT_PNG_URL =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAE0lEQVR4AWM0TjvznwEImBigAAAj3wJoZVlOTgAAAABJRU5ErkJggg==";
+
 describe("abort during upload ⇒ no cache write and no subsequent chat request", () => {
   it("uploadKimiFile rejects on an already-aborted signal without issuing a request", async () => {
     let fetchCalls = 0;
@@ -310,7 +316,7 @@ describe("abort during upload ⇒ no cache write and no subsequent chat request"
       messages: [
         {
           role: "user",
-          content: [{ type: "image_url", image_url: { url: "data:image/png;base64,ABORT" } }],
+          content: [{ type: "image_url", image_url: { url: ABORT_PNG_URL } }],
         },
       ],
     };
@@ -338,7 +344,7 @@ describe("abort during upload ⇒ no cache write and no subsequent chat request"
     // reached the point of trusting a successful upload.
     const content = (payload.messages as JsonRecord[])[0]?.content as JsonRecord[];
     const imageUrl = content[0]?.image_url as JsonRecord;
-    assert.ok(String(imageUrl.url).startsWith("data:image/png;base64,ABORT"));
+    assert.equal(imageUrl.url, ABORT_PNG_URL);
 
     // Re-running with a working uploader on the same cache scope proves
     // nothing was cached from the aborted attempt.
@@ -351,7 +357,7 @@ describe("abort during upload ⇒ no cache write and no subsequent chat request"
       messages: [
         {
           role: "user",
-          content: [{ type: "image_url", image_url: { url: "data:image/png;base64,ABORT" } }],
+          content: [{ type: "image_url", image_url: { url: ABORT_PNG_URL } }],
         },
       ],
     };

@@ -402,6 +402,8 @@ function streamKimi(
           cacheRetention,
           reasoning: options?.reasoning,
           modelConfig,
+          imageMaxEdgePx: state.config.image.max_edge_px,
+          signal: options?.signal,
         };
         const rewriteWireModelId = (p: JsonRecord): void => {
           if (typeof wireModelId === "string" && wireModelId && p.model === "kimi-for-coding") {

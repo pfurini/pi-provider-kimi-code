@@ -16,6 +16,11 @@ import { createToolSchemaCache, optimizeToolSchemas } from "../src/tool-schema.t
 import { createKimiStreamSimple } from "../src/stream.ts";
 import type { KimiRuntimeState } from "../src/runtime-state.ts";
 
+// A real 2x2 PNG: the image gate refuses non-image bytes before upload, so the
+// upload-cache isolation test must carry genuine image bytes.
+const ISO_PNG_B64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAE0lEQVR4AWM0TjvznwEImBigAAAj3wJoZVlOTgAAAABJRU5ErkJggg==";
+
 function makeState(overrides: Partial<KimiRuntimeState> = {}): KimiRuntimeState {
   return {
     cwd: "/tmp/kimi-iso",
@@ -97,7 +102,9 @@ describe("factory-owned state isolation (WS-F)", () => {
       messages: [
         {
           role: "user",
-          content: [{ type: "image_url", image_url: { url: "data:image/png;base64,SAME" } }],
+          content: [
+            { type: "image_url", image_url: { url: `data:image/png;base64,${ISO_PNG_B64}` } },
+          ],
         },
       ],
     });

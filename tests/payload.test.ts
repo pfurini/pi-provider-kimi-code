@@ -27,6 +27,15 @@ const defaultModelConfig: KimiResolvedModelConfig = { ...DEFAULT_KIMI_CODE_CONFI
 // turns behavior still holds.
 const sharedUploadCache = new Map<string, string>();
 
+// Real 2x2 images: the image gate (C4b) refuses inputs whose magic bytes are not
+// a recognized accepted format, so upload tests must use genuine image bytes.
+// These are well under the compression budget/edge, so they pass through
+// uncompressed and the uploader receives the original base64 unchanged.
+const PNG_B64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAE0lEQVR4AWM0TjvznwEImBigAAAj3wJoZVlOTgAAAABJRU5ErkJggg==";
+const JPEG_B64 =
+  "/9j/4AAQSkZJRgABAQAAAQABAAD/2wCEAAoHBwgHBgoICAgLCgoLDhgQDg0NDh0VFhEYIx8lJCIfIiEmKzcvJik0KSEiMEExNDk7Pj4+JS5ESUM8SDc9PjsBCgsLDg0OHBAQHDsoIig7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7O//AABEIAAIAAgMBEQACEQEDEQH/xAGiAAABBQEBAQEBAQAAAAAAAAAAAQIDBAUGBwgJCgsQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+gEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoLEQACAQIEBAMEBwUEBAABAncAAQIDEQQFITEGEkFRB2FxEyIygQgUQpGhscEJIzNS8BVictEKFiQ04SXxFxgZGiYnKCkqNTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqCg4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2dri4+Tl5ufo6ery8/T19vf4+fr/2gAMAwEAAhEDEQA/AMevsDxD/9k=";
+
 const baseCtx = (overrides: Partial<KimiPayloadContext> = {}): KimiPayloadContext => ({
   api: "anthropic-messages",
   uploadCacheScope: "test-account",
@@ -109,7 +118,7 @@ describe("applyKimiPayloadMutations", () => {
           content: [
             {
               type: "image_url",
-              image_url: { url: "data:image/png;base64,AAAA" },
+              image_url: { url: `data:image/png;base64,${PNG_B64}` },
             },
           ],
         },
@@ -119,7 +128,7 @@ describe("applyKimiPayloadMutations", () => {
     await applyKimiPayloadMutations(payload, baseCtx({ api: "openai-completions", upload }));
     assert.equal(calls.length, 1);
     assert.equal(calls[0]?.mimeType, "image/png");
-    assert.equal(calls[0]?.data, "AAAA");
+    assert.equal(calls[0]?.data, PNG_B64);
     const messages = payload.messages as JsonRecord[];
     const content = messages[0]?.content as JsonRecord[];
     const block = content[0] as JsonRecord;
@@ -338,7 +347,7 @@ describe("applyKimiPayloadMutations", () => {
           content: [
             {
               type: "image",
-              source: { type: "base64", media_type: "image/jpeg", data: "BBBB" },
+              source: { type: "base64", media_type: "image/jpeg", data: JPEG_B64 },
             },
           ],
         },
@@ -364,7 +373,7 @@ describe("applyKimiPayloadMutations", () => {
       messages: [
         {
           role: "user",
-          content: [{ type: "image_url", image_url: { url: "data:image/png;base64,REUSE" } }],
+          content: [{ type: "image_url", image_url: { url: `data:image/png;base64,${PNG_B64}` } }],
         },
       ],
     });
@@ -391,7 +400,7 @@ describe("applyKimiPayloadMutations", () => {
         {
           role: "user",
           content: [
-            { type: "image", source: { type: "base64", media_type: "image/jpeg", data: "CCCC" } },
+            { type: "image", source: { type: "base64", media_type: "image/jpeg", data: JPEG_B64 } },
           ],
         },
       ],
@@ -416,7 +425,7 @@ describe("applyKimiPayloadMutations", () => {
       messages: [
         {
           role: "user",
-          content: [{ type: "image_url", image_url: { url: "data:image/png;base64,SCOPED" } }],
+          content: [{ type: "image_url", image_url: { url: `data:image/png;base64,${PNG_B64}` } }],
         },
       ],
     });
@@ -449,8 +458,8 @@ describe("applyKimiPayloadMutations", () => {
         {
           role: "user",
           content: [
-            { type: "image_url", image_url: { url: "data:image/png;base64,SAME" } },
-            { type: "image_url", image_url: { url: "data:image/png;base64,SAME" } },
+            { type: "image_url", image_url: { url: `data:image/png;base64,${PNG_B64}` } },
+            { type: "image_url", image_url: { url: `data:image/png;base64,${PNG_B64}` } },
           ],
         },
       ],

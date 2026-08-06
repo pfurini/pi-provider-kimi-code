@@ -132,6 +132,7 @@ describe("loadKimiCodeConfig", () => {
         KIMI_MODEL_MAX_COMPLETION_TOKENS: "12345",
         KIMI_MODEL_THINKING_KEEP: "last",
         KIMI_CODE_UPLOAD_THRESHOLD_BYTES: "4096",
+        KIMI_IMAGE_MAX_EDGE_PX: "1024",
       },
     });
 
@@ -143,6 +144,14 @@ describe("loadKimiCodeConfig", () => {
     });
     assert.equal(loaded.model.thinkingKeep, "last");
     assert.equal(loaded.uploads.thresholdBytes, 4096);
+    assert.equal(loaded.image.max_edge_px, 1024);
+  });
+
+  it("defaults image.max_edge_px to 2000 when unset", () => {
+    const cwd = tempDir("kimi-config-cwd");
+    const home = tempDir("kimi-config-home");
+    const loaded = loadKimiCodeConfig({ cwd, home, env: {} });
+    assert.equal(loaded.image.max_edge_px, 2000);
   });
 
   it("throws ConfigError with a JSON pointer for invalid merged config", () => {

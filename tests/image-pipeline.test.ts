@@ -1,0 +1,222 @@
+// Wire-backstop layer of the image pipeline (C4b): the gate + compression that
+// run inside applyKimiPayloadMutations, the overlay's fail-closed owner. This is
+// the layer that makes an unsupported format "provably unable to reach the wire"
+// on every path including compaction and a direct bare-Agent caller.
+
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+
+import {
+  applyKimiPayloadMutations,
+  type KimiPayloadContext,
+  type Uploader,
+} from "../src/payload.ts";
+import { sniffImageMime } from "../src/image-policy.ts";
+
+import { makeImage, toDataUrl } from "./image-fixtures.ts";
+
+const defaultModelConfig = {
+  contextWindow: 128_000,
+  maxTokens: 4096,
+  input: ["text", "image"],
+  reasoning: false,
+  reasoningMap: {},
+  thinkingKeep: "all",
+  generation: {},
+  supportsThinkingType: "no",
+} as unknown as KimiPayloadContext["modelConfig"];
+
+const baseCtx = (overrides: Partial<KimiPayloadContext> = {}): KimiPayloadContext => ({
+  api: "openai-completions",
+  cacheRetention: "short",
+  modelConfig: defaultModelConfig,
+  ...overrides,
+});
+
+// A buffer whose magic bytes say `image/bmp` (an unsupported raster format),
+// padded so the base64 prefix carries enough bytes to sniff.
+function bmpBytes(): Uint8Array {
+  const buf = Buffer.alloc(64);
+  buf.write("BM", 0, "latin1");
+  return buf;
+}
+
+// `%PDF` — a non-image that no declared MIME may launder onto the wire.
+function pdfBytes(): Uint8Array {
+  return Buffer.concat([Buffer.from("%PDF-1.7\n", "latin1"), Buffer.alloc(48)]);
+}
+
+function openaiPayload(url: string): Record<string, unknown> {
+  return {
+    messages: [{ role: "user", content: [{ type: "image_url", image_url: { url } }] }],
+  };
+}
+
+function anthropicPayload(mediaType: string, data: string): Record<string, unknown> {
+  return {
+    messages: [
+      {
+        role: "user",
+        content: [{ type: "image", source: { type: "base64", media_type: mediaType, data } }],
+      },
+    ],
+  };
+}
+
+function firstContent(payload: Record<string, unknown>): Record<string, unknown> {
+  const messages = payload.messages as Array<Record<string, unknown>>;
+  const content = messages[0].content as Array<Record<string, unknown>>;
+  return content[0];
+}
+
+describe("image gate — anthropic-messages (native default path)", () => {
+  it("replaces an unsupported image (BMP labeled image/png) with a text notice, no uploader", async () => {
+    const data = Buffer.from(bmpBytes()).toString("base64");
+    const payload = anthropicPayload("image/png", data);
+    await applyKimiPayloadMutations(payload, baseCtx({ api: "anthropic-messages" }));
+    const block = firstContent(payload);
+    assert.equal(block.type, "text");
+    assert.match(block.text as string, /Image omitted/);
+  });
+
+  it("refuses a non-image (PDF) mislabeled image/png", async () => {
+    const data = Buffer.from(pdfBytes()).toString("base64");
+    const payload = anthropicPayload("image/png", data);
+    await applyKimiPayloadMutations(payload, baseCtx({ api: "anthropic-messages" }));
+    assert.equal(firstContent(payload).type, "text");
+  });
+
+  it("gates unsupported images nested in a tool_result block", async () => {
+    const data = Buffer.from(bmpBytes()).toString("base64");
+    const payload = {
+      messages: [
+        {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              content: [
+                { type: "image", source: { type: "base64", media_type: "image/png", data } },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    await applyKimiPayloadMutations(payload, baseCtx({ api: "anthropic-messages" }));
+    const tr = (payload.messages[0].content as Array<Record<string, unknown>>)[0];
+    const nested = (tr.content as Array<Record<string, unknown>>)[0];
+    assert.equal(nested.type, "text");
+  });
+
+  it("forwards a supported image under its sniffed canonical media_type", async () => {
+    const png = await makeImage(8, 8, "image/png");
+    const data = Buffer.from(png).toString("base64");
+    // Declared MIME lies (image/webp); the gate canonicalizes to image/png.
+    const payload = anthropicPayload("image/webp", data);
+    await applyKimiPayloadMutations(payload, baseCtx({ api: "anthropic-messages" }));
+    const block = firstContent(payload);
+    assert.equal(block.type, "image");
+    assert.equal((block.source as Record<string, unknown>).media_type, "image/png");
+  });
+});
+
+describe("image gate — openai-completions (override path)", () => {
+  it("replaces an unsupported image with a text notice, no uploader", async () => {
+    const url = toDataUrl("image/png", bmpBytes());
+    const payload = openaiPayload(url);
+    await applyKimiPayloadMutations(payload, baseCtx({ api: "openai-completions" }));
+    const block = firstContent(payload);
+    assert.equal(block.type, "text");
+    assert.match(block.text as string, /Image omitted/);
+  });
+
+  it("canonicalizes a mislabeled-but-valid image's data URL MIME", async () => {
+    const png = await makeImage(8, 8, "image/png");
+    const url = toDataUrl("image/webp", png);
+    const payload = openaiPayload(url);
+    await applyKimiPayloadMutations(payload, baseCtx({ api: "openai-completions" }));
+    const block = firstContent(payload);
+    assert.equal(block.type, "image_url");
+    assert.match((block.image_url as Record<string, string>).url, /^data:image\/png;base64,/);
+  });
+
+  it("leaves a remote (non-data) URL untouched", async () => {
+    const payload = openaiPayload("https://example.com/a.png");
+    await applyKimiPayloadMutations(payload, baseCtx({ api: "openai-completions" }));
+    const block = firstContent(payload);
+    assert.equal(block.type, "image_url");
+    assert.equal((block.image_url as Record<string, string>).url, "https://example.com/a.png");
+  });
+
+  it("gate is idempotent (second application is a no-op)", async () => {
+    const url = toDataUrl("image/png", bmpBytes());
+    const payload = openaiPayload(url);
+    await applyKimiPayloadMutations(payload, baseCtx());
+    const once = JSON.stringify(payload);
+    await applyKimiPayloadMutations(payload, baseCtx());
+    assert.equal(JSON.stringify(payload), once);
+  });
+});
+
+describe("image compression backstop (before upload)", () => {
+  const captureUploader = (): {
+    upload: Uploader;
+    calls: Array<{ mime: string; data: string }>;
+  } => {
+    const calls: Array<{ mime: string; data: string }> = [];
+    const upload: Uploader = async (mime, data) => {
+      calls.push({ mime, data });
+      return `ms://uploaded/${calls.length}`;
+    };
+    return { upload, calls };
+  };
+
+  it("compresses an oversized image before the uploader sees it", async () => {
+    const png = await makeImage(3000, 60, "image/png");
+    const { upload, calls } = captureUploader();
+    const payload = openaiPayload(toDataUrl("image/png", png));
+    await applyKimiPayloadMutations(
+      payload,
+      baseCtx({ upload, uploadCacheScope: "s", imageMaxEdgePx: 2000 }),
+    );
+    assert.equal(calls.length, 1);
+    const sent = Buffer.from(calls[0].data, "base64");
+    assert.ok(sent.length < png.length, "uploaded bytes are smaller than the original");
+    const dims = sniffImageMime(sent);
+    assert.ok(dims === "image/png" || dims === "image/jpeg");
+    // The rewritten block points at the returned ms:// handle.
+    assert.equal(
+      (firstContent(payload).image_url as Record<string, string>).url,
+      "ms://uploaded/1",
+    );
+  });
+
+  it("a max_edge_px change busts the upload cache (key includes max_edge_px)", async () => {
+    const png = await makeImage(2400, 2400, "image/png");
+    const { upload, calls } = captureUploader();
+    const cache = new Map<string, string>();
+    await applyKimiPayloadMutations(
+      openaiPayload(toDataUrl("image/png", png)),
+      baseCtx({ upload, uploadCache: cache, uploadCacheScope: "s", imageMaxEdgePx: 2000 }),
+    );
+    await applyKimiPayloadMutations(
+      openaiPayload(toDataUrl("image/png", png)),
+      baseCtx({ upload, uploadCache: cache, uploadCacheScope: "s", imageMaxEdgePx: 512 }),
+    );
+    assert.equal(calls.length, 2, "different max_edge_px must miss the cache");
+  });
+
+  it("a repeat image with the same max_edge_px hits the cache (no second upload)", async () => {
+    const png = await makeImage(2400, 2400, "image/png");
+    const { upload, calls } = captureUploader();
+    const cache = new Map<string, string>();
+    for (let i = 0; i < 2; i++) {
+      await applyKimiPayloadMutations(
+        openaiPayload(toDataUrl("image/png", png)),
+        baseCtx({ upload, uploadCache: cache, uploadCacheScope: "s", imageMaxEdgePx: 2000 }),
+      );
+    }
+    assert.equal(calls.length, 1, "identical image + params reuse the cached ms:// handle");
+  });
+});
