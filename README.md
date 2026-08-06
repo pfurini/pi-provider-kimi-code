@@ -174,6 +174,27 @@ Tools, protocol, and upload threshold are all configurable through `/kimi-settin
 
 The full env list, including base URL overrides, `kimi-code` path overrides, upload tuning, debug logs, and model metadata overrides, lives in [docs/ENV.md](docs/ENV.md).
 
+## Privacy / identity headers
+
+`provider.identityHeaders` (`native` default | `minimal` | `kimi-code-compatible`, see
+[docs/identity-truth-table.md](docs/identity-truth-table.md)) controls which request identity
+this extension sends on the model-chat request. This table is generated from the D5 identity
+table in `src/identity-modes.ts` — regenerate it with
+`node scripts/generate-privacy-table.ts --write` after touching that module, and
+`node --test tests/privacy-table.test.ts` guards against drift.
+
+<!-- BEGIN:privacy-table -->
+| mode | User-Agent (chat) | X-Msh-* identity set sent? | device_id file touched? | custom-header precedence |
+| --- | --- | --- | --- | --- |
+| `native` | none (defer to model/provider) | no | no | lowest, reserved-filtered |
+| `minimal` | pi-provider-kimi-code/<P> | no | no | lowest, reserved-filtered |
+| `kimi-code-compatible` | kimi-code-cli/<V> | yes | yes | lowest, reserved-filtered |
+
+`<P>` = `PROVIDER_VERSION`, `<V>` = `KIMI_UPSTREAM_VERSION` (`src/constants.ts`). This table covers the `chat` request class only — the five non-chat classes (catalog/uploads/usage/search/fetch) and the per-header breakdown live in [docs/identity-truth-table.md](docs/identity-truth-table.md).
+
+**Pending live verification:** only `kimi-code-compatible` (the pre-PR-4 wire behavior) has been checked against the live Kimi server. `native` and `minimal` are shipped but not yet server-verified — see docs/identity-truth-table.md "Live-probe status".
+<!-- END:privacy-table -->
+
 ## Notes
 
 ### Kimi Code vs Pi
