@@ -253,6 +253,10 @@ describe("duplicate tool-name detection (WS-G item 3, plan PR 7)", () => {
 // 401 surfaces as login-required. The pinned fork always satisfies the real
 // gate, so the only way to observe the failure path is to swap the gate module
 // for a throwing stub.
+//
+// Keep this block LAST in the file: deregister() stops further interception but
+// does not evict the tagged index.ts instance already built against the stub, so
+// anything importing that specifier afterwards would still get the stub.
 describe("KimiTools() fork-capability gate (D1)", () => {
   it("fails activation before registering anything when the gate rejects the build", async () => {
     const gateUrl = pathToFileURL(

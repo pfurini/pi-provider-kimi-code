@@ -3,7 +3,7 @@
 A Pi extension that adds a **companion** middleware layer around Pi's built-in `kimi-coding`
 provider, plus an explicit opt-in transport (`kimi-override`) that matches the official
 `kimi-code` CLI's own wire shape. Fork-only (design decision D1): the package requires the Pi
-fork build carrying the WS-P/WS-Q `composed-default-stream-fn` capability marker; see the README
+fork build carrying the full WS-P/WS-Q `piForkCapabilities` marker set; see the README
 [Fork requirement](../README.md#fork-requirement) section and `src/fork-capabilities.ts`.
 
 ## Overview

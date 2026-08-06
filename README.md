@@ -11,9 +11,9 @@
 > switches the wire transport to match the official `kimi-code` CLI byte-for-byte, for people who
 > need official-client parity.
 
-> **Fork requirement.** This package only runs under the Pi fork build that carries the WS-P/WS-Q
-> composed-default-stream-fn capability. On a published/stock Pi build, activation fails fast with
-> an actionable error naming the requirement — see [Fork requirement](#fork-requirement) below.
+> **Fork requirement.** This package only runs under the Pi fork build that carries the full
+> WS-P/WS-Q capability marker set. On a published/stock Pi build, activation fails fast with an
+> actionable error naming the missing markers — see [Fork requirement](#fork-requirement) below.
 
 ## Why this exists
 
@@ -44,17 +44,24 @@ parts of the Kimi Code surface that Pi's built-in provider does not cover:
 ## Fork requirement
 
 Pi support is **fork-only** (design decision D1): this package requires the Pi fork build that
-exports the `piForkCapabilities` marker set containing `composed-default-stream-fn` (WS-P/WS-Q).
-The declared peer range is a formality — because the fork self-reports the same version as the
-merged-upstream Pi release, semver alone cannot tell them apart. The real gate is structural:
-`assertKimiForkCapabilities` (`src/fork-capabilities.ts`) checks for the capability marker at the
-top of the `KimiCode()` factory, before any provider registration.
+exports the `piForkCapabilities` marker set. The declared peer range is a formality — because the
+fork self-reports the same version as the merged-upstream Pi release, semver alone cannot tell them
+apart. The real gate is structural: `assertKimiForkCapabilities` (`src/fork-capabilities.ts`) runs
+at the top of both the `KimiCode()` and `KimiTools()` factories, before any registration, and
+requires every WS-P/WS-Q marker this package's code depends on:
 
-On a published/stock Pi build (no `piForkCapabilities`, or a set missing the marker), activation
-throws an actionable error naming the fork requirement instead of silently degrading — a silent
-degrade here would mean bare-Agent / background-agent traffic bypassing every package middleware
-layer (auth, headers, payload normalization) with no warning at all. See
-`tests/agent-fallback.test.ts:152-181` for the activation-gate coverage.
+| Marker | What breaks without it |
+| --- | --- |
+| `composed-default-stream-fn` | Bare-Agent / background-agent traffic bypasses every middleware layer (auth, headers, payload normalization) |
+| `provider-event-model` | Provider hooks key off the session's selected model instead of the request's, mis-scoping cross-provider |
+| `force-oauth-refresh` | 401 recovery never rotates the token; every stale-token request surfaces as login-required |
+| `kimi-oauth-error-hardening` | OAuth errors may echo response bodies carrying live token material |
+| `unscoped-bare-agent-ambiguity` | Ambiguous bare-Agent dispatch silently routes through whichever session is newest |
+
+On a published/stock Pi build (no `piForkCapabilities`, or a set missing any marker), activation
+throws an actionable error naming the missing markers instead of silently degrading — every
+degradation above is invisible at runtime. See `tests/agent-fallback.test.ts` for the
+activation-gate coverage and `tests/kimi-tools.test.ts` for the `KimiTools()` gate.
 
 ## Install
 
