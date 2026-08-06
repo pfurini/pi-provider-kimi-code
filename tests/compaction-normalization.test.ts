@@ -19,8 +19,10 @@ import assert from "node:assert/strict";
 
 import { DEFAULT_KIMI_CODE_CONFIG } from "../src/config.ts";
 import {
+  applyKimiPayloadMutations,
   normalizeKimiPayload,
   type JsonRecord,
+  type KimiPayloadContext,
   type NormalizeKimiPayloadContext,
 } from "../src/payload.ts";
 import { createToolSchemaCache } from "../src/tool-schema.ts";
@@ -117,5 +119,27 @@ describe("compaction/branch-summary wire is fully normalized (B4)", () => {
     const twice = structuredClone(once);
     normalizeKimiPayload(twice, ctx());
     assert.deepEqual(twice, once, "re-normalizing an already-normalized wire changes nothing");
+  });
+
+  // "Provably cannot reach the wire via compaction": a compaction turn routes
+  // through applyKimiPayloadMutations (the overlay's fail-closed first pass), so
+  // an unsupported image surviving into the compacted history is gated to a text
+  // notice there — even with no uploader present.
+  it("gates an unsupported image carried in a compaction payload (no uploader)", async () => {
+    const bmp = Buffer.alloc(64);
+    bmp.write("BM", 0, "latin1"); // sniffs image/bmp -> refused
+    const payload = compactionPayload();
+    (payload.messages as JsonRecord[])[4].content = [
+      { type: "text", text: "continue" },
+      { type: "image_url", image_url: { url: `data:image/png;base64,${bmp.toString("base64")}` } },
+    ];
+    const fullCtx: KimiPayloadContext = { ...ctx(), api: "openai-completions" };
+    await applyKimiPayloadMutations(payload, fullCtx);
+    const parts = (payload.messages as JsonRecord[])[4].content as JsonRecord[];
+    assert.ok(!parts.some((p) => p.type === "image_url"), "no image_url survives to the wire");
+    assert.ok(
+      parts.some((p) => p.type === "text" && /Image omitted/.test(p.text as string)),
+      "the unsupported image became a text notice",
+    );
   });
 });

@@ -418,21 +418,34 @@ async function transformOpenAIPayloadFiles(
         parsed.data,
         maxEdgePx,
       );
-      let uploaded = uploadCache.get(cacheKey);
-      if (uploaded === undefined) {
-        const isImage =
-          key === "image_url" && sniffImageMime(decodeBase64Prefix(parsed.data)) !== null;
-        const payloadData = isImage
-          ? await compressInlineImage(parsed.mimeType, parsed.data, maxEdgePx, signal)
-          : { mimeType: parsed.mimeType, base64: parsed.data };
-        const result = await upload(payloadData.mimeType, payloadData.base64);
-        if (!result) continue;
-        rememberUploadedFile(uploadCache, cacheKey, result);
-        uploaded = result;
+      const writeUrl = (url: string): void => {
+        block[key] = typeof field === "string" ? url : { ...(field as JsonRecord), url };
+      };
+
+      const cached = uploadCache.get(cacheKey);
+      if (cached !== undefined) {
+        writeUrl(cached);
+        continue;
       }
 
-      block[key] =
-        typeof field === "string" ? uploaded : { ...(field as JsonRecord), url: uploaded };
+      const isImage =
+        key === "image_url" && sniffImageMime(decodeBase64Prefix(parsed.data)) !== null;
+      const payloadData = isImage
+        ? await compressInlineImage(parsed.mimeType, parsed.data, maxEdgePx, signal)
+        : { mimeType: parsed.mimeType, base64: parsed.data };
+      const result = await upload(payloadData.mimeType, payloadData.base64);
+      if (result) {
+        rememberUploadedFile(uploadCache, cacheKey, result);
+        writeUrl(result);
+        continue;
+      }
+      // upload() returned null -> below the inline threshold. Keep the COMPRESSED
+      // bytes on the wire, never the original: threshold applies after
+      // compression. Rewrite only when compression actually changed the bytes so
+      // an unchanged image stays byte-identical (idempotent).
+      if (isImage && payloadData.base64 !== parsed.data) {
+        writeUrl(`data:${payloadData.mimeType};base64,${payloadData.base64}`);
+      }
     }
   }
 }
@@ -501,19 +514,32 @@ async function transformAnthropicPayloadFiles(
     const data = source.data;
     if (typeof mediaType !== "string" || typeof data !== "string") return block;
 
+    const withCacheControl = (next: JsonRecord): JsonRecord => {
+      if (block.cache_control !== undefined) next.cache_control = block.cache_control;
+      return next;
+    };
+
     const cacheKey = uploadedFileCacheKey(uploadCacheScope, mediaType, data, maxEdgePx);
-    let uploaded = uploadCache.get(cacheKey);
-    if (uploaded === undefined) {
-      const compressed = await compressInlineImage(mediaType, data, maxEdgePx, signal);
-      const result = await upload(compressed.mimeType, compressed.base64);
-      if (!result) return block;
-      rememberUploadedFile(uploadCache, cacheKey, result);
-      uploaded = result;
+    const cached = uploadCache.get(cacheKey);
+    if (cached !== undefined) {
+      return withCacheControl({ type: "image", source: { type: "url", url: cached } });
     }
 
-    const next: JsonRecord = { type: "image", source: { type: "url", url: uploaded } };
-    if (block.cache_control !== undefined) next.cache_control = block.cache_control;
-    return next;
+    const compressed = await compressInlineImage(mediaType, data, maxEdgePx, signal);
+    const result = await upload(compressed.mimeType, compressed.base64);
+    if (result) {
+      rememberUploadedFile(uploadCache, cacheKey, result);
+      return withCacheControl({ type: "image", source: { type: "url", url: result } });
+    }
+    // upload() returned null -> below the inline threshold. Keep the COMPRESSED
+    // bytes inline, never the original. Leave an unchanged image byte-identical.
+    if (compressed.base64 !== data) {
+      return withCacheControl({
+        type: "image",
+        source: { type: "base64", media_type: compressed.mimeType, data: compressed.base64 },
+      });
+    }
+    return block;
   };
 
   for (const message of payload.messages) {

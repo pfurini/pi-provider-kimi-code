@@ -11,9 +11,15 @@ import {
   type KimiPayloadContext,
   type Uploader,
 } from "../src/payload.ts";
-import { sniffImageMime } from "../src/image-policy.ts";
+import { sniffImageDimensions, sniffImageMime } from "../src/image-policy.ts";
 
 import { makeImage, toDataUrl } from "./image-fixtures.ts";
+
+function dimsOf(bytes: Uint8Array): [number, number] {
+  const d = sniffImageDimensions(bytes);
+  assert.ok(d, "expected readable dimensions");
+  return [d.width, d.height];
+}
 
 const defaultModelConfig = {
   contextWindow: 128_000,
@@ -218,5 +224,45 @@ describe("image compression backstop (before upload)", () => {
       );
     }
     assert.equal(calls.length, 1, "identical image + params reuse the cached ms:// handle");
+  });
+
+  // The uploader returns null when the (compressed) bytes fall below the inline
+  // threshold. The compressed bytes must still reach the wire — never the
+  // original — so "threshold applies after compression" holds.
+  it("openai: below-threshold inline keeps the COMPRESSED bytes, not the original", async () => {
+    const png = await makeImage(3000, 200, "image/png");
+    const inlineUploader: Uploader = async () => null; // always inline
+    const payload = openaiPayload(toDataUrl("image/png", png));
+    await applyKimiPayloadMutations(
+      payload,
+      baseCtx({ upload: inlineUploader, uploadCacheScope: "s", imageMaxEdgePx: 512 }),
+    );
+    const url = (firstContent(payload).image_url as Record<string, string>).url;
+    assert.match(url, /^data:image\/(png|jpeg);base64,/);
+    const parsed = url.slice(url.indexOf(",") + 1);
+    const sent = Buffer.from(parsed, "base64");
+    assert.ok(sent.length < png.length, "inline bytes are the compressed ones");
+    assert.ok(Math.max(...dimsOf(sent)) <= 512);
+  });
+
+  it("anthropic: below-threshold inline keeps the COMPRESSED bytes, not the original", async () => {
+    const png = await makeImage(3000, 200, "image/png");
+    const inlineUploader: Uploader = async () => null;
+    const payload = anthropicPayload("image/png", Buffer.from(png).toString("base64"));
+    await applyKimiPayloadMutations(
+      payload,
+      baseCtx({
+        api: "anthropic-messages",
+        upload: inlineUploader,
+        uploadCacheScope: "s",
+        imageMaxEdgePx: 512,
+      }),
+    );
+    const source = firstContent(payload).source as Record<string, string>;
+    assert.equal(source.type, "base64");
+    assert.ok(["image/png", "image/jpeg"].includes(source.media_type));
+    const sent = Buffer.from(source.data, "base64");
+    assert.ok(sent.length < png.length, "inline bytes are the compressed ones");
+    assert.ok(Math.max(...dimsOf(sent)) <= 512);
   });
 });
