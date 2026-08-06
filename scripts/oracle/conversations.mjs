@@ -27,6 +27,16 @@ const READ_FILE_TOOL = {
   },
 };
 
+// A 1x1 transparent PNG. Small enough that BOTH sides keep it inline
+// byte-identical: it is under the 1 MiB inline-upload threshold (no /files
+// upload, keeps the capture hermetic) and under the 2000px / 3.75 MiB
+// compression budget (our ladder passes it through unchanged), so the wire
+// carries exactly this data URL. The identical literal is authored in
+// tests/oracle-parity.test.ts (PI_IMAGE_PNG_1x1) — keep the two in sync.
+const IMAGE_PNG_1x1_DATA_URL =
+  "data:image/png;base64," +
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
 export const CONVERSATIONS = [
   {
     name: "system-tools-user-text",
@@ -73,6 +83,78 @@ export const CONVERSATIONS = [
       {
         role: "user",
         content: [{ type: "text", text: "Thanks." }],
+        toolCalls: [],
+      },
+    ],
+  },
+  {
+    // Thinking / reasoning-echo coverage (§4.4 thinking row). `thinking` drives
+    // the provider's withThinking hook -> top-level `thinking` object.
+    //
+    // effort "on" (not a named effort like "high"): the oracle override model
+    // carries NO `supportEfforts`, so our normalizeKimiPayload gates the
+    // `thinking.effort` field off entirely (effortSupported is always false
+    // here). A named effort would make upstream emit `thinking.effort` that our
+    // serializer cannot match BY DESIGN, so this conversation deliberately
+    // exercises `type:"enabled"` + `keep` + the reasoning_content back-fill, NOT
+    // the effort-gating branch. Effort gating (effort emitted only when the
+    // catalog advertises it) is unit-covered in tests/payload.test.ts.
+    //
+    // keep "all" mirrors DEFAULT_KIMI_CODE_CONFIG.model.thinkingKeep and is
+    // load-bearing: it is what flips preserveThinking on upstream (and our
+    // back-fill), so every replayed assistant turn carries `reasoning_content`
+    // (empty here — no think parts), the field this conversation exists to pin.
+    name: "thinking-reasoning-echo",
+    systemPrompt: "You are a coding agent.",
+    maxTokens: 32768,
+    thinking: { effort: "on", keep: "all" },
+    tools: [READ_FILE_TOOL],
+    history: [
+      {
+        role: "user",
+        content: [{ type: "text", text: "Show me package.json." }],
+        toolCalls: [],
+      },
+      {
+        role: "assistant",
+        content: [],
+        toolCalls: [
+          {
+            type: "function",
+            id: "call_read_1",
+            name: "read_file",
+            arguments: JSON.stringify({ path: "package.json" }),
+          },
+        ],
+      },
+      {
+        role: "tool",
+        toolCallId: "call_read_1",
+        content: [{ type: "text", text: '{"name":"demo","version":"1.0.0"}' }],
+        toolCalls: [],
+      },
+      {
+        role: "user",
+        content: [{ type: "text", text: "Thanks." }],
+        toolCalls: [],
+      },
+    ],
+  },
+  {
+    // Inline-image coverage on the override path. A small data-URL image the
+    // format gate accepts and the compression ladder passes through unchanged,
+    // so both authorings carry the exact same `image_url` block on the wire.
+    name: "image-inline-user",
+    systemPrompt: "You are a coding agent.",
+    maxTokens: 32768,
+    tools: [],
+    history: [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "What is in this image?" },
+          { type: "image_url", imageUrl: { url: IMAGE_PNG_1x1_DATA_URL } },
+        ],
         toolCalls: [],
       },
     ],

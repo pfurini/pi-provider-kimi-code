@@ -57,7 +57,16 @@ async function captureBody(conversation) {
       }),
   });
 
-  await provider.generate(conversation.systemPrompt, conversation.tools, conversation.history);
+  // Per-conversation thinking intent (optional). Passed as GenerateOptions so
+  // the kimi trait's withThinking hook encodes the top-level `thinking` object;
+  // absent for non-thinking conversations.
+  const generateOptions = conversation.thinking ? { thinking: conversation.thinking } : undefined;
+  await provider.generate(
+    conversation.systemPrompt,
+    conversation.tools,
+    conversation.history,
+    generateOptions,
+  );
   if (captured === undefined) {
     throw new Error(`oracle: provider never issued a request for "${conversation.name}"`);
   }

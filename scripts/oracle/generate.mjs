@@ -48,7 +48,7 @@ if (!existsSync(BUNDLE)) {
     "upstream bundle missing at scripts/oracle/.build/upstream.bundle.mjs.\n" +
       "Build it first (see scripts/oracle/README.md):\n" +
       "  SRC=<kimi-code>/packages/agent-core-v2/src\n" +
-      "  NODE_PATH=$(pwd)/node_modules npx esbuild scripts/oracle/upstream-entry.mjs \\\n" +
+      "  NODE_PATH=$(pwd)/node_modules npx --yes esbuild@0.24.0 scripts/oracle/upstream-entry.mjs \\\n" +
       "    --bundle --platform=node --format=esm \\\n" +
       '    --alias:#kimi="$SRC" --alias:#="$SRC" --external:node:* \\\n' +
       "    --outfile=scripts/oracle/.build/upstream.bundle.mjs",

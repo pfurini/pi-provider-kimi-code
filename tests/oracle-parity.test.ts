@@ -33,7 +33,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-import type { Api, Context, Model, Usage } from "@earendil-works/pi-ai";
+import type { Api, Context, Model, ThinkingLevel, Usage } from "@earendil-works/pi-ai";
 import { kimiCodingProvider } from "@earendil-works/pi-ai/providers/kimi-coding";
 
 import { DEFAULT_KIMI_CODE_CONFIG } from "../src/config.ts";
@@ -53,6 +53,13 @@ const READ_FILE_TOOL = {
     additionalProperties: false,
   },
 } as unknown as Context["tools"] extends (infer T)[] ? T : never;
+
+// The exact base64 of the 1x1 transparent PNG authored in
+// scripts/oracle/conversations.mjs (IMAGE_PNG_1x1_DATA_URL) — the payload MUST
+// be byte-identical on both sides or the fixture diverges on content this
+// conversation does not mean to test. Keep the two literals in sync.
+const PI_IMAGE_PNG_1x1 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 
 const ZERO_USAGE: Usage = {
   input: 0,
@@ -103,6 +110,70 @@ const PI_CONTEXTS: Record<string, Context> = {
     ],
     tools: [READ_FILE_TOOL],
   },
+  // Thinking / reasoning-echo: identical history to multi-turn-tool-result, but
+  // driven with a reasoning level (see PI_REASONING). The wire delta is the
+  // top-level `thinking` object plus the `reasoning_content` back-fill on the
+  // replayed assistant turn — the coverage the kosong `thinking-reasoning-echo`
+  // entry exists to pin.
+  "thinking-reasoning-echo": {
+    systemPrompt: "You are a coding agent.",
+    messages: [
+      { role: "user", content: "Show me package.json.", timestamp: 0 },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "call_read_1",
+            name: "read_file",
+            arguments: { path: "package.json" },
+          },
+        ],
+        api: "openai-completions",
+        provider: "kimi-coding",
+        model: "kimi-for-coding",
+        usage: ZERO_USAGE,
+        stopReason: "toolUse",
+        timestamp: 0,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "call_read_1",
+        toolName: "read_file",
+        content: [{ type: "text", text: '{"name":"demo","version":"1.0.0"}' }],
+        isError: false,
+        timestamp: 0,
+      },
+      { role: "user", content: "Thanks.", timestamp: 0 },
+    ],
+    tools: [READ_FILE_TOOL],
+  },
+  // Inline image on the override path: a small data-URL image the format gate
+  // accepts and the compression ladder passes through unchanged, so our wire
+  // carries the same `image_url` block the kosong side does. No tools.
+  "image-inline-user": {
+    systemPrompt: "You are a coding agent.",
+    messages: [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "What is in this image?" },
+          { type: "image", data: PI_IMAGE_PNG_1x1, mimeType: "image/png" },
+        ],
+        timestamp: 0,
+      },
+    ],
+  },
+};
+
+// Per-conversation reasoning level (ThinkingLevel), threaded into the stream
+// options so ctx.reasoning drives the thinking transform. Only the thinking
+// conversation sets one; the rest run reasoning-less. "high" maps (via the
+// default reasoningMap) to an enabled thinking with no advertised effort, so
+// the oracle model emits `thinking: { type: "enabled", keep: "all" }` — matched
+// upstream by `thinking: { effort: "on", keep: "all" }`.
+const PI_REASONING: Record<string, ThinkingLevel> = {
+  "thinking-reasoning-echo": "high",
 };
 
 // Nonmandatory-field allowlist (see the file header + I13). Stripped from both
@@ -142,10 +213,12 @@ function makeState(): KimiRuntimeState {
 async function captureOurBody(
   model: Model<Api>,
   context: Context,
+  reasoning?: ThinkingLevel,
 ): Promise<Record<string, unknown>> {
   let captured: Record<string, unknown> | undefined;
   const stream = createKimiStreamSimple(makeState())(model, context, {
     apiKey: "test-key",
+    ...(reasoning ? { reasoning } : {}),
     onPayload: (payload) => {
       captured = payload as Record<string, unknown>;
       throw new Error("payload captured");
@@ -184,7 +257,7 @@ describe("hermetic oracle: override-mode wire parity (WS-E I8)", () => {
 
   for (const name of Object.keys(PI_CONTEXTS)) {
     it(`matches the v2 kimi-transport fixture for "${name}"`, async () => {
-      const ours = await captureOurBody(overrideModel, PI_CONTEXTS[name]!);
+      const ours = await captureOurBody(overrideModel, PI_CONTEXTS[name]!, PI_REASONING[name]);
       const fixture = loadFixture(name);
 
       const canonicalOurs = stripAllowlisted(canonicalizeBody(ours) as Record<string, unknown>);
@@ -210,5 +283,18 @@ describe("hermetic oracle: override-mode wire parity (WS-E I8)", () => {
     );
     assert.match(metadata.scope, /override-mode/);
     assert.equal(metadata.config.transport, "openai-completions");
+  });
+
+  it("the two hand-authored corpora correspond (kosong fixtures ⇔ PI_CONTEXTS)", () => {
+    // The captured fixtures (kosong side, listed in metadata) and the Pi Context
+    // side must name the same conversations. Catches a stale bundle, a name typo
+    // across the two files, a one-sided entry, or a forgotten regeneration.
+    const metadata = JSON.parse(
+      readFileSync(
+        fileURLToPath(new URL("./fixtures/oracle/metadata.json", import.meta.url)),
+        "utf8",
+      ),
+    );
+    assert.deepEqual(metadata.conversations, Object.keys(PI_CONTEXTS).sort());
   });
 });

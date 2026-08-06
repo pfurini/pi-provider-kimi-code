@@ -38,11 +38,14 @@ committed — never upstream source beyond the six vendored files.
 
 ```sh
 SRC=/Users/paolof/Developer/ai/kimi-code/packages/agent-core-v2/src
-NODE_PATH="$(pwd)/node_modules" npx esbuild scripts/oracle/upstream-entry.mjs \
+NODE_PATH="$(pwd)/node_modules" npx --yes esbuild@0.24.0 scripts/oracle/upstream-entry.mjs \
   --bundle --platform=node --format=esm \
   --alias:#kimi="$SRC" --alias:#="$SRC" --external:node:* \
   --outfile=scripts/oracle/.build/upstream.bundle.mjs
 ```
+
+Pin the version and pass `--yes` — a bare `npx esbuild` can resolve to nothing
+and fail with `command not found`.
 
 `generate.mjs` fails with these instructions if the bundle is absent. esbuild is
 intentionally **not** a package dependency (keeps the tree free of a bundler);
@@ -108,5 +111,7 @@ correspond:
 
 The two independent authorings are what let the oracle catch *assembly* drift,
 not just leaf-conversion drift. Current corpus: `system-tools-user-text`,
-`multi-turn-tool-result`. Follow-up (WS-E): extend with thinking/reasoning-echo
-and image conversations.
+`multi-turn-tool-result`, `thinking-reasoning-echo` (top-level `thinking` object
++ `reasoning_content` back-fill), `image-inline-user` (inline data-URL image on
+the override path). The oracle-parity suite also asserts these two corpora name
+the same conversations.

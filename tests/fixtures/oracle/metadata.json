@@ -6,10 +6,12 @@
     "baseUrl": "https://api.kimi.com/coding/v1"
   },
   "conversations": [
+    "image-inline-user",
     "multi-turn-tool-result",
-    "system-tools-user-text"
+    "system-tools-user-text",
+    "thinking-reasoning-echo"
   ],
-  "corpusHash": "ce2a444d392f1be0da201099a0952fb87000b4aad9824ac6df0dc1c7b102aa25",
+  "corpusHash": "e387e6bde7aa6a0c716e649f59136ce333c893777489aa3a8fb37dda6daccd0e",
   "nodeVersion": "v26.6.0",
   "scope": "override-mode (openai-completions / kimi transport) only",
   "sourceSHA": "7c919f0376c0331d0d057ef3643c7adcc2c55802"
