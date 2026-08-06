@@ -42,7 +42,7 @@ import {
   saveProjectKimiCodeConfig,
   type KimiToolName,
 } from "./src/config.ts";
-import { PROVIDER_VERSION } from "./src/constants.ts";
+import { PROVIDER_ID, PROVIDER_VERSION } from "./src/constants.ts";
 import {
   KIMI_CODING_MODEL_ID,
   getKimiModelMetadata,
@@ -405,11 +405,32 @@ function saveScopeKimiCodeConfig(
 // cached native snapshot onto the openai-completions transport; native installs
 // the minimal companion overlay. The two registration bodies live in
 // src/provider-override.ts and src/companion.ts respectively.
-async function registerKimiProvider(pi: ExtensionAPI, state: KimiRuntimeState): Promise<void> {
+//
+// Every registration unregisters first (I3). Pi's registerProvider merges
+// defined fields over the previous registration and preserves omitted ones, so
+// registering the minimal native overlay after an override would retain stale
+// `models`/`baseUrl`/`refreshModels`. unregister-then-register guarantees a
+// clean slate on every mode transition (override→native, native→override,
+// project-trust flip, cwd/session change — all route through here after the
+// reload refreshes state.config.provider.mode). unregisterProvider is a safe
+// no-op when nothing is registered, so the first registration is fine.
+//
+// Exported for tests/mode-transition.test.ts (the transition mechanism).
+export async function registerKimiProvider(
+  pi: ExtensionAPI,
+  state: KimiRuntimeState,
+): Promise<void> {
   if (state.config.provider.mode === "kimi-override") {
+    // Snapshot check hoisted ABOVE the unregister: before the first
+    // session_start caches a native snapshot there is nothing to clone, so keep
+    // the current registration rather than tearing it down and installing
+    // nothing (registerKimiOverrideProvider would no-op).
+    if (!state.nativeSnapshot) return;
+    pi.unregisterProvider(PROVIDER_ID);
     registerKimiOverrideProvider(pi, state);
     return;
   }
+  pi.unregisterProvider(PROVIDER_ID);
   registerNativeKimiOverlay(pi, state);
 }
 

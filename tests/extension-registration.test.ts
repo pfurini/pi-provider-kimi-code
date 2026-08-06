@@ -134,6 +134,11 @@ function makePi() {
       providers.push(name);
       providerConfigs.set(name, config);
     },
+    unregisterProvider(name: string) {
+      const index = providers.lastIndexOf(name);
+      if (index >= 0) providers.splice(index, 1);
+      providerConfigs.delete(name);
+    },
     registerTool(tool: ToolDefinition) {
       const index = tools.findIndex((registered) => registered.name === tool.name);
       if (index === -1) {

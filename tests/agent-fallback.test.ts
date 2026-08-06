@@ -56,6 +56,9 @@ function makeMinimalPi() {
     registerProvider(name: string, config: ProviderConfig) {
       providerConfigs.set(name, config);
     },
+    unregisterProvider(name: string) {
+      providerConfigs.delete(name);
+    },
     registerTool() {},
     registerCommand() {},
     on(eventName: string, handler: (event: unknown, ctx: unknown) => unknown) {
