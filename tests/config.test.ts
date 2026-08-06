@@ -213,6 +213,17 @@ describe("provider.mode", () => {
     assert.equal(loaded.provider.mode, "kimi-override");
   });
 
+  it("a config file present but omitting provider.mode still defaults to native (WS-H migration: missing mode ⇒ native)", () => {
+    const cwd = tempDir("kimi-config-cwd");
+    const home = tempDir("kimi-config-home");
+    writeJson(getGlobalKimiCodeConfigPath(home), { uploads: { thresholdBytes: 4096 } });
+
+    const loaded = loadKimiCodeConfig({ cwd, home, env: {} });
+
+    assert.equal(loaded.provider.mode, "native");
+    assert.equal(loaded.uploads.thresholdBytes, 4096);
+  });
+
   it("throws ConfigError with pointer /provider/mode on an unknown mode", () => {
     const cwd = tempDir("kimi-config-cwd");
     const home = tempDir("kimi-config-home");

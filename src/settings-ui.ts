@@ -6,12 +6,14 @@ import type { SettingsListTheme } from "@earendil-works/pi-tui";
 import {
   type KimiCodeConfig,
   type KimiCodeConfigSources,
+  type KimiCodeProviderMode,
   KIMI_TOOL_NAMES,
   type KimiToolName,
   getGlobalKimiCodeConfigPath,
   getProjectKimiCodeConfigPath,
 } from "./config.ts";
 import { PROVIDER_VERSION } from "./constants.ts";
+import type { IdentityMode } from "./identity-modes.ts";
 import type { KimiOAuthExtras } from "./models.ts";
 import { KIMI_PROMPT_ADDENDA, type PromptAddendum } from "./prompt-addenda.ts";
 
@@ -70,6 +72,39 @@ export function formatActiveAddenda(
   return lines.length > 0 ? lines.join("\n") : "none";
 }
 
+// WS-G item 4 (plan PR 7): the transport dispatch value, verbatim — the same
+// string provider.mode accepts/stores. Superseded `protocol` entirely
+// (removed, plan PR 7 Slice A); no Protocol: line remains anywhere in this
+// module.
+export function formatProviderMode(config: KimiCodeConfig): KimiCodeProviderMode {
+  return config.provider.mode;
+}
+
+// WS-G item 4: the D5 identity-header mode, verbatim.
+export function formatIdentityMode(config: KimiCodeConfig): IdentityMode {
+  return config.provider.identityHeaders;
+}
+
+// WS-G item 4: computed from state alone (native mode, or override +
+// modelsRefreshed/hasKimiModelMetadata already available to the caller) —
+// no provider call, so it renders identically under KimiTools() (R5,
+// mirroring formatActiveAddenda's precedent). native mode never runs
+// override catalog discovery, so it is always "native" regardless of
+// refresh/metadata state; kimi-override reports "live" when this /kimi-
+// settings open actually refreshed the catalog, "cached" when it didn't but
+// a prior catalog is still held, and falls back to "native" (the pure
+// baseline clone, §6) when override has no catalog at all yet.
+export function describeCatalogSource(state: {
+  mode: KimiCodeProviderMode;
+  refreshedNow: boolean;
+  hasMetadata: boolean;
+}): "native" | "live" | "cached" {
+  if (state.mode === "native") return "native";
+  if (state.refreshedNow) return "live";
+  if (state.hasMetadata) return "cached";
+  return "native";
+}
+
 export function buildKimiMainTitle(
   config: KimiCodeConfig,
   extras: KimiOAuthExtras,
@@ -80,6 +115,8 @@ export function buildKimiMainTitle(
     `Kimi settings (provider v${PROVIDER_VERSION})`,
     "",
     `Model: ${modelName}`,
+    `Mode: ${formatProviderMode(config)} (${sources.provider.mode})`,
+    `Identity: ${formatIdentityMode(config)} (${sources.provider.identityHeaders})`,
     `Upload threshold: ${formatByteSize(config.uploads.thresholdBytes)} (${sources.uploads.thresholdBytes})`,
     "",
     "Effective tools:",

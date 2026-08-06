@@ -71,8 +71,11 @@ import { isKimiProjectConfigApproved } from "./src/project-trust.ts";
 import {
   type KimiConfigScope,
   buildSettingsTheme,
+  describeCatalogSource,
   formatActiveAddenda,
   formatByteSize,
+  formatIdentityMode,
+  formatProviderMode,
   formatScopeDescription,
   parseByteSizeInput,
 } from "./src/settings-ui.ts";
@@ -402,11 +405,27 @@ async function openSettingsMenu(
         const addendaLines = formatActiveAddenda(state.config)
           .split("\n")
           .map((line) => truncateToWidth(`  ${line}`, width));
+        // WS-G item 4 (plan PR 7): mode/identity/catalog source, computed
+        // from state alone (R5 precedent) — renders identically under
+        // KimiTools(), which never registers a provider.
+        const catalogSource = describeCatalogSource({
+          mode: state.config.provider.mode,
+          refreshedNow: modelsRefreshed,
+          hasMetadata: hasKimiModelMetadata(state.modelExtras),
+        });
+        const providerLines = [
+          `  Mode: ${formatProviderMode(state.config)}`,
+          `  Identity: ${formatIdentityMode(state.config)}`,
+          `  Catalog: ${catalogSource}`,
+        ].map((line) => truncateToWidth(theme.fg("dim", line), width));
         return [
           truncateToWidth(
             theme.fg("accent", theme.bold(`Kimi settings (provider v${PROVIDER_VERSION})`)),
             width,
           ),
+          "",
+          truncateToWidth(theme.fg("accent", theme.bold("Provider")), width),
+          ...providerLines,
           "",
           truncateToWidth(theme.fg("accent", theme.bold("Kimi usage")), width),
           ...usageLines,

@@ -12,8 +12,11 @@ import {
   buildConfigScopeTitle,
   buildKimiMainTitle,
   buildSettingsTheme,
+  describeCatalogSource,
   formatActiveAddenda,
   formatByteSize,
+  formatIdentityMode,
+  formatProviderMode,
   formatScopeDescription,
   formatToolStatus,
   formatUploadThresholdStatus,
@@ -100,12 +103,21 @@ describe("settings title, status, and menu helpers", () => {
         `Kimi settings (provider v${PROVIDER_VERSION})`,
         "",
         "Model: Kimi K2",
+        "Mode: native (default)",
+        "Identity: native (default)",
         "Upload threshold: 1.50 KiB (runtime)",
         "",
         "Effective tools:",
         "- moonshot_search: enabled (home)",
         "- moonshot_fetch: disabled (project)",
       ].join("\n"),
+    );
+  });
+
+  it("does not render a Protocol: line (removed, plan PR 7)", () => {
+    assert.doesNotMatch(
+      buildKimiMainTitle(effectiveConfig, { modelDisplay: "Kimi K2" }, sources()),
+      /Protocol:/,
     );
   });
 
@@ -258,6 +270,64 @@ describe("SettingsList helpers", () => {
     assert.equal(
       formatScopeDescription("project", "/tmp/project", "/tmp/home"),
       "Writes to the project config file: .pi/providers/kimi-coding/config.json",
+    );
+  });
+});
+
+describe("formatProviderMode (WS-G item 4, plan PR 7)", () => {
+  it("renders native and kimi-override", () => {
+    assert.equal(
+      formatProviderMode(config({ provider: { ...config().provider, mode: "native" } })),
+      "native",
+    );
+    assert.equal(
+      formatProviderMode(config({ provider: { ...config().provider, mode: "kimi-override" } })),
+      "kimi-override",
+    );
+  });
+});
+
+describe("formatIdentityMode (WS-G item 4, plan PR 7)", () => {
+  it("renders all three identity values", () => {
+    for (const mode of ["native", "minimal", "kimi-code-compatible"] as const) {
+      assert.equal(
+        formatIdentityMode(config({ provider: { ...config().provider, identityHeaders: mode } })),
+        mode,
+      );
+    }
+  });
+});
+
+describe("describeCatalogSource (WS-G item 4, plan PR 7)", () => {
+  it("native mode is always 'native', regardless of refresh/metadata state", () => {
+    assert.equal(
+      describeCatalogSource({ mode: "native", refreshedNow: true, hasMetadata: true }),
+      "native",
+    );
+    assert.equal(
+      describeCatalogSource({ mode: "native", refreshedNow: false, hasMetadata: false }),
+      "native",
+    );
+  });
+
+  it("kimi-override + refreshed this open is 'live'", () => {
+    assert.equal(
+      describeCatalogSource({ mode: "kimi-override", refreshedNow: true, hasMetadata: true }),
+      "live",
+    );
+  });
+
+  it("kimi-override + not refreshed but prior metadata is 'cached'", () => {
+    assert.equal(
+      describeCatalogSource({ mode: "kimi-override", refreshedNow: false, hasMetadata: true }),
+      "cached",
+    );
+  });
+
+  it("kimi-override + neither refreshed nor prior metadata falls back to 'native'", () => {
+    assert.equal(
+      describeCatalogSource({ mode: "kimi-override", refreshedNow: false, hasMetadata: false }),
+      "native",
     );
   });
 });

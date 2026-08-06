@@ -448,7 +448,7 @@ describe("extension tool registration", () => {
 
       assert.match(
         rendered,
-        /^Kimi settings \(provider v\d+\.\d+\.\d+\)\n\nKimi usage\n  Current week\n\s+0% used/m,
+        /^Kimi settings \(provider v\d+\.\d+\.\d+\)\n\nProvider\n {2}Mode: native\n {2}Identity: native\n {2}Catalog: native\n\nKimi usage\n {2}Current week\n\s+0% used/m,
       );
       // fakeApiKeyRegistry resolves source: "KIMI_API_KEY" — distinct from
       // the "OAuth" source used by the dedicated auth-source-label test, so
@@ -530,6 +530,54 @@ describe("extension tool registration", () => {
       assert.match(rendered, /Auth source: OAuth/);
     } finally {
       globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("resolves auth on settings open without forcing an OAuth refresh (WS-G item 4, plan PR 7)", async () => {
+    const cwd = tempDir("kimi-extension-cwd");
+    const { commands, pi } = makePi();
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ usage: { limit: 100, remaining: 100 } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+
+    const authCalls: Array<{ forceOAuthRefresh?: boolean }> = [];
+    const registry = {
+      async getProviderAuth(_provider: string, options?: { forceOAuthRefresh?: boolean }) {
+        authCalls.push({ forceOAuthRefresh: options?.forceOAuthRefresh });
+        return { auth: { headers: { Authorization: "Bearer tok" } }, source: "OAuth" };
+      },
+    };
+
+    try {
+      await withCwd(cwd, () => loadKimiExtension(pi));
+      const kimiCommand = commands.get("kimi-settings");
+      assert.ok(kimiCommand);
+
+      await runSettingsHandler(
+        kimiCommand.handler,
+        {
+          cwd,
+          mode: "tui",
+          ui: { notify: () => {} },
+          reload: async () => {},
+          modelRegistry: registry,
+        } as unknown as ExtensionCommandContext,
+        (_list, done) => done(),
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    assert.ok(authCalls.length > 0, "expected at least one getProviderAuth call on settings open");
+    for (const call of authCalls) {
+      assert.notEqual(
+        call.forceOAuthRefresh,
+        true,
+        "settings open must never force an OAuth refresh",
+      );
     }
   });
 
