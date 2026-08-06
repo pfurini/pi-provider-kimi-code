@@ -91,12 +91,9 @@ describe("live E2E matrix (opt-in, package-level, kimi-override matrix + native 
         messages: [{ role: "user", content: "Reply with the single word: ok" }],
       }),
     });
-    assert.notEqual(
-      response.status,
-      401,
-      `native chat rejected auth: ${response.status} ${await response.text()}`,
-    );
-    assert.ok(response.ok, `native chat request failed: ${response.status}`);
+    const text = await response.text();
+    assert.notEqual(response.status, 401, `native chat rejected auth: ${response.status} ${text}`);
+    assert.ok(response.ok, `native chat request failed: ${response.status} ${text}`);
   });
 
   it("stored-key chat", { skip }, async () => {
@@ -246,10 +243,11 @@ describe("live E2E matrix (opt-in, package-level, kimi-override matrix + native 
         headers,
         body: JSON.stringify(payload),
       });
+      const text = await response.text();
       assert.notEqual(
         response.status,
         400,
-        `${label} rejected the tool-continuation turn: ${response.status} ${await response.text()}`,
+        `${label} rejected the tool-continuation turn: ${response.status} ${text}`,
       );
     }
   });
@@ -277,13 +275,19 @@ describe("live E2E matrix (opt-in, package-level, kimi-override matrix + native 
       body: JSON.stringify({
         model: "kimi-for-coding",
         max_tokens: 16,
-        messages: [{ role: "user", content: "Reply with the single word: ok", tools: [toolDef] }],
+        messages: [
+          // Upstream contract (kimi.ts:185-193 at the pin; the server 400
+          // "message tools ... must be used with role 'system'" confirms it):
+          // mid-conversation tool declarations ride on a system-role message
+          // carrying no content — exactly what Pi's serializer emits for
+          // deferredToolsMode:"kimi" (openai-completions.ts:1294-1299).
+          { role: "system", tools: [toolDef] },
+          { role: "user", content: "Reply with the single word: ok" },
+        ],
       }),
     });
-    assert.ok(
-      response.ok,
-      `deferred-tools request failed: ${response.status} ${await response.text()}`,
-    );
+    const text = await response.text();
+    assert.ok(response.ok, `deferred-tools request failed: ${response.status} ${text}`);
   });
 
   it("unsupported image format is refused", { skip }, async () => {

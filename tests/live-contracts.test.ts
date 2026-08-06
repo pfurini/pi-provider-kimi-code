@@ -56,12 +56,12 @@ describe("live server contracts (opt-in)", () => {
         "X-Msh-Platform": "pi_extension_probe",
       },
     });
-    assert.equal(
-      response.status,
-      200,
-      `identity probe rejected: ${response.status} ${await response.text()}`,
-    );
-    const body = (await response.json()) as { data?: unknown[] };
+    // Read the body exactly once: an `await response.text()` inside an assert
+    // message is evaluated eagerly even when the assertion passes, which
+    // consumed the body and broke the .json() read below.
+    const text = await response.text();
+    assert.equal(response.status, 200, `identity probe rejected: ${response.status} ${text}`);
+    const body = JSON.parse(text) as { data?: unknown[] };
     assert.ok(Array.isArray(body.data) && body.data.length > 0, "catalog returned models");
   });
 
@@ -77,12 +77,9 @@ describe("live server contracts (opt-in)", () => {
         headers: authHeader(),
         body: form,
       });
-      assert.equal(
-        response.status,
-        200,
-        `upload rejected: ${response.status} ${await response.text()}`,
-      );
-      const body = (await response.json()) as { id?: string };
+      const text = await response.text();
+      assert.equal(response.status, 200, `upload rejected: ${response.status} ${text}`);
+      const body = JSON.parse(text) as { id?: string };
       assert.ok(
         typeof body.id === "string" && body.id.length > 0,
         `upload returned an id (ms://<id> reference): ${JSON.stringify(body)}`,
@@ -100,12 +97,9 @@ describe("live server contracts (opt-in)", () => {
       const expectedIds = fixture.response.data.map((model) => model.id);
 
       const response = await fetch(`${BASE}/models`, { headers: authHeader() });
-      assert.equal(
-        response.status,
-        200,
-        `models probe rejected: ${response.status} ${await response.text()}`,
-      );
-      const body = (await response.json()) as { data?: Array<Record<string, unknown>> };
+      const text = await response.text();
+      assert.equal(response.status, 200, `models probe rejected: ${response.status} ${text}`);
+      const body = JSON.parse(text) as { data?: Array<Record<string, unknown>> };
       assert.ok(Array.isArray(body.data), "catalog returned a data array");
       const actualIds = new Set((body.data ?? []).map((model) => model.id));
       for (const id of expectedIds) {
