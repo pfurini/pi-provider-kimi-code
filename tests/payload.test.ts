@@ -19,6 +19,7 @@ import {
 } from "../src/stream.ts";
 import { createToolSchemaCache } from "../src/tool-schema.ts";
 import type { KimiRuntimeState } from "../src/runtime-state.ts";
+import { makeImage, toDataUrl } from "./image-fixtures.ts";
 
 const defaultModelConfig: KimiResolvedModelConfig = { ...DEFAULT_KIMI_CODE_CONFIG.model };
 
@@ -134,6 +135,27 @@ describe("applyKimiPayloadMutations", () => {
     const block = content[0] as JsonRecord;
     const imageUrl = block.image_url as JsonRecord;
     assert.equal(imageUrl.url, "ms://abc123");
+  });
+
+  it("is idempotent on an already-compressed inline image (pass-2 backstop safety)", async () => {
+    // The fail-closed overlay's pass-2 now re-runs the full pipeline as a backstop
+    // for downstream-injected images. Its safety rests on a second application
+    // being byte-stable: pass-1 output has edge <= max_edge_px and bytes <=
+    // byteBudget, so pass-2 hits the compressor's pre-decode passthrough and the
+    // gate's canonical no-op. Verify that directly rather than by inspection.
+    const bigPng = await makeImage(2400, 8, "image/png");
+    const dataUrl = toDataUrl("image/png", bigPng);
+    const payload: JsonRecord = {
+      messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: dataUrl } }] }],
+    };
+    // Below the inline threshold -> the compressed bytes stay inline (no upload).
+    const upload = async () => null;
+    const ctx = baseCtx({ api: "openai-completions", upload });
+
+    await applyKimiPayloadMutations(payload, ctx);
+    const afterFirst = structuredClone(payload);
+    await applyKimiPayloadMutations(payload, ctx);
+    assert.deepEqual(payload, afterFirst, "a second full pass must be byte-stable");
   });
 
   it("uploads inline base64 videos in openai payloads and replaces the URL with the uploader's id", async () => {

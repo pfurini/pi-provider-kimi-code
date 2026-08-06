@@ -69,7 +69,6 @@ import {
   type Uploader,
   applyKimiPayloadMutations,
   isRecord,
-  normalizeKimiPayload,
   resolveCacheRetention,
   uploadKimiFile,
 } from "./payload.ts";
@@ -425,15 +424,27 @@ function streamKimi(
           if (res !== undefined) nextPayload = res;
         }
 
-        // Second, fail-closed pass: the overlay has the final word on the wire,
-        // so no downstream before_provider_request hook — ours re-run with a
-        // reasoning-less ctx (which for an "only"-thinking model would otherwise
-        // clobber the effort the overlay chose), or a third party's — can leave
-        // the Kimi wire un-normalized. normalize is idempotent and upload
-        // already ran (ms:// blocks are skipped), so this only re-asserts the
-        // overlay's own ctx, never re-uploads.
+        // Second, fail-closed pass: the overlay has the final word on the wire.
+        // A downstream before_provider_request hook (ours re-run with a
+        // reasoning-less ctx, or a third party's) can leave the Kimi wire not
+        // just un-normalized but carrying a RAW image it injected AFTER pass-1 —
+        // an unsupported-format image that would bypass the magic-byte gate, or
+        // an oversized supported image that would bypass compression/upload. So
+        // pass-2 re-runs the FULL mutation pipeline (gate + upload/compress +
+        // normalize), not just normalize, making the overlay the fail-closed
+        // wire owner for post-hook mutations too. It is idempotent for
+        // already-processed parts: canonical images gate to themselves, ms://
+        // handles are skipped, the content-addressed upload cache prevents
+        // re-upload, and an in-budget image hits the compressor's pre-decode
+        // passthrough. The re-run is not free for an inline, below-threshold
+        // image (the common case): pass-1 writes no cache entry when upload()
+        // returns null, so pass-2 re-does parse + cache-key hash + a full base64
+        // decode/sniff before the compressor's passthrough short-circuits — still
+        // byte-stable, still milliseconds. Always re-running is deliberate: a
+        // third-party hook's in-place mutation cannot be cheaply detected, and
+        // guessing wrong would fail open, so we re-assert unconditionally.
         if (isRecord(nextPayload)) {
-          normalizeKimiPayload(nextPayload, payloadCtx);
+          await applyKimiPayloadMutations(nextPayload, payloadCtx);
           rewriteWireModelId(nextPayload);
         }
 
