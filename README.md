@@ -3,35 +3,58 @@
 [![npm](https://img.shields.io/npm/v/pi-provider-kimi-code)](https://www.npmjs.com/package/pi-provider-kimi-code)
 [![license](https://img.shields.io/npm/l/pi-provider-kimi-code)](./LICENSE)
 
-> **Kimi Code harness extension for Pi.** Pi v0.82.0 ships a built-in `kimi-coding` provider that handles the LLM layer — K3, adaptive thinking, and a generated model catalog — plus native OAuth sign-in via `/login`. This extension brings the rest of the Kimi Code surface into Pi: shared login state with the official `kimi-code` CLI, Kimi Files API uploads, and Kimi-native tools such as `moonshot_search` and `moonshot_fetch`.
+> **Kimi Code companion extension for Pi.** Pi ships a built-in `kimi-coding` provider that owns
+> the LLM layer end to end: model discovery, OAuth login, the base URL, and the wire request. This
+> extension replaces none of that. By default it adds a thin middleware layer on top — request
+> normalization, identity headers, file uploads, and Kimi-native tools — while Pi's own provider
+> keeps owning models, auth, and the base URL. An explicit opt-in (`provider.mode: "kimi-override"`)
+> switches the wire transport to match the official `kimi-code` CLI byte-for-byte, for people who
+> need official-client parity.
 
-Pi's built-in `kimi-coding` provider handles the LLM. This extension covers the rest: shared login state with the official CLI, file uploads through Kimi's Files API, and Kimi-native tools. It also keeps a legacy provider registration so existing model sessions still load. New users should use Pi's built-in model provider.
-
-> **Live model catalog (legacy).** For backward compatibility, the extension still reads Kimi's live `/v1/models` catalog when it has credentials. New Pi users should rely on the built-in provider's generated catalog instead.
+> **Fork requirement.** This package only runs under the Pi fork build that carries the WS-P/WS-Q
+> composed-default-stream-fn capability. On a published/stock Pi build, activation fails fast with
+> an actionable error naming the requirement — see [Fork requirement](#fork-requirement) below.
 
 ## Why this exists
 
-Pi is a small harness you adapt to your own workflow. Kimi Code is Moonshot's official coding agent. Pi now ships a built-in `kimi-coding` provider that covers the LLM, including OAuth login. This extension is for the parts of Kimi Code that Pi's built-in provider does not cover: the account session, file uploads, and Kimi's own tools.
+Pi's built-in `kimi-coding` provider covers the LLM: model catalog, adaptive thinking, and native
+OAuth sign-in via `/login`. This extension is a **companion**, not a replacement — it adds the
+parts of the Kimi Code surface that Pi's built-in provider does not cover:
 
-Use the built-in provider if you only want to chat with Kimi models. Install this extension when you also want the full Kimi Code surface inside Pi:
+- **Send files the Kimi way.** Large inline images go through Kimi's Files API and become `ms://`
+  references instead of huge base64 payloads.
+- **Use Kimi-native tools.** `moonshot_search` and `moonshot_fetch` are opt-in tools that call
+  Moonshot's server-side services. (Kimi's datasource APIs — stocks/finance, macro data, corporate
+  registries, papers, legal data — now ship as the official Kimi datasource **MCP plugin**, not a
+  tool this package registers; see [Datasource tool](#datasource-tool).)
+- **Keep Pi's other tools working.** Moonshot's API rejects tool schemas over 15 KB — a limit that
+  Pi's extension ecosystem regularly hits ([#16](https://github.com/Leechael/pi-provider-kimi-code/issues/16),
+  [#21](https://github.com/Leechael/pi-provider-kimi-code/issues/21)). This extension deduplicates
+  schemas with `$ref`/`$defs` before sending, so subagents and other extensions don't break.
+- **Add Kimi's request identity, deliberately.** An identity mode
+  (`provider.identityHeaders`) controls which User-Agent / `X-Msh-*` headers go out; see
+  [Privacy / identity headers](#privacy--identity-headers).
+- **Opt into official-client wire parity.** `provider.mode: "kimi-override"` switches the wire
+  transport to the same `openai-completions` shape at `/coding/v1` the official CLI uses, while
+  still reusing Pi's own native OAuth/API-key auth. Off by default — see
+  [When kimi-override applies](#when-kimi-override-applies).
+- **Embed in your own build.** The `KimiCode()` factory ships Kimi Code support inside a custom Pi
+  agent with programmatic config overrides — no file-based extension path needed.
 
-- **Share a session with the official `kimi-code` CLI.** Reuse an existing `kimi-code` login, or sync Pi's OAuth login back to `kimi-code` so both CLIs stay authenticated.
-- **Send files the Kimi way.** Large inline images go through Kimi's Files API and become `ms://` references instead of huge base64 payloads.
-- **Use Kimi-native tools.** `moonshot_search` and `moonshot_fetch` are opt-in tools that call Moonshot's server-side services. (Kimi's datasource APIs now ship as the official Kimi datasource MCP plugin — install it through Pi's MCP support.)
-- **Keep Pi's tools working.** Moonshot's API rejects tool schemas over 15 KB — a limit that Pi's extension ecosystem regularly hits ([#16](https://github.com/Leechael/pi-provider-kimi-code/issues/16), [#21](https://github.com/Leechael/pi-provider-kimi-code/issues/21)). This extension automatically deduplicates schemas with `$ref`/`$defs` before sending, so subagents and other extensions don't break.
-- **Embed in your own build.** The `KimiCode()` factory lets you ship Kimi Code support inside a custom Pi agent with programmatic config overrides — no file-based extension path needed.
+## Fork requirement
 
-## What this package adds
+Pi support is **fork-only** (design decision D1): this package requires the Pi fork build that
+exports the `piForkCapabilities` marker set containing `composed-default-stream-fn` (WS-P/WS-Q).
+The peer range (`>=0.83.0 <0.84.0`) is a formality — because the fork self-reports the same
+version as the merged-upstream Pi release, semver alone cannot tell them apart. The real gate is
+structural: `assertKimiForkCapabilities` (`src/fork-capabilities.ts`) checks for the capability
+marker at the top of the `KimiCode()` factory, before any provider registration.
 
-- **Credential reuse with `kimi-code`.** Reads `~/.kimi-code/credentials/kimi-code.json` and syncs refreshed OAuth tokens back to it.
-- **Kimi account login in Pi.** `/login kimi-coding` stores credentials in `~/.pi/agent/auth.json`; tokens refresh automatically.
-- **`KIMI_API_KEY` fallback.** For CI or key-based access.
-- **Kimi Files API uploads.** Uploads large inline images and references them as `ms://` instead of inline base64.
-- **Optional Kimi-native tools.** `moonshot_search` and `moonshot_fetch` via `/kimi-settings`. (The former built-in `kimi_datasource` is now the official Kimi datasource MCP plugin.)
-- **Tool schema dedup.** Collapses repeated `$ref`/`$defs` structures to stay under Moonshot's 15 KB per-tool limit.
-- **Legacy provider registration.** Keeps existing model sessions loading; new users should use Pi's built-in provider.
-- **Programmatic `KimiCode()` factory.** Embed Kimi Code in a custom Pi build with config overrides.
-- **No build step.** Pi loads the TypeScript extension directly.
+On a published/stock Pi build (no `piForkCapabilities`, or a set missing the marker), activation
+throws an actionable error naming the fork requirement instead of silently degrading — a silent
+degrade here would mean bare-Agent / background-agent traffic bypassing every package middleware
+layer (auth, headers, payload normalization) with no warning at all. See
+`tests/agent-fallback.test.ts:152-181` for the activation-gate coverage.
 
 ## Install
 
@@ -58,60 +81,81 @@ pi install /tmp/pi-provider-kimi-code
 
 ### Programmatic usage
 
-Use `KimiCode()` to embed Kimi Code as a provider inside a custom Pi build:
+Use `KimiCode()` to embed Kimi Code as a companion extension inside a custom Pi build:
 
 ```typescript
 import { main } from "@earendil-works/pi-coding-agent";
 import { KimiCode } from "pi-provider-kimi-code";
 
 main(process.argv.slice(2), {
-  extensionFactories: [KimiCode({ protocol: "anthropic" })],
+  extensionFactories: [KimiCode({ provider: { mode: "kimi-override" } })],
 });
 ```
 
-`KimiCode()` with no arguments behaves identically to the file-based extension. Pass a `KimiCodeConfigPatch` to override defaults (protocol, upload threshold, tools, model parameters). See [docs/programmatic-usage.md](docs/programmatic-usage.md) for the full API.
+`KimiCode()` with no arguments installs the native companion overlay only — the default, and the
+same behavior as the file-based extension. Pass a `KimiCodeConfigPatch` to override defaults
+(provider mode, upload threshold, tools, model generation parameters). See
+[docs/programmatic-usage.md](docs/programmatic-usage.md) for the full API, including `KimiTools()`
+for tools-and-settings-only embedding.
 
 ## Authentication
 
-Pi's built-in `kimi-coding` provider already supports OAuth login via `/login`. This extension handles the credential layer around that login:
+Pi's built-in `kimi-coding` provider owns OAuth login (`/login kimi-coding`) and the `KIMI_API_KEY`
+static-key fallback end to end — this package never registers its own OAuth flow or reads/writes
+Pi's `auth.json`. Every credential read in this package's request path goes through Pi's
+`ModelRegistry.getProviderAuth`, purpose-scoped (`chat-upload`, `usage`, `subscription-tool`); see
+[docs/ENV.md](docs/ENV.md) for the per-purpose requirements. Around that native auth, this
+extension adds:
 
-- **Syncs refreshed tokens back to `kimi-code`.** Pi stores credentials at `~/.pi/agent/auth.json`; this extension keeps the official CLI's credential file (`~/.kimi-code/credentials/kimi-code.json`) up to date so both stay authenticated.
-- **Reuses existing `kimi-code` sessions.** If you already use the official CLI, the extension reads its session directly. Set `KIMI_CODE_HOME` if its home directory lives somewhere else.
-- **Supports the legacy `~/.kimi` path.** Read-only. Set `KIMI_SHARE_DIR` to override it.
-- **`KIMI_API_KEY` fallback.** For CI or key-based access:
+- **A forced-refresh path on 401.** Exactly one OAuth refresh per rejected token, coordinated
+  through Pi's own credential-store lock — this package never manages refresh concurrency itself.
+- **Read-only parsing of the upstream `kimi-code` CLI's own credential file**
+  (`~/.kimi-code/credentials/kimi-code.json`, override the home directory with `KIMI_CODE_HOME`;
+  legacy `~/.kimi/credentials/kimi-code.json` under `KIMI_SHARE_DIR` also checked). This module
+  (`src/kimi-cli-credentials.ts`) makes no writes and holds no lock, and is **not currently wired
+  into the runtime auth path** — it exists for a future fork-side "import an existing `kimi-code`
+  login" command. Today, `/login kimi-coding` or `KIMI_API_KEY` are the only active credential
+  sources.
+
+`KIMI_API_KEY` continues to work as Pi's own static-key fallback:
 
 ```bash
 KIMI_API_KEY=sk-... pi
 ```
 
-## Models (legacy provider registration)
+## Models
 
-> **New users:** Use Pi's built-in `kimi-coding` provider for model discovery, reasoning controls, and OAuth login. This extension keeps its own model registration only for backward compatibility with existing sessions.
+Pi's built-in `kimi-coding` provider owns model discovery, the catalog, context windows, and
+reasoning/thinking capability data. In the **default (`native`) mode**, this package registers only
+a minimal overlay (`{api, streamSimple}`) on top of that provider — it never registers its own
+`models` list, `oauth`, or `apiKey`, so native model metadata is exactly Pi's own, untouched.
 
-When this extension does register models, the official catalog determines what it publishes. The following IDs are the fallback set when catalog discovery is unavailable:
+### When kimi-override applies
 
-| Pi model ID                             | Default name             | Availability and context |
-| --------------------------------------- | ------------------------ | ------------------------ |
-| `kimi-coding/kimi-for-coding`           | Kimi K2.7 Code           | Official catalog         |
-| `kimi-coding/kimi-for-coding-highspeed` | Kimi K2.7 Code HighSpeed | Official catalog         |
-| `kimi-coding/k3`                        | Kimi K3                  | Official catalog         |
+`provider.mode: "kimi-override"` is an **explicit, deliberate opt-in** — never inferred from any
+other setting (design decision D3). Set it in home/project config or programmatically
+(`KimiCode({ provider: { mode: "kimi-override" } })`) to switch the wire transport to
+`openai-completions` at `/coding/v1` with `deferredToolsMode: "kimi"`, matching the official
+`kimi-code` CLI's own request shape byte-for-byte. Native OAuth/API-key auth is reused unchanged in
+both modes — `kimi-override` never registers its own `oauth` or `apiKey` either. Choose
+`kimi-override` when your workflow depends on official-client wire parity (deferred tool
+declarations mid-conversation, `reasoning_content`/`reasoning` dialect echo, etc.); otherwise the
+`native` default is the parity baseline and the easiest to uninstall cleanly.
 
-Kimi's official catalog at `https://api.kimi.com/coding/v1/models` is authoritative for model availability and context windows. When discovery is unavailable, the extension uses the fallback models and defaults below.
+### Bare-Agent and background-agent traffic
 
-Fallback values:
-
-- Context window: `256k` tokens
-- Max output: `32k` tokens
-- Input: text and image
-- Reasoning: enabled
-
-The provider maps Pi's reasoning levels to Kimi's top-level `thinking` parameter. It sends `thinking.effort` only when the official catalog advertises the mapped value. The mapping refreshes automatically on credential refresh. Opening `/kimi-settings` also re-discovers the latest model metadata.
-
-Switching models or thinking effort invalidates Kimi's existing context cache. Start a new session when switching to avoid re-prefilling a long conversation and consuming extra quota.
+A bare `Agent` constructed with no explicit `streamFn` — background agents, subagents, anything
+that does not go through a live Pi session — falls back to the fork's composed default stream
+function (WS-P). Once this package's `KimiCode()` factory has installed the overlay against a
+`ModelRegistry`, that composed default already carries every package middleware layer: native
+OAuth, identity headers, payload normalization. There is no separate global provider registration
+to fall further back to, so `No API provider registered` is unreachable for a model this package
+serves. See `tests/agent-fallback.test.ts` ("bare Agent without streamFn gets composed behavior").
 
 ## Optional tools
 
-Kimi Code has server-side capabilities that this extension exposes as opt-in tools. All tools are off by default. Enable them individually through `/kimi-settings` or JSON config.
+Kimi Code has server-side capabilities that this extension exposes as opt-in tools. All tools are
+off by default. Enable them individually through `/kimi-settings` or JSON config.
 
 Inside Pi, run:
 
@@ -119,21 +163,14 @@ Inside Pi, run:
 /kimi-settings
 ```
 
-That command shows the current server-side model name (e.g. "K2.7 Code High Speed"), your Kimi quota and Extra Usage balance, and lets you edit the home or project config. Changes apply to the active session tool set.
-
-Configurable settings include protocol mode, upload threshold, and per-tool enable/collapse.
-
-Config files are JSON:
-
-- Home: `~/.pi/providers/kimi-coding/config.json`
-- Project override: `<cwd>/.pi/providers/kimi-coding/config.json`
-
-Project config overrides home config with a deep merge. Missing files or missing keys mean all tools stay off.
+That command shows the resolved provider mode, identity mode, auth source, catalog source
+(live/cached/native), your Kimi quota and Extra Usage balance, and lets you edit the home or
+project config. Changes apply to the active session tool set.
 
 ### Available tools
 
 | Tool              | Description                                    |
-| ----------------- | ---------------------------------------------- |
+| ----------------- | ----------------------------------------------- |
 | `moonshot_search` | Web search through Kimi's Moonshot service     |
 | `moonshot_fetch`  | Web page fetch through Kimi's Moonshot service |
 
@@ -141,7 +178,7 @@ Project config overrides home config with a deep merge. Missing files or missing
 
 ```json
 {
-  "protocol": "openai",
+  "provider": { "mode": "native", "identityHeaders": "native" },
   "uploads": { "thresholdBytes": 1048576 },
   "image": { "max_edge_px": 2000 },
   "tools": {
@@ -151,28 +188,53 @@ Project config overrides home config with a deep merge. Missing files or missing
 }
 ```
 
+Config files are JSON:
+
+- Home: `~/.pi/providers/kimi-coding/config.json`
+- Project override: `<cwd>/.pi/providers/kimi-coding/config.json`
+
+Project config overrides home config with a deep merge. Missing files or missing keys mean all
+tools stay off. A project config cannot set `provider.mode`, `provider.identityHeaders`, or any
+`services.*` endpoint/auth override before the project is trusted.
+
 ### Datasource tool
 
-The built-in `kimi_datasource` tool has been removed. Kimi's datasource APIs (stocks/finance, macro data, corporate registries, papers, legal data) now ship as the official Kimi datasource **MCP plugin** — install it through Pi's MCP plugin support instead of this extension. A config still carrying a `tools.kimi_datasource` key loads fine: the key is ignored with a one-time notice pointing here.
+The built-in `kimi_datasource` tool has been removed. Kimi's datasource APIs now ship as the
+official Kimi datasource **MCP plugin** — install it through Pi's MCP plugin support instead of
+this extension. That plugin reads its own credentials from
+`~/.kimi-code/credentials/*.json` and requires **logging in through Kimi Code separately**; it does
+not consume Pi's `getProviderAuth` and is not affected by `/login kimi-coding`. A config still
+carrying a `tools.kimi_datasource` key loads fine: the key is ignored with a one-time console
+notice pointing here.
 
 ### Common notes
 
-All tools require `/login kimi-coding` OAuth credentials. `KIMI_API_KEY` is not used for these tools. Your account also needs access to Moonshot's server-side services; if not, the upstream service can return subscription or whitelist errors.
+`moonshot_search` / `moonshot_fetch` default to the same OAuth subscription bearer this package
+resolves for chat — a stored API key alone is not accepted for these tools (the server rejects it),
+so `KIMI_API_KEY`-only setups get an actionable "sign in with /login kimi-coding" error instead of a
+silent failure. Per-service `[services]` config (`services.search` / `services.fetch`) can point a
+tool at a different `baseUrl` and/or `authRef`; see [docs/ENV.md](docs/ENV.md) for the `authRef`
+semantics.
 
-`default_collapsed` controls only the TUI preview. The full tool result still goes to the model; set it to `false` if you want previews expanded by default.
+`default_collapsed` controls only the TUI preview. The full tool result still goes to the model;
+set it to `false` if you want previews expanded by default.
 
-If you already use another search or fetch tool, pick one path for a session. Overlapping tools can make the model choose the wrong one.
+If you already use another search or fetch tool, pick one path for a session. Overlapping tools can
+make the model choose the wrong one.
 
 ## Common knobs
 
 Most users do not need environment variables. Two are worth knowing:
 
-- `KIMI_API_KEY` — static API key for CI or key-based access.
-- `KIMI_CODE_PROTOCOL` — `openai` by default; set to `anthropic` for Anthropic-compatible requests.
+- `KIMI_API_KEY` — static API key for CI or key-based access (Pi core reads this directly).
+- `KIMI_CODE_HOME` — override where this package looks for the `kimi-code` CLI's own credential
+  and device-id files. Default: `~/.kimi-code`.
 
-Tools, protocol, and upload threshold are all configurable through `/kimi-settings` or JSON config files.
+Provider mode, identity mode, tools, and upload threshold are all configurable through
+`/kimi-settings` or JSON config files.
 
-The full env list, including base URL overrides, `kimi-code` path overrides, upload tuning, debug logs, and model metadata overrides, lives in [docs/ENV.md](docs/ENV.md).
+The full env list, including base URL overrides, upload tuning, debug logs, and generation
+overrides, lives in [docs/ENV.md](docs/ENV.md).
 
 ## Privacy / identity headers
 
@@ -199,49 +261,56 @@ table in `src/identity-modes.ts` — regenerate it with
 
 ### Kimi Code vs Pi
 
-`kimi-code` is Moonshot's official terminal agent. Pi is the harness you adapt to your own workflow. Pi's built-in `kimi-coding` provider handles the LLM; this extension adds the rest of the Kimi Code surface to Pi.
+`kimi-code` is Moonshot's official terminal agent. Pi is the harness you adapt to your own
+workflow. Pi's built-in `kimi-coding` provider owns the LLM end to end; this companion extension
+adds the rest of the Kimi Code surface — shared credential state, uploads, identity, tools, and the
+optional official-transport parity mode — around it.
 
 ### Cache behavior
 
-Kimi's cache is content-based and keyed purely by prompt prefix. `prompt_cache_key`, Anthropic `cache_control` markers, and device-id headers are ignored. Cache benefits accrue within a session, not across cold starts. See [docs/caching.md](docs/caching.md) for measured behavior.
-
-### Protocol modes
-
-Kimi's coding endpoint speaks both Anthropic and OpenAI dialects. This extension defaults to OpenAI-compatible mode (`/coding/v1/chat/completions`) because it uses a dedicated `role: "tool"` message, which keeps tool results separate from user messages in multi-turn loops. Anthropic mode (`/coding/v1/messages`) is available if your setup depends on Anthropic-style semantics. See [issue #5](https://github.com/Leechael/pi-provider-kimi-code/issues/5) for details.
+Kimi's cache is content-based and keyed purely by prompt prefix. This package does not inject
+`prompt_cache_key`; Anthropic `cache_control` markers and device-id headers are also ignored by
+Kimi's cache. Cache benefits accrue within a session, not across cold starts. See
+[docs/caching.md](docs/caching.md) for measured behavior.
 
 ### Is this affiliated with Moonshot AI?
 
-No. This is an independent extension. The login flow is derived from the public implementation in the open-source Kimi Code repository.
+No. This is an independent extension.
 
 ## Troubleshooting
 
 ### `pi` reports `fetch failed` even though `curl` works
 
-Pi uses Node's `fetch` / undici stack, which handles `http_proxy` / `https_proxy` / `all_proxy` differently from `curl`. Check the proxy variables in the Pi process's environment. `scripts/test_e2e.sh` prints the effective proxy settings for debugging.
-
-### `/login kimi-coding` prints a device code but the browser never opens
-
-The login flow always prints a verification URL. Copy it into a browser manually if your terminal or OS blocks auto-open.
+Pi uses Node's `fetch` / undici stack, which handles `http_proxy` / `https_proxy` / `all_proxy`
+differently from `curl`. Check the proxy variables in the Pi process's environment.
+`scripts/test_e2e.sh` prints the effective proxy settings for debugging.
 
 ### "Access denied" or subscription errors after a successful login
 
-Your Moonshot account needs an active Kimi Code Plan. If the same account works in `kimi-code`, re-run `/login kimi-coding` to refresh credentials.
+Your Moonshot account needs an active Kimi Code Plan. If the same account works in `kimi-code`,
+re-run `/login kimi-coding` to refresh credentials.
 
 ### Tools do not show up or return errors
 
-Run `/kimi-settings` and check whether the tool is enabled in the home or project config. All tools require OAuth login; `KIMI_API_KEY` is not enough. Subscription or whitelist errors come from the upstream Moonshot service.
+Run `/kimi-settings` and check whether the tool is enabled in the home or project config. All
+tools require OAuth login; `KIMI_API_KEY` is not enough (see [Common notes](#common-notes)).
+Subscription or whitelist errors come from the upstream Moonshot service.
 
 ### Large images fail with a payload error
 
-This extension uploads images over `KIMI_CODE_UPLOAD_THRESHOLD_BYTES` (default 1 MB) to Kimi's Files API and references them as `ms://`. Set `KIMI_CODE_DEBUG=1` to see upload decisions in the provider logs.
+This extension uploads images over `KIMI_CODE_UPLOAD_THRESHOLD_BYTES` (default 1 MB) to Kimi's
+Files API and references them as `ms://`. An unsupported image format is now refused up front with
+an actionable notice, rather than silently poisoning the session later. Oversized images are
+compressed to fit under `KIMI_IMAGE_MAX_EDGE_PX` before the upload threshold applies. Set
+`KIMI_CODE_DEBUG=1` to see upload decisions in the provider logs.
 
 ### Prompt cache never seems to hit
 
-Cache benefits accrue within a single session. If `cache_read_input_tokens` (Anthropic) or `cached_tokens` (OpenAI) stays at `0`, something in the prompt is varying between turns — a changed system prompt, tool set, `ms://` reference, or timestamp. See [docs/caching.md](docs/caching.md) for the full list of invalidation causes and measurement scripts.
-
-### OpenAI-compatible tools complain about a `developer` role
-
-In OpenAI mode this extension maps `developer` to `system` because Kimi's Coding endpoint does not recognize `developer`. Use Anthropic mode if your toolchain expects `developer` to round-trip.
+Cache benefits accrue within a single session. If `cache_read_input_tokens` (Anthropic) or
+`cached_tokens` (OpenAI) stays at `0`, something in the prompt is varying between turns — a
+changed system prompt, tool set, `ms://` reference, or timestamp. See
+[docs/caching.md](docs/caching.md) for the full list of invalidation causes and measurement
+scripts.
 
 ## References
 
@@ -251,6 +320,7 @@ In OpenAI mode this extension maps `developer` to `system` because Kimi's Coding
 - Testing guide: [docs/TESTING.md](docs/TESTING.md)
 - Cache behavior: [docs/caching.md](docs/caching.md)
 - Architecture notes: [docs/architecture.md](docs/architecture.md)
+- Identity truth table: [docs/identity-truth-table.md](docs/identity-truth-table.md)
 
 ## License
 
