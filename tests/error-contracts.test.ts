@@ -14,7 +14,7 @@ import {
   classifyKimiResponseError,
   forceRefreshKimiAuth,
 } from "../src/auth.ts";
-import { buildKimiToolDeps, fetchWithAuthRetry } from "../src/tools/common.ts";
+import { fetchWithAuthRetry } from "../src/tools/common.ts";
 import { applyKimiPayloadMutations, type JsonRecord, uploadKimiFile } from "../src/payload.ts";
 
 describe("classifyKimiResponseError", () => {
@@ -170,11 +170,6 @@ describe("forceRefreshKimiAuth", () => {
 });
 
 describe("fetchWithAuthRetry (shared retry helper, src/tools/common.ts)", () => {
-  const deps = (refreshAccessToken: (token: string) => Promise<string | null>) =>
-    buildKimiToolDeps({
-      deps: { fetch, getAccessToken: async () => "irrelevant", refreshAccessToken },
-    });
-
   it("401: drains the response body, forces one refresh, retries once", async () => {
     const unauthorized = new Response(
       JSON.stringify({ error: { type: "invalid_authentication_error" } }),
@@ -185,10 +180,6 @@ describe("fetchWithAuthRetry (shared retry helper, src/tools/common.ts)", () => 
     const refreshCalls: string[] = [];
     let requestCalls = 0;
     const response = await fetchWithAuthRetry(
-      deps(async (token) => {
-        refreshCalls.push(token);
-        return "fresh-token";
-      }),
       "stale-token",
       async (token) => {
         requestCalls++;
@@ -198,6 +189,10 @@ describe("fetchWithAuthRetry (shared retry helper, src/tools/common.ts)", () => 
         }
         assert.equal(token, "fresh-token");
         return new Response("ok", { status: 200 });
+      },
+      async (token) => {
+        refreshCalls.push(token);
+        return "fresh-token";
       },
     );
     assert.equal(response.status, 200);
@@ -213,12 +208,25 @@ describe("fetchWithAuthRetry (shared retry helper, src/tools/common.ts)", () => 
     await assert.rejects(
       () =>
         fetchWithAuthRetry(
-          deps(async () => null),
           "stale-token",
           async () => new Response("unauthorized", { status: 401 }),
+          async () => null,
         ),
       new RegExp(KIMI_LOGIN_REQUIRED_MESSAGE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
     );
+  });
+
+  it("401: throws the login-required message immediately when no refresh callback is supplied (plan PR 7, [services] authRef override paths)", async () => {
+    let requestCalls = 0;
+    await assert.rejects(
+      () =>
+        fetchWithAuthRetry("stale-token", async () => {
+          requestCalls++;
+          return new Response("unauthorized", { status: 401 });
+        }),
+      new RegExp(KIMI_LOGIN_REQUIRED_MESSAGE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
+    );
+    assert.equal(requestCalls, 1, "no retry attempt without a refresh callback");
   });
 
   it("402 and 403: auth-class but never refreshed", async () => {
@@ -226,12 +234,12 @@ describe("fetchWithAuthRetry (shared retry helper, src/tools/common.ts)", () => 
       let refreshCalls = 0;
       await assert.rejects(() =>
         fetchWithAuthRetry(
-          deps(async () => {
-            refreshCalls++;
-            return "should-not-be-used";
-          }),
           "token",
           async () => new Response("no", { status }),
+          async () => {
+            refreshCalls++;
+            return "should-not-be-used";
+          },
         ),
       );
       assert.equal(refreshCalls, 0, `status ${status} must never trigger a refresh`);
@@ -243,7 +251,6 @@ describe("fetchWithAuthRetry (shared retry helper, src/tools/common.ts)", () => 
     await assert.rejects(
       () =>
         fetchWithAuthRetry(
-          deps(async () => "unused"),
           "token",
           async () => {
             requestCalls++;
@@ -254,6 +261,7 @@ describe("fetchWithAuthRetry (shared retry helper, src/tools/common.ts)", () => 
               },
             );
           },
+          async () => "unused",
         ),
       (error: unknown) => error instanceof KimiQuotaExhaustedError,
     );
@@ -263,12 +271,12 @@ describe("fetchWithAuthRetry (shared retry helper, src/tools/common.ts)", () => 
   it("generic 429 (no quota shape): classified retryable, no forced refresh, response returned as-is", async () => {
     let refreshCalls = 0;
     const response = await fetchWithAuthRetry(
-      deps(async () => {
-        refreshCalls++;
-        return "unused";
-      }),
       "token",
       async () => new Response(JSON.stringify({ error: { type: "rate_limit" } }), { status: 429 }),
+      async () => {
+        refreshCalls++;
+        return "unused";
+      },
     );
     assert.equal(response.status, 429);
     assert.equal(refreshCalls, 0, "a generic 429 must not force a refresh");

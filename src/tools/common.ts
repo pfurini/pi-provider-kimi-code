@@ -9,7 +9,9 @@ import {
   drainResponseBody,
   forceRefreshKimiAuth,
   resolveKimiAuth,
+  stripBearer,
 } from "../auth.ts";
+import type { KimiServiceConfig } from "../config.ts";
 import { getBaseUrl } from "../constants.ts";
 import { resolveKimiIdentityHeaders } from "../device.ts";
 import { DEFAULT_IDENTITY_MODE, type IdentityMode, type RequestClass } from "../identity-modes.ts";
@@ -18,56 +20,117 @@ export const KIMI_TOOL_TIMEOUT_MS = 180_000;
 
 export interface KimiToolDeps {
   fetch: typeof fetch;
-  getAccessToken: () => Promise<string | null>;
-  refreshAccessToken: (currentToken: string) => Promise<string | null>;
+  // Test-isolation escape hatch only (WS-G item 1): when injected, it wins
+  // over every ctx/service-driven resolution in resolveToolAuth below.
+  // Production never injects these — auth flows through ctx at execute time.
+  getAccessToken?: () => Promise<string | null>;
+  refreshAccessToken?: (currentToken: string) => Promise<string | null>;
 }
 
 export interface BuildKimiToolOptions {
   deps?: Partial<KimiToolDeps>;
   defaultCollapsed?: boolean;
-  /** Threaded from KimiRuntimeState.modelRegistry (index.ts). */
+  /**
+   * Threaded from KimiRuntimeState.modelRegistry (index.ts). Build-time
+   * fallback for the default/no-ctx auth path only — production auth
+   * resolution flows through the tool's live `ctx` argument at execute time
+   * (WS-G item 1), which wins whenever it is present.
+   */
   registry?: KimiAuthRegistry;
   /**
    * D5 identity mode for the tool's request class (from
    * state.config.provider.identityHeaders). Omitted → kimi-code-compatible.
    */
   identityHeaders?: IdentityMode;
-}
-
-function defaultGetAccessToken(
-  registry: KimiAuthRegistry | undefined,
-): () => Promise<string | null> {
-  return async () => {
-    const resolved = await resolveKimiAuth(registry, "subscription-tool");
-    return resolved?.token ?? null;
-  };
+  /** [services] config for this tool (plan PR 7, WS-G/WS-H): per-service
+   * baseUrl override and authRef. Omitted → default base + default auth. */
+  service?: KimiServiceConfig;
 }
 
 export function buildKimiToolDeps(options: BuildKimiToolOptions = {}): KimiToolDeps {
   return {
     fetch: options.deps?.fetch ?? fetch,
-    getAccessToken: options.deps?.getAccessToken ?? defaultGetAccessToken(options.registry),
-    refreshAccessToken:
-      options.deps?.refreshAccessToken ??
-      ((token) => forceRefreshKimiAuth(options.registry, token)),
+    getAccessToken: options.deps?.getAccessToken,
+    refreshAccessToken: options.deps?.refreshAccessToken,
   };
 }
 
+export interface ResolvedKimiToolAuth {
+  token: string;
+  /** Already trailing-slash-stripped; append `/search` or `/fetch` directly. */
+  base: string;
+  /**
+   * Absent ⇒ this token cannot be provider-refreshed (an env/named authRef
+   * override, or no registry available): a 401 on this path is an
+   * actionable error, never a forced-refresh retry.
+   */
+  refresh?: (currentToken: string) => Promise<string | null>;
+}
+
 /**
- * Resolves the subscription-tool access token for a tool's `execute`,
- * turning resolveKimiAuth's thrown "OAuth subscription required" error (WS-D
- * item 2) into the same actionable error-result shape as a missing token,
- * instead of letting it escape execute() uncaught.
+ * Resolves a Moonshot tool's auth + base URL for one call (WS-G item 1):
+ * default = the provider OAuth bearer via the `subscription-tool` purpose
+ * (bearer-only — a stored apiKey-only credential throws the actionable
+ * "OAuth subscription required" message, caught below); `service.authRef`
+ * opts into an explicit override (`env:VAR` or a named Pi credential),
+ * neither of which is provider-refreshable, since the tool does not own
+ * that credential. `deps.getAccessToken`, when injected, wins over all of
+ * this — the test-isolation escape hatch existing fixtures rely on.
  */
-export async function resolveKimiToolAccessToken(
+export async function resolveToolAuth(
   deps: KimiToolDeps,
-): Promise<{ token: string } | { error: string }> {
-  try {
-    const token = await deps.getAccessToken();
+  registry: KimiAuthRegistry | undefined,
+  service: KimiServiceConfig | undefined,
+): Promise<ResolvedKimiToolAuth | { error: string }> {
+  const base = service?.baseUrl ? service.baseUrl.replace(/\/+$/, "") : getKimiBaseV1();
+
+  if (deps.getAccessToken) {
+    try {
+      const token = await deps.getAccessToken();
+      if (!token) {
+        return { error: "Missing Kimi Code OAuth credentials. Run /login kimi-coding first." };
+      }
+      return { token, base, refresh: deps.refreshAccessToken };
+    } catch (error) {
+      return { error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  const authRef = service?.authRef;
+  if (authRef?.startsWith("env:")) {
+    const varName = authRef.slice("env:".length);
+    const token = process.env[varName];
     if (!token) {
+      return {
+        error: `Missing environment variable ${varName} for the configured Kimi service authRef.`,
+      };
+    }
+    return { token, base };
+  }
+
+  if (authRef) {
+    const result = await registry?.getProviderAuth(authRef);
+    const token = stripBearer(result?.auth.headers?.Authorization) ?? result?.auth.apiKey;
+    if (!token) {
+      return {
+        error:
+          `Missing credentials for Kimi service authRef "${authRef}". ` +
+          `Configure it via Pi's provider auth (e.g. /login ${authRef}).`,
+      };
+    }
+    return { token, base };
+  }
+
+  try {
+    const resolved = await resolveKimiAuth(registry, "subscription-tool");
+    if (!resolved) {
       return { error: "Missing Kimi Code OAuth credentials. Run /login kimi-coding first." };
     }
-    return { token };
+    return {
+      token: resolved.token,
+      base,
+      refresh: (rejectedToken) => forceRefreshKimiAuth(registry, rejectedToken),
+    };
   } catch (error) {
     return { error: error instanceof Error ? error.message : String(error) };
   }
@@ -139,14 +202,18 @@ async function parseJsonBody(response: Response): Promise<unknown> {
 /**
  * Shared 401-recovery + response classification for the Moonshot tools
  * (search/fetch/datasource): 401 forces exactly one refresh and retries
- * once; 402/403 are auth-class but never refresh; a Moonshot quota-exhausted
- * 429 throws deterministically and never retries; anything else (including a
- * generic 429) is returned to the caller untouched (WS-D item 3/5).
+ * once — but only when `refresh` is supplied; 402/403 are auth-class but
+ * never refresh; a Moonshot quota-exhausted 429 throws deterministically and
+ * never retries; anything else (including a generic 429) is returned to the
+ * caller untouched (WS-D item 3/5). `refresh` is absent for an env/named
+ * [services] authRef override (plan PR 7, WS-G item 1) — that credential is
+ * not owned by this package, so a 401 there is an actionable error, never a
+ * forced-refresh attempt.
  */
 export async function fetchWithAuthRetry(
-  deps: KimiToolDeps,
   accessToken: string,
   request: (token: string) => Promise<Response>,
+  refresh?: (currentToken: string) => Promise<string | null>,
 ): Promise<Response> {
   const response = await request(accessToken);
   // Only classify a 429's body — every other status's class is determined by
@@ -175,7 +242,10 @@ export async function fetchWithAuthRetry(
 
     case "auth-refresh": {
       await drainResponseBody(response);
-      const refreshed = await deps.refreshAccessToken(accessToken);
+      if (!refresh) {
+        throw new Error(KIMI_LOGIN_REQUIRED_MESSAGE);
+      }
+      const refreshed = await refresh(accessToken);
       if (!refreshed || refreshed === accessToken) {
         throw new Error(KIMI_LOGIN_REQUIRED_MESSAGE);
       }

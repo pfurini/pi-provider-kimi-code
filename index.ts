@@ -86,8 +86,12 @@ function buildKimiTool(toolName: KimiToolName, state: KimiRuntimeState) {
     registry: state.modelRegistry,
     identityHeaders: state.config.provider.identityHeaders,
   };
-  if (toolName === "moonshot_search") return buildMoonshotSearchTool(opts);
-  if (toolName === "moonshot_fetch") return buildMoonshotFetchTool(opts);
+  if (toolName === "moonshot_search") {
+    return buildMoonshotSearchTool({ ...opts, service: state.config.services.search });
+  }
+  if (toolName === "moonshot_fetch") {
+    return buildMoonshotFetchTool({ ...opts, service: state.config.services.fetch });
+  }
   return undefined;
 }
 

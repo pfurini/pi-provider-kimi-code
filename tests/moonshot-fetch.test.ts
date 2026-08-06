@@ -1,12 +1,24 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
 
 import { buildMoonshotFetchTool } from "../src/tools/moonshot.ts";
 
 function renderText(component: { render: (width: number) => string[] }): string {
   return component.render(80).join("\n");
+}
+
+// Fake ctx = { modelRegistry } (plan PR 7, WS-G item 1): only getProviderAuth
+// is exercised by resolveToolAuth, so the fake registry needs nothing else.
+function fakeCtx(
+  getProviderAuth: (
+    providerId: string,
+    options?: { forceOAuthRefresh?: boolean; rejectedAccessToken?: string },
+  ) => Promise<{ auth: { headers?: { Authorization?: string }; apiKey?: string }; source: string }>,
+): ExtensionContext {
+  return { modelRegistry: { getProviderAuth } } as unknown as ExtensionContext;
 }
 
 describe("moonshot_fetch", () => {
@@ -293,5 +305,89 @@ describe("moonshot_fetch", () => {
     );
 
     assert.equal(renderText(component), "Fetched content");
+  });
+});
+
+describe("moonshot_fetch: per-call auth via ctx (plan PR 7, WS-G item 1)", () => {
+  it("default auth: resolves the provider OAuth bearer via ctx.modelRegistry using the subscription-tool purpose", async () => {
+    const calls: Array<{ init: RequestInit }> = [];
+    const mockFetch: typeof fetch = async (_input, init) => {
+      calls.push({ init: init ?? {} });
+      return new Response("fetched", {
+        status: 200,
+        headers: { "Content-Type": "text/markdown" },
+      });
+    };
+    const authCalls: string[] = [];
+    const tool = buildMoonshotFetchTool({ deps: { fetch: mockFetch } });
+    const ctx = fakeCtx(async (providerId) => {
+      authCalls.push(providerId);
+      return { auth: { headers: { Authorization: "Bearer ctx-bearer" } }, source: "OAuth" };
+    });
+
+    await tool.execute("tool-call-3", { url: "https://example.com" }, undefined, undefined, ctx);
+
+    assert.deepEqual(authCalls, ["kimi-coding"]);
+    assert.equal(
+      (calls[0].init.headers as Record<string, string>).Authorization,
+      "Bearer ctx-bearer",
+    );
+  });
+
+  it("service.baseUrl overrides the fetch endpoint", async () => {
+    const calls: Array<{ url: string }> = [];
+    const mockFetch: typeof fetch = async (input) => {
+      calls.push({ url: String(input) });
+      return new Response("fetched", {
+        status: 200,
+        headers: { "Content-Type": "text/markdown" },
+      });
+    };
+    const tool = buildMoonshotFetchTool({
+      deps: { fetch: mockFetch, getAccessToken: async () => "oauth-token" },
+      service: { baseUrl: "https://svc/" },
+    });
+
+    await tool.execute(
+      "tool-call-3",
+      { url: "https://example.com" },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+
+    assert.equal(calls[0].url, "https://svc/fetch");
+  });
+
+  it('authRef "<name>": resolves via ctx.modelRegistry.getProviderAuth(name); a 401 there never force-refreshes it', async () => {
+    let fetchCalls = 0;
+    const mockFetch: typeof fetch = async () => {
+      fetchCalls++;
+      return new Response("unauthorized", { status: 401 });
+    };
+    const authCalls: Array<{ providerId: string; forced?: boolean }> = [];
+    const tool = buildMoonshotFetchTool({
+      deps: { fetch: mockFetch },
+      service: { authRef: "other-provider" },
+    });
+    const ctx = fakeCtx(async (providerId, options) => {
+      authCalls.push({ providerId, forced: options?.forceOAuthRefresh });
+      return { auth: { apiKey: "named-key" }, source: "API key" };
+    });
+
+    const result = await tool.execute(
+      "tool-call-3",
+      { url: "https://example.com" },
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    assert.equal(fetchCalls, 1, "no retry on the named-authRef override path");
+    assert.deepEqual(authCalls, [{ providerId: "other-provider", forced: undefined }]);
+    assert.match(
+      result.content[0]?.type === "text" ? result.content[0].text : "",
+      /login kimi-coding/,
+    );
   });
 });
