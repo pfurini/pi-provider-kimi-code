@@ -146,24 +146,6 @@ export const DEFAULT_KIMI_CODE_CONFIG: KimiCodeConfig = {
   provider: { mode: "native" },
 };
 
-let runtimeOverride: KimiCodeConfigPatch = {};
-
-export function setRuntimeKimiCodeConfigOverride(patch: KimiCodeConfigPatch): void {
-  runtimeOverride = mergeConfigPatch(runtimeOverride, patch);
-}
-
-export function replaceRuntimeKimiCodeConfigOverride(patch: KimiCodeConfigPatch): void {
-  runtimeOverride = patch;
-}
-
-export function clearRuntimeKimiCodeConfigOverride(): void {
-  runtimeOverride = {};
-}
-
-export function getRuntimeKimiCodeConfigOverride(): KimiCodeConfigPatch {
-  return clone(runtimeOverride) as KimiCodeConfigPatch;
-}
-
 export function getGlobalKimiCodeConfigPath(home: string): string {
   return join(home, PI_CONFIG_DIR_NAME, "providers", PROVIDER_ID, "config.json");
 }
@@ -531,13 +513,10 @@ function loadLayers(
       config: readConfigFile(getProjectKimiCodeConfigPath(options.cwd)),
     });
   }
-  layers.push(
-    {
-      source: "env",
-      config: envConfigPatch(options.env ?? process.env) as Record<string, unknown>,
-    },
-    { source: "runtime", config: runtimeOverride as Record<string, unknown> },
-  );
+  layers.push({
+    source: "env",
+    config: envConfigPatch(options.env ?? process.env) as Record<string, unknown>,
+  });
   return layers;
 }
 

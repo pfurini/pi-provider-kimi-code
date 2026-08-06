@@ -8,7 +8,6 @@ import {
   ConfigError,
   DEFAULT_KIMI_CODE_CONFIG,
   KIMI_TOOL_NAMES,
-  clearRuntimeKimiCodeConfigOverride,
   ensureKimiCodeConfig,
   getGlobalKimiCodeConfigPath,
   getProjectKimiCodeConfigPath,
@@ -16,10 +15,8 @@ import {
   loadKimiCodeConfig,
   loadKimiCodeConfigSources,
   loadProjectKimiCodeConfig,
-  replaceRuntimeKimiCodeConfigOverride,
   saveHomeKimiCodeConfig,
   saveProjectKimiCodeConfig,
-  setRuntimeKimiCodeConfigOverride,
   validateKimiCodeConfig,
   type KimiCodeConfig,
 } from "../src/config.ts";
@@ -66,7 +63,7 @@ describe("loadKimiCodeConfig", () => {
     });
   });
 
-  it("merges home, project, env, and runtime overrides in priority order", () => {
+  it("merges home, project, env layers with the overrides argument applied last", () => {
     const cwd = tempDir("kimi-config-cwd");
     const home = tempDir("kimi-config-home");
     writeJson(getGlobalKimiCodeConfigPath(home), {
@@ -78,21 +75,22 @@ describe("loadKimiCodeConfig", () => {
       tools: { moonshot_search: { default_collapsed: false } },
     });
 
-    try {
-      setRuntimeKimiCodeConfigOverride({ model: { generation: { maxCompletionTokens: 64000 } } });
-      const loaded = loadKimiCodeConfig({
+    // WS-F: the overrides argument is the sole override channel (no more
+    // process-global runtimeOverride) and is applied after every layer,
+    // beating the env layer's 32000.
+    const loaded = loadKimiCodeConfig(
+      {
         cwd,
         home,
         env: { KIMI_MODEL_MAX_COMPLETION_TOKENS: "32000" },
-      });
+      },
+      { model: { generation: { maxCompletionTokens: 64000 } } },
+    );
 
-      assert.equal(loaded.model.maxTokens, 24000);
-      assert.equal(loaded.model.generation.maxCompletionTokens, 64000);
-      assert.equal(loaded.tools.moonshot_search.enabled, true);
-      assert.equal(loaded.tools.moonshot_search.default_collapsed, false);
-    } finally {
-      clearRuntimeKimiCodeConfigOverride();
-    }
+    assert.equal(loaded.model.maxTokens, 24000);
+    assert.equal(loaded.model.generation.maxCompletionTokens, 64000);
+    assert.equal(loaded.tools.moonshot_search.enabled, true);
+    assert.equal(loaded.tools.moonshot_search.default_collapsed, false);
   });
 
   it("reports effective field sources", () => {
@@ -105,22 +103,19 @@ describe("loadKimiCodeConfig", () => {
       tools: { moonshot_fetch: { enabled: false } },
     });
 
-    try {
-      replaceRuntimeKimiCodeConfigOverride({ uploads: { thresholdBytes: 2048 } });
-      const sources = loadKimiCodeConfigSources({
-        cwd,
-        home,
-        env: { KIMI_MODEL_MAX_COMPLETION_TOKENS: "32000" },
-      });
+    const sources = loadKimiCodeConfigSources({
+      cwd,
+      home,
+      env: { KIMI_MODEL_MAX_COMPLETION_TOKENS: "32000" },
+    });
 
-      assert.equal(sources.tools.moonshot_search.enabled, "home");
-      assert.equal(sources.tools.moonshot_fetch.enabled, "project");
-      assert.equal(sources.model.generation.maxCompletionTokens, "env");
-      assert.equal(sources.uploads.thresholdBytes, "runtime");
-      assert.equal(sources.tools.kimi_datasource.enabled, "default");
-    } finally {
-      clearRuntimeKimiCodeConfigOverride();
-    }
+    assert.equal(sources.tools.moonshot_search.enabled, "home");
+    assert.equal(sources.tools.moonshot_fetch.enabled, "project");
+    assert.equal(sources.model.generation.maxCompletionTokens, "env");
+    // WS-F removed the process-global "runtime" layer; the overrides argument
+    // is not a tracked source, so an unset field reports "default".
+    assert.equal(sources.uploads.thresholdBytes, "default");
+    assert.equal(sources.tools.kimi_datasource.enabled, "default");
   });
 
   it("maps KIMI_MODEL_* env vars into config", () => {

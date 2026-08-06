@@ -1,43 +1,55 @@
 /**
- * Characterization of CURRENT state-isolation behavior (plan PR 1, review I10):
- * the runtime config override is module-global, so every KimiCode() factory in a
- * process shares it. This is the known limitation WS-F removes (factory-owned
- * state, PR 4) — when that lands, these assertions are expected to break loudly
- * and be replaced by per-factory isolation tests.
+ * Pins WS-F isolation (plan PR 4): the runtime config override is a pure
+ * parameter of loadKimiCodeConfig, not a module-global. There is no
+ * process-wide override channel any more — the `overrides` argument (threaded
+ * from KimiCode() via state.overrides) is the sole one, and it is applied per
+ * call with no retained state. This replaces the former characterization of the
+ * process-global override that WS-F removed.
  */
-import { after, describe, it } from "node:test";
+import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import {
-  clearRuntimeKimiCodeConfigOverride,
-  getRuntimeKimiCodeConfigOverride,
-  setRuntimeKimiCodeConfigOverride,
-} from "../src/config.ts";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import * as config from "../src/config.ts";
+import { loadKimiCodeConfig } from "../src/config.ts";
 
-describe("runtime config override is process-global (current behavior)", () => {
-  after(() => clearRuntimeKimiCodeConfigOverride());
+function tempDir(name: string): string {
+  return mkdtempSync(join(tmpdir(), `${name}-`));
+}
 
-  it("set merges onto the existing override instead of replacing it", () => {
-    clearRuntimeKimiCodeConfigOverride();
-    setRuntimeKimiCodeConfigOverride({ uploads: { thresholdBytes: 1024 } } as never);
-    setRuntimeKimiCodeConfigOverride({ protocol: "openai" } as never);
-    const override = getRuntimeKimiCodeConfigOverride() as Record<string, unknown>;
-    assert.deepEqual(override.uploads, { thresholdBytes: 1024 });
-    assert.equal(override.protocol, "openai");
+describe("runtime config override is a pure parameter (WS-F)", () => {
+  it("exports no process-global override setter/getter/clearer", () => {
+    const mod = config as unknown as Record<string, unknown>;
+    assert.equal(mod.setRuntimeKimiCodeConfigOverride, undefined);
+    assert.equal(mod.replaceRuntimeKimiCodeConfigOverride, undefined);
+    assert.equal(mod.clearRuntimeKimiCodeConfigOverride, undefined);
+    assert.equal(mod.getRuntimeKimiCodeConfigOverride, undefined);
   });
 
-  it("the override is shared module state, visible through an independent import", async () => {
-    clearRuntimeKimiCodeConfigOverride();
-    setRuntimeKimiCodeConfigOverride({ protocol: "openai" } as never);
-    // A second import of the module observes the same override: there is exactly
-    // one override per process today, not one per factory (WS-F changes this).
-    const again = await import("../src/config.ts");
-    const override = again.getRuntimeKimiCodeConfigOverride() as Record<string, unknown>;
-    assert.equal(override.protocol, "openai");
+  it("two loads with different overrides do not leak into one another", () => {
+    const cwd = tempDir("kimi-iso-cwd");
+    const home = tempDir("kimi-iso-home");
+    const opts = { cwd, home, env: {} };
+
+    const first = loadKimiCodeConfig(opts, { uploads: { thresholdBytes: 1024 } });
+    const second = loadKimiCodeConfig(opts, { uploads: { thresholdBytes: 9999 } });
+    const third = loadKimiCodeConfig(opts);
+
+    assert.equal(first.uploads.thresholdBytes, 1024);
+    // The second call is unaffected by the first: overrides are not retained.
+    assert.equal(second.uploads.thresholdBytes, 9999);
+    // A call with no override sees the default, proving nothing was remembered.
+    assert.equal(
+      third.uploads.thresholdBytes,
+      config.DEFAULT_KIMI_CODE_CONFIG.uploads.thresholdBytes,
+    );
   });
 
-  it("clear drops the whole override for every consumer at once", () => {
-    setRuntimeKimiCodeConfigOverride({ protocol: "openai" } as never);
-    clearRuntimeKimiCodeConfigOverride();
-    assert.deepEqual(getRuntimeKimiCodeConfigOverride(), {});
+  it("a second independent import shares no override state (there is none)", async () => {
+    const tag = "iso-reimport";
+    const again = (await import(`../src/config.ts?${tag}`)) as unknown as Record<string, unknown>;
+    assert.equal(again.setRuntimeKimiCodeConfigOverride, undefined);
+    assert.equal(again.getRuntimeKimiCodeConfigOverride, undefined);
   });
 });
