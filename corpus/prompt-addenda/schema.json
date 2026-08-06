@@ -1,0 +1,76 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/earendil-works/pi-provider-kimi-code/corpus/prompt-addenda/schema.json",
+  "title": "K3 prompt-addendum failure corpus case",
+  "description": "One reproducible failure case for the WS-L A/B runner (plan PR 6). See README.md for how the runner consumes this shape and the mechanism's known limits.",
+  "type": "object",
+  "required": [
+    "id",
+    "description",
+    "model",
+    "targetAddendum",
+    "conversation",
+    "failureSignature",
+    "createdAt",
+    "source"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^k3-[a-z0-9-]+$",
+      "description": "Stable case id, e.g. k3-phantom-edit."
+    },
+    "description": {
+      "type": "string",
+      "minLength": 1,
+      "description": "One-line description of the observed failure."
+    },
+    "model": {
+      "type": "string",
+      "description": "The model id the case targets (e.g. \"k3\"). Resolved against KIMI_MODEL_FAMILIES."
+    },
+    "targetAddendum": {
+      "type": ["string", "null"],
+      "description": "The catalog addendum id (src/prompt-addenda.ts) this case is meant to mitigate, or null if none targets it yet."
+    },
+    "conversation": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["role", "content"],
+        "additionalProperties": false,
+        "properties": {
+          "role": { "type": "string", "enum": ["user", "assistant", "system"] },
+          "content": { "type": "string" }
+        }
+      }
+    },
+    "failureSignature": {
+      "type": "object",
+      "required": ["kind", "pattern"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "type": "string", "enum": ["regex"] },
+        "pattern": {
+          "type": "string",
+          "description": "Regex (matched against the model's response text) that signals the failure reproduced."
+        }
+      }
+    },
+    "example": {
+      "type": "boolean",
+      "description": "True for the committed example case; excluded from a live corpus run unless --include-examples is passed."
+    },
+    "createdAt": {
+      "type": "string",
+      "format": "date",
+      "description": "ISO 8601 date the case was added."
+    },
+    "source": {
+      "type": "string",
+      "description": "Where the case came from, e.g. \"manual\", \"bug-report\", \"triage-session\"."
+    }
+  }
+}
