@@ -425,14 +425,20 @@ function streamKimi(
             p.model = wireModelId;
           }
         };
+        // Shared by both passes below: run the full mutation pipeline (gate +
+        // upload/compress + normalize) then rewrite the wire model id. Both
+        // call sites need the identical pair, in the same order, against
+        // whatever payload is current at that point.
+        const runMutationPass = async (p: unknown): Promise<void> => {
+          if (!isRecord(p)) return;
+          await applyKimiPayloadMutations(p, payloadCtx);
+          rewriteWireModelId(p);
+        };
 
-        if (isRecord(nextPayload)) {
-          // First pass: upload (step 2) + normalize, so originalOnPayload (the
-          // fork's before_provider_request dispatch) receives an already-Kimi
-          // wire payload — the contract onPayload callers rely on.
-          await applyKimiPayloadMutations(nextPayload, payloadCtx);
-          rewriteWireModelId(nextPayload);
-        }
+        // First pass: upload (step 2) + normalize, so originalOnPayload (the
+        // fork's before_provider_request dispatch) receives an already-Kimi
+        // wire payload — the contract onPayload callers rely on.
+        await runMutationPass(nextPayload);
 
         if (originalOnPayload) {
           const res = await originalOnPayload(nextPayload, modelData);
@@ -458,10 +464,7 @@ function streamKimi(
         // byte-stable, still milliseconds. Always re-running is deliberate: a
         // third-party hook's in-place mutation cannot be cheaply detected, and
         // guessing wrong would fail open, so we re-assert unconditionally.
-        if (isRecord(nextPayload)) {
-          await applyKimiPayloadMutations(nextPayload, payloadCtx);
-          rewriteWireModelId(nextPayload);
-        }
+        await runMutationPass(nextPayload);
 
         return nextPayload;
       },
