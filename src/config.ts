@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { PROVIDER_ID } from "./constants.ts";
+import type { IdentityMode } from "./identity-modes.ts";
 
 export const KIMI_TOOL_NAMES = ["moonshot_search", "moonshot_fetch", "kimi_datasource"] as const;
 
@@ -55,7 +56,7 @@ export interface KimiCodeConfig {
   tools: Record<KimiToolName, { enabled: boolean; default_collapsed: boolean }>;
   uploads: { thresholdBytes: number };
   protocol: "openai" | "anthropic";
-  provider: { mode: KimiCodeProviderMode };
+  provider: { mode: KimiCodeProviderMode; identityHeaders: IdentityMode };
 }
 
 export type KimiCodeConfigPatch = Partial<{
@@ -71,7 +72,7 @@ export type KimiCodeConfigPatch = Partial<{
   tools: Partial<Record<KimiToolName, Partial<{ enabled: unknown; default_collapsed: unknown }>>>;
   uploads: Partial<{ thresholdBytes: unknown }>;
   protocol: unknown;
-  provider: Partial<{ mode: unknown }>;
+  provider: Partial<{ mode: unknown; identityHeaders: unknown }>;
 }>;
 
 export interface KimiCodeConfigSources {
@@ -91,7 +92,7 @@ export interface KimiCodeConfigSources {
   tools: Record<KimiToolName, { enabled: KimiConfigSource; default_collapsed: KimiConfigSource }>;
   uploads: { thresholdBytes: KimiConfigSource };
   protocol: KimiConfigSource;
-  provider: { mode: KimiConfigSource };
+  provider: { mode: KimiConfigSource; identityHeaders: KimiConfigSource };
 }
 
 export interface LoadKimiCodeConfigOptions {
@@ -143,7 +144,7 @@ export const DEFAULT_KIMI_CODE_CONFIG: KimiCodeConfig = {
   tools: makeDefaultTools(),
   uploads: { thresholdBytes: 1048576 },
   protocol: "openai",
-  provider: { mode: "native" },
+  provider: { mode: "native", identityHeaders: "native" },
 };
 
 export function getGlobalKimiCodeConfigPath(home: string): string {
@@ -326,6 +327,15 @@ function requireProviderMode(
   );
 }
 
+function requireIdentityMode(raw: unknown, configPath: string, pointer: string): IdentityMode {
+  if (raw === "native" || raw === "minimal" || raw === "kimi-code-compatible") return raw;
+  return fail(
+    configPath,
+    pointer,
+    `expected "native" | "minimal" | "kimi-code-compatible", got ${JSON.stringify(raw)}`,
+  );
+}
+
 function requireInputArray(raw: unknown, configPath: string, pointer: string): KimiInputModality[] {
   const valid = new Set(["text", "image", "video"]);
   if (!Array.isArray(raw)) return fail(configPath, pointer, `expected an array, got ${typeof raw}`);
@@ -441,13 +451,26 @@ export function validateKimiCodeConfig(
       ),
     },
     protocol: requireProtocol(config.protocol, configPath, "/protocol"),
-    provider: {
-      mode: requireProviderMode(
-        requireRecord(config.provider, configPath, "/provider").mode,
-        configPath,
-        "/provider/mode",
-      ),
-    },
+    provider: validateProviderConfig(config.provider, configPath, "/provider"),
+  };
+}
+
+function validateProviderConfig(
+  raw: unknown,
+  configPath: string,
+  pointer: string,
+): KimiCodeConfig["provider"] {
+  const provider = requireRecord(raw, configPath, pointer);
+  return {
+    mode: requireProviderMode(provider.mode, configPath, `${pointer}/mode`),
+    // Migration: a config predating identityHeaders (or one that simply omits
+    // it) defaults to native. A present-but-unknown value still fails with the
+    // /provider/identityHeaders pointer.
+    identityHeaders: requireIdentityMode(
+      provider.identityHeaders ?? "native",
+      configPath,
+      `${pointer}/identityHeaders`,
+    ),
   };
 }
 
@@ -497,7 +520,10 @@ function buildSources(
     tools,
     uploads: { thresholdBytes: sourceForPath(layers, ["uploads", "thresholdBytes"]) },
     protocol: sourceForPath(layers, ["protocol"]),
-    provider: { mode: sourceForPath(layers, ["provider", "mode"]) },
+    provider: {
+      mode: sourceForPath(layers, ["provider", "mode"]),
+      identityHeaders: sourceForPath(layers, ["provider", "identityHeaders"]),
+    },
   };
 }
 

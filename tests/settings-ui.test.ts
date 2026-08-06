@@ -60,7 +60,7 @@ function sources(overrides: Partial<KimiCodeConfigSources> = {}): KimiCodeConfig
     },
     uploads: { thresholdBytes: "runtime" },
     protocol: "env",
-    provider: { mode: "default" },
+    provider: { mode: "default", identityHeaders: "default" },
     ...overrides,
   };
 }

@@ -220,6 +220,41 @@ describe("provider.mode", () => {
   });
 });
 
+describe("provider.identityHeaders", () => {
+  it("defaults to native when unset", () => {
+    const cwd = tempDir("kimi-config-cwd");
+    const home = tempDir("kimi-config-home");
+
+    const loaded = loadKimiCodeConfig({ cwd, home, env: {} });
+
+    assert.equal(loaded.provider.identityHeaders, "native");
+  });
+
+  it("round-trips native | minimal | kimi-code-compatible from home config", () => {
+    for (const mode of ["native", "minimal", "kimi-code-compatible"] as const) {
+      const cwd = tempDir("kimi-config-cwd");
+      const home = tempDir("kimi-config-home");
+      writeJson(getGlobalKimiCodeConfigPath(home), { provider: { identityHeaders: mode } });
+
+      const loaded = loadKimiCodeConfig({ cwd, home, env: {} });
+
+      assert.equal(loaded.provider.identityHeaders, mode);
+    }
+  });
+
+  it("throws ConfigError with pointer /provider/identityHeaders on an unknown value", () => {
+    const cwd = tempDir("kimi-config-cwd");
+    const home = tempDir("kimi-config-home");
+    writeJson(getGlobalKimiCodeConfigPath(home), { provider: { identityHeaders: "bogus" } });
+
+    assert.throws(
+      () => loadKimiCodeConfig({ cwd, home, env: {} }),
+      (error: unknown) =>
+        error instanceof ConfigError && error.pointer === "/provider/identityHeaders",
+    );
+  });
+});
+
 describe("validateKimiCodeConfig", () => {
   it("accepts complete config and skips null generation values", () => {
     const loaded = validateKimiCodeConfig(
