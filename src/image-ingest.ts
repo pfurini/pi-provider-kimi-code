@@ -34,21 +34,34 @@ interface ProcessedImage {
   notice?: string;
   // A caption to surface when the image was compressed.
   caption?: string;
+  // Whether the image's bytes/mimeType differ from the input (or it was
+  // refused). Callers use this directly instead of re-comparing image.data /
+  // image.mimeType against the input themselves — computed here from every
+  // source of a wire-visible change: a refusal, a compression caption, AND a
+  // canonical-mimeType relabel (a supported-but-mislabeled image, e.g.
+  // declared image/jpeg but actually PNG bytes, is relabeled even when
+  // compressBase64ForModel itself reports no byte change).
+  changed: boolean;
 }
 
 async function processImage(image: ImageContent, maxEdgePx: number): Promise<ProcessedImage> {
   const canonical = sniffImageMime(decodeBase64Prefix(image.data));
   if (canonical === null) {
-    return { notice: buildUnsupportedImageNotice(normalizeImageMime(image.mimeType)) };
+    return {
+      notice: buildUnsupportedImageNotice(normalizeImageMime(image.mimeType)),
+      changed: true,
+    };
   }
   const result = await compressBase64ForModel(image.data, canonical, {
     maxEdge: maxEdgePx,
     byteBudget: IMAGE_BYTE_BUDGET,
   });
   const kept: ImageContent = { type: "image", data: result.base64, mimeType: result.mimeType };
-  if (!result.changed) return { image: kept };
+  const relabeled = kept.mimeType !== image.mimeType;
+  if (!result.changed) return { image: kept, changed: relabeled };
   return {
     image: kept,
+    changed: true,
     caption: buildImageCompressionCaption({
       original: {
         width: result.originalWidth,
@@ -96,13 +109,8 @@ export async function sanitizeInputImages(
       continue;
     }
     if (processed.image !== undefined) {
-      if (processed.caption !== undefined) {
-        notes.push(processed.caption);
-        changed = true;
-      }
-      if (processed.image.data !== image.data || processed.image.mimeType !== image.mimeType) {
-        changed = true;
-      }
+      if (processed.caption !== undefined) notes.push(processed.caption);
+      if (processed.changed) changed = true;
       out.push(processed.image);
       lastData = processed.image.data;
     }
@@ -146,11 +154,8 @@ async function sanitizeContentParts(
     if (processed.image !== undefined) {
       if (processed.caption !== undefined) {
         out.push({ type: "text", text: processed.caption });
-        changed = true;
       }
-      if (processed.image.data !== part.data || processed.image.mimeType !== part.mimeType) {
-        changed = true;
-      }
+      if (processed.changed) changed = true;
       out.push(processed.image);
       lastImageData = processed.image.data;
     }

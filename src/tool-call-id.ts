@@ -7,19 +7,13 @@
 // tool_calls[].id and truncation collisions are made unique. Upstream policy:
 // kimi.ts:88-91.
 
-import type { JsonRecord } from "./payload.ts";
+import { type JsonRecord, isRecord } from "./payload.ts";
 import {
   normalizeToolCallIdsForProvider,
   sanitizeToolCallId,
 } from "./vendor/kimi-code/kosong/provider/bases/tool-call-id.ts";
 import type { Message } from "./vendor/kimi-code/kosong/contract/message.ts";
 import type { ToolCallIdPolicy } from "./vendor/kimi-code/kosong/contract/provider.ts";
-
-// Local copy to avoid a runtime import cycle with payload.ts (which imports
-// this module). Kept identical to payload.ts's isRecord.
-function isRecord(value: unknown): value is JsonRecord {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 export const KIMI_TOOL_CALL_ID_POLICY: ToolCallIdPolicy = {
   normalize: (id: string) => sanitizeToolCallId(id, 64),
