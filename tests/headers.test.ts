@@ -20,9 +20,9 @@ function expectedDarwinDeviceModel(): string {
     encoding: "utf-8",
   }).trim();
   return computeDeviceModel({
-    platform: "darwin",
+    osType: "Darwin",
     release: os.release(),
-    arch: os.machine() || process.arch,
+    arch: os.arch(),
     macVersion: productVersion,
   });
 }

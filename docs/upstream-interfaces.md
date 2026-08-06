@@ -17,9 +17,18 @@ type-strip loader (no transpile step), and the verification gate does the same
 (`node --test tests/*.test.ts`). Five of the six vendored files load cleanly and
 ARE consumed at runtime; only `reasoning-key.ts` is **not** loadable because it
 uses a TypeScript parameter property (see its row below). `vendor/manifest.json`
-records a `stripSafe` flag per entry. A future implementer wiring a
-not-yet-consumed vendored file (e.g. the oauth pair for D5) can rely on
-`stripSafe: true` meaning "safe to import at runtime as-is".
+records a `stripSafe` flag per entry.
+
+**`stripSafe: true` means runtime-loadable, NOT NodeNext-typecheckable.** The two
+are independent. `oauth/identity.ts` is `stripSafe: true` yet cannot enter the
+NodeNext main tsc program: its `import type … from './types'` (extensionless
+relative) is dropped by the runtime strip loader but rejected by tsc with TS2835.
+A future implementer wiring a not-yet-consumed vendored file that imports a
+relative `./…` specifier without an extension must route it through a type mirror
+(`#oauth-identity` / `src/oauth-identity.d.ts`, see the oauth section below) or
+confine it to `tsconfig.vendor.json` (Bundler resolution, which accepts the
+extensionless form). Files that import only `#/…` aliases and node builtins do
+not hit this.
 
 ## `kosong/provider/providers/kimi/kimi-schema.ts`
 
@@ -125,11 +134,75 @@ not-yet-consumed vendored file (e.g. the oauth pair for D5) can rely on
 
 ## `oauth/identity.ts` and `oauth/constants.ts`
 
-Vendored for provenance and future consolidation; `src/device.ts` already
-carries an independent adaptation, so nothing imports these two under the
-NodeNext main compile in PR 5 (they are typechecked under
-`tsconfig.vendor.json`). Key symbols: `createKimiDeviceHeaders`,
-`createKimiUserAgent`, `createKimiDefaultHeaders`, `parseKimiCodeCustomHeaders`,
-`KIMI_CODE_PLATFORM` (identity.ts); `KIMI_CODE_FLOW_CONFIG`,
-`DEFAULT_KIMI_CODE_OAUTH_HOST` (constants.ts). They import `./types` (our shim:
-`DeviceHeaders`, `OAuthFlowConfig`) and node builtins only.
+`identity.ts` is now consumed **at runtime** (companion follow-up, WS-K):
+`src/device.ts` is a thin adapter over it, and `constants.ts` /
+`identity-modes.ts` build their User-Agent strings through it. All three import
+it through the `#oauth-identity` alias.
+
+It is **not** typecheckable in the NodeNext main program, though. `identity.ts`
+carries `import type { DeviceHeaders } from './types'` — an extensionless
+relative specifier that Node's type-strip loader drops (so it loads fine at
+runtime, `stripSafe: true`) but that tsc rejects with **TS2835** ("relative
+import paths need explicit file extensions … node16/nodenext") the moment the
+file enters the main program. It is byte-verbatim (I9) and cannot be edited to
+add the extension, and TS2835 is a written-specifier error no `paths` /
+declaration / `@ts-*` trick can suppress from an importing file. (The kosong
+vendored files avoid this: they import via the `#/` alias, which `paths` maps to
+`.ts`, never `./types`.) So `#oauth-identity` resolves two ways: to the real
+`identity.ts` at runtime (`package.json` `imports`) and to a hand-written type
+mirror `src/oauth-identity.d.ts` for tsc (`tsconfig.json` `paths`). Live
+behavior delegates to the vendored code; only the type surface is mirrored, and
+`tests/vendor-drift.test.ts` imports the real file at runtime to assert the
+mirror stays in sync with the pin. `oauth/constants.ts` is still typechecked
+only under `tsconfig.vendor.json` (nothing imports it under the main compile).
+
+Both files import `./types` (our shim: `DeviceHeaders`, `OAuthFlowConfig`) and
+node builtins only.
+
+Imported symbols, their pin signatures, and what breaks if they change:
+
+- `createKimiDeviceId(homeDir: string, options?: { onFirstLaunch?: (id: string) => void }): string`
+  — read-or-mint: returns the persisted `<homeDir>/device_id` if present, else
+  mints `randomUUID()`, `mkdirSync(homeDir, { recursive: true, mode: 0o700 })`,
+  `writeFileSync(..., { mode: 0o600 })`. **Consumer:** `src/device.ts`
+  `getStableDeviceId()` (passes the lazily-resolved `getKimiCodeHome()`; the
+  `onFirstLaunch` hook is unused). This IS the D5 device-id guarantee (UUID, dir
+  0o700, file 0o600 mode-at-creation). **Breaks if:** the mint stops using
+  `randomUUID()`, the creation modes drift off 0o700/0o600, or the persisted
+  file name/location moves off `<homeDir>/device_id` — any of which is
+  wire-visible on `X-Msh-Device-Id` and would desync the shared `~/.kimi-code`
+  file with a real kimi-code install. Guarded by the "device id minting (plan
+  D5)" suite in `tests/device-model.test.ts`.
+- `parseKimiCodeCustomHeaders(env?): Record<string, string>` — splits
+  `KIMI_CODE_CUSTOM_HEADERS` `Name: Value` lines (trim name/value, skip empty
+  names). **Consumer:** `src/device.ts` `parseKimiCodeCustomHeaders` wraps it,
+  then re-applies the D5 safety layer the vendored parse deliberately omits (RFC
+  token-name regex + `asciiHeaderValue`) — an intentional adapter divergence, so
+  `new Headers(...)` never throws on a malformed name/value. **Breaks if:** the
+  line dialect changes (env var name, colon split, empty-name skip). Guarded by
+  the `getKimiProviderHeaders` custom-header cases in `tests/headers.test.ts`.
+- `createKimiUserAgent({ productName, version, userAgentSuffix? }): string` —
+  builds `"<product>/<version>"` (or `"<product>/<version> (<suffix>)"`),
+  throwing on blank/non-ASCII product or version. **Consumers:**
+  `constants.ts` `KIMI_CODE_USER_AGENT` (kimi-code-cli / `KIMI_UPSTREAM_VERSION`)
+  and `identity-modes.ts` `PI_PROVIDER_USER_AGENT` (pi-provider-kimi-code /
+  `PROVIDER_VERSION`) — both hardcoded ASCII literals, so the module-load throw
+  path can't fire. **Breaks if:** the `<product>/<version>` format changes; the
+  UA-equality assertions in `tests/headers.test.ts`, `tests/identity-modes.test.ts`,
+  `tests/provider-hooks.test.ts`, and `tests/moonshot-search.test.ts` catch it.
+- `KIMI_CODE_PLATFORM = "kimi_code_cli"` — **Consumer:** `src/device.ts`
+  `getCommonHeaders` (`X-Msh-Platform`). **Breaks if:** the platform token
+  changes; pinned by the `getCommonHeaders` case in `tests/headers.test.ts`.
+- `replaceUserAgentProduct(userAgent, product)` — **no production caller.** It is
+  a different-product-and-version swap, not a token rewrite of our UAs, so
+  manufacturing a caller would be artificial; it stays covered by vendor drift
+  (the SHA-256 + import assertions in `tests/vendor-drift.test.ts`) only.
+
+Two intentional adapter divergences from the vendored path (both WS-K/D5): the
+device-model string is built sw_vers-free from the SystemVersion.plist (the
+vendored `deviceModel()`/`macOsProductVersion()` spawn `sw_vers`), and the
+custom-header parse re-applies the token/ASCII safety layer above.
+
+`oauth/constants.ts` is still vendored for provenance only; nothing imports it
+under the main compile (it is typechecked under `tsconfig.vendor.json`). Key
+symbols: `KIMI_CODE_FLOW_CONFIG`, `DEFAULT_KIMI_CODE_OAUTH_HOST`.

@@ -97,6 +97,75 @@ describe("vendor drift — byte-verbatim upstream files (plan PR 5, WS-K)", () =
   }
 });
 
+// Drift tripwire for the oauth/identity.ts adapter (companion follow-up, WS-K).
+// src/device.ts / constants.ts / identity-modes.ts consume this vendored module
+// at runtime through the `#oauth-identity` alias, but tsc cannot typecheck it in
+// the NodeNext main program: it carries `import type { DeviceHeaders } from
+// './types'` (extensionless relative), which Node's strip loader drops at
+// runtime but tsc rejects with TS2835. So `#oauth-identity` resolves to a
+// hand-written type mirror (src/oauth-identity.d.ts) for tsc and to the real
+// file at runtime. This test imports the REAL file (the type import strips away
+// under `node --test`, so the load succeeds) and asserts the five consumed
+// symbols exist with the shape the mirror declares — if a re-vendor changes an
+// identity signature, this fails until src/oauth-identity.d.ts is updated.
+describe("oauth/identity.ts adapter surface (companion follow-up, WS-K)", () => {
+  // Load the REAL vendored file (not the #oauth-identity alias, which tsc types
+  // via the mirror) through a non-literal specifier: tsc cannot statically
+  // resolve a computed import() argument, so identity.ts never re-enters the
+  // NodeNext main program (which would re-trigger TS2835 on its './types'), yet
+  // Node loads it at runtime with the type import stripped. The result is `any`
+  // — acceptable here because this is a runtime drift assertion, not a compile
+  // check; the compile check IS the assertion (the mirror is trusted by tsc).
+  const identityModuleUrl = new URL("../src/vendor/kimi-code/oauth/identity.ts", import.meta.url)
+    .href;
+  function loadVendoredIdentity(): Promise<Record<string, unknown>> {
+    return import(identityModuleUrl) as Promise<Record<string, unknown>>;
+  }
+
+  it("exposes the runtime symbols src/oauth-identity.d.ts mirrors", async () => {
+    const identity = await loadVendoredIdentity();
+    assert.equal(typeof identity.createKimiUserAgent, "function");
+    assert.equal(typeof identity.createKimiDeviceId, "function");
+    assert.equal(typeof identity.readKimiDeviceId, "function");
+    assert.equal(typeof identity.parseKimiCodeCustomHeaders, "function");
+    assert.equal(identity.KIMI_CODE_PLATFORM, "kimi_code_cli");
+  });
+
+  it("createKimiUserAgent builds the mirrored <product>/<version> shape", async () => {
+    const identity = await loadVendoredIdentity();
+    const createKimiUserAgent = identity.createKimiUserAgent as (o: {
+      productName: string;
+      version: string;
+    }) => string;
+    assert.equal(
+      createKimiUserAgent({ productName: "pi-provider-kimi-code", version: "9.9.9" }),
+      "pi-provider-kimi-code/9.9.9",
+    );
+  });
+
+  it("parseKimiCodeCustomHeaders splits Name: Value lines (line dialect only)", async () => {
+    const identity = await loadVendoredIdentity();
+    const parseKimiCodeCustomHeaders = identity.parseKimiCodeCustomHeaders as (
+      env: NodeJS.ProcessEnv,
+    ) => Record<string, string>;
+    // The vendored parse does NOT validate names or ASCII-sanitize values — the
+    // adapter re-applies that D5 safety layer on top (see src/device.ts).
+    assert.deepEqual(parseKimiCodeCustomHeaders({ KIMI_CODE_CUSTOM_HEADERS: "X-A: 1" }), {
+      "X-A": "1",
+    });
+    assert.deepEqual(parseKimiCodeCustomHeaders({}), {});
+  });
+
+  it("resolves #oauth-identity to the same runtime module the adapter imports", async () => {
+    const [viaAlias, viaPath] = await Promise.all([
+      import("#oauth-identity"),
+      loadVendoredIdentity(),
+    ]);
+    assert.equal(viaAlias.createKimiDeviceId, viaPath.createKimiDeviceId);
+    assert.equal(viaAlias.KIMI_CODE_PLATFORM, viaPath.KIMI_CODE_PLATFORM);
+  });
+});
+
 // Contract test for the vendored tool-schema dialect (kimi-schema.ts @ pin
 // 7c919f0376 / byte-identical 53c832dfd). Guards the behavior our tool-schema
 // adapter depends on: deref local $refs, back-fill missing types from

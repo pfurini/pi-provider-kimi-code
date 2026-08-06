@@ -6,6 +6,8 @@
 import os from "node:os";
 import { join } from "node:path";
 
+import { createKimiUserAgent } from "#oauth-identity";
+
 export const CLIENT_ID = "17e5f671-d194-4dfb-9706-5516cb48c098";
 export const DEFAULT_OAUTH_HOST = "https://auth.kimi.com";
 
@@ -40,15 +42,19 @@ export const PROVIDER_VERSION = "0.7.0";
 // checkout's apps/kimi-code/package.json by scripts/sync-upstream.mjs at the
 // manifest pin (vendor/manifest.json); do not hand-edit — run the sync script.
 export const KIMI_UPSTREAM_VERSION = "0.33.0";
-export const KIMI_CODE_USER_AGENT = `kimi-code-cli/${KIMI_UPSTREAM_VERSION}`;
+// Built through the vendored createKimiUserAgent so the `<product>/<version>`
+// format knowledge lives in one place (the vendored builder), shared with the
+// Pi UA in identity-modes.ts. Yields "kimi-code-cli/0.33.0".
+export const KIMI_CODE_USER_AGENT = createKimiUserAgent({
+  productName: "kimi-code-cli",
+  version: KIMI_UPSTREAM_VERSION,
+});
 export const KIMI_PLATFORM = "kimi_code_cli";
 
 export function getKimiCodeHome(): string {
   const value = process.env.KIMI_CODE_HOME?.trim();
   return value || join(os.homedir(), ".kimi-code");
 }
-
-export const DEVICE_ID_PATH = join(getKimiCodeHome(), "device_id");
 
 export const DEFAULT_KIMI_MODEL_INPUT = ["text", "image"] as const;
 

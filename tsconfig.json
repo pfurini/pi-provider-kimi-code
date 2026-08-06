@@ -12,7 +12,8 @@
     "types": ["node"],
     "baseUrl": ".",
     "paths": {
-      "#/*": ["./src/vendor/kimi-code/*.ts"]
+      "#/*": ["./src/vendor/kimi-code/*.ts"],
+      "#oauth-identity": ["./src/oauth-identity.d.ts"]
     }
   },
   "include": ["index.ts", "src/**/*.ts", "tests/**/*.ts"],

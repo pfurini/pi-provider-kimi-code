@@ -134,7 +134,10 @@ describe("tarball manifest (npm pack --dry-run, offline)", () => {
       `expected exactly one stripSafe:false vendor file (reasoning-key.ts), found: ${[...notStripSafe].join(", ")}`,
     );
 
-    const tsPaths = paths.filter((p) => p.endsWith(".ts"));
+    // `.d.ts` files are declaration-only — never loaded or type-stripped at
+    // runtime — so the strip-parse invariant does not apply (a type-only
+    // `export const x: string;` has no initializer to survive stripping).
+    const tsPaths = paths.filter((p) => p.endsWith(".ts") && !p.endsWith(".d.ts"));
     assert.ok(tsPaths.includes("index.ts"), "index.ts is packed");
     assert.ok(tsPaths.length > 1, "at least one src/vendor .ts file is packed");
 

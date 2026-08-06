@@ -42,7 +42,8 @@
   ],
   "type": "module",
   "imports": {
-    "#/*": "./src/vendor/kimi-code/*.ts"
+    "#/*": "./src/vendor/kimi-code/*.ts",
+    "#oauth-identity": "./src/vendor/kimi-code/oauth/identity.ts"
   },
   "scripts": {
     "clean": "echo 'nothing to clean'",

@@ -8,6 +8,7 @@
 // cell.
 
 import { KIMI_CODE_USER_AGENT, PROVIDER_VERSION } from "./constants.ts";
+import { createKimiUserAgent } from "#oauth-identity";
 
 export type IdentityMode = "native" | "minimal" | "kimi-code-compatible";
 
@@ -47,8 +48,14 @@ export interface IdentityDescriptor {
 
 // pi-provider-kimi-code/<PROVIDER_VERSION> — the Pi-specific UA that minimal and
 // native (non-chat) send so the package's own service calls never go out with
-// Node's default fetch UA (reconciliation §5.2).
-export const PI_PROVIDER_USER_AGENT = `pi-provider-kimi-code/${PROVIDER_VERSION}`;
+// Node's default fetch UA (reconciliation §5.2). Built through the vendored
+// createKimiUserAgent so the `<product>/<version>` format lives in one place,
+// shared with KIMI_CODE_USER_AGENT (constants.ts). Yields
+// "pi-provider-kimi-code/<PROVIDER_VERSION>".
+export const PI_PROVIDER_USER_AGENT = createKimiUserAgent({
+  productName: "pi-provider-kimi-code",
+  version: PROVIDER_VERSION,
+});
 
 function descriptorFor(mode: IdentityMode, requestClass: RequestClass): IdentityDescriptor {
   if (mode === "kimi-code-compatible") {
