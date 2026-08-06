@@ -785,8 +785,9 @@ describe("createKimiRefreshModels — add/remove/protocol-conflict (Slice B)", (
     const state = makeState();
     const refreshModels = createKimiRefreshModels(state);
     mock = mockFetch(() => jsonResponse(catalogBody([{ id: "k3", protocol: "anthropic" }])));
+    const warnings: string[] = [];
     const originalWarn = console.warn;
-    console.warn = () => {};
+    console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "));
     let freshResult: Awaited<ReturnType<typeof refreshModels>>;
     let publishCalls: ModelsPublication[];
     try {
@@ -797,6 +798,22 @@ describe("createKimiRefreshModels — add/remove/protocol-conflict (Slice B)", (
       console.warn = originalWarn;
     }
     assert.ok(!freshResult.some((m) => m.id === "k3"), "fresh path excludes the conflicting model");
+    // Step 3: the dropped model is UNAVAILABLE in override mode (not "left
+    // native" — a single registration cannot leave one model on the native
+    // path, §4.2), and the message must direct the user to switch
+    // provider.mode to native to use it.
+    assert.ok(
+      warnings.some((w) => w.includes("k3") && w.includes("unavailable in override mode")),
+      "warning states the model is unavailable in override mode",
+    );
+    assert.ok(
+      warnings.some((w) => w.includes('provider.mode to "native"')),
+      "warning tells the user how to regain the model",
+    );
+    assert.ok(
+      !warnings.some((w) => w.includes("left native")),
+      "warning must not claim the model was left native — that path is unreachable",
+    );
 
     // Restore path: the persisted native-shaped k3 carries wireProtocol
     // "anthropic" (from applyKimiOAuthExtrasToModel), so the offline restore

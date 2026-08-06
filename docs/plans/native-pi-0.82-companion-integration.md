@@ -415,7 +415,13 @@ efforts, wire protocol/model id); native values win for everything the catalog d
 (output limits, prices, compat). The override is **single-transport** (one extension
 registration carries one `extension.api`; review I2): every override model speaks
 `openai-completions`. A catalog model advertising a conflicting `protocol` is excluded from the
-override and left native, with a startup warning — never silently bypassed. Account-specific
+override, with a startup warning — never silently bypassed. **(revised 2026-08-06: wording, not
+behavior.)** The exclusion is unchanged, but the model is **unavailable in override mode**, not
+"left native": one registration cannot leave a single model on the native path (registering
+`models` replaces the composer's whole list and strips headers, §4.2), so true left-native is
+unreachable here. The startup warning tells the user to switch `provider.mode` to `native` to use
+the model. The fork's API-indexed stream map (§4.2) is the future mixed-protocol path that would
+let a conflicting model stay reachable without switching modes. Account-specific
 catalog IDs with no native baseline are **rejected with a startup warning** rather than
 registered with guessed metadata ("conservative metadata" is not implementation-ready). Q1
 observed neither case; the fork's API-indexed stream map (§4.2) is the future path if either

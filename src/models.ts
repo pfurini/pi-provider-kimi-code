@@ -388,11 +388,18 @@ export function buildOverrideModels(
   const models: Model<Api>[] = [];
   for (const native of nativeSnapshot) {
     const metadata = catalog?.[native.id];
+    // A registration cannot leave one model on the native path while
+    // overriding the rest: registering `models` replaces the composer's
+    // whole model list and strips headers for the ones it does keep (§4.2),
+    // so "left native" is unreachable here — the model is simply unavailable
+    // while kimi-override mode is active. The fork's API-indexed stream map
+    // (§4.2, models.ts:750-753) is the future mixed-protocol path that would
+    // let a conflicting model stay reachable without switching modes.
     if (metadata?.protocol && metadata.protocol !== "openai") {
       console.warn(
         `[pi-provider-kimi-code] kimi-override: catalog model "${native.id}" advertises protocol ` +
           `"${metadata.protocol}", which conflicts with the single openai-completions override ` +
-          `transport; excluded from the override (left native).`,
+          `transport; unavailable in override mode. Switch provider.mode to "native" to use it.`,
       );
       continue;
     }
