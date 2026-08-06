@@ -24,10 +24,10 @@ on:
         required: true
         type: string
 
-permissions:
-  id-token: write
-  contents: write
-  actions: read
+# Permissions are scoped per job, not workflow-wide: verify-tag-ci, smoke and
+# fork-leg run `npm ci` and arbitrary repo/test code (fork-leg also clones and
+# builds a third-party git repo), so they must not hold a token that can mint an
+# npm OIDC credential or push to the repository. Only `publish` gets those.
 
 jobs:
   # Resolves the tag's exact commit SHA and requires ci.yml to have a
@@ -35,6 +35,9 @@ jobs:
   # is not the tagged commit.
   verify-tag-ci:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
     steps:
@@ -74,6 +77,8 @@ jobs:
   # Packed-install smoke against the tagged commit.
   smoke:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
     steps:
@@ -99,6 +104,8 @@ jobs:
   # The fork leg / blocking test set against the tagged commit.
   fork-leg:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
     steps:
@@ -125,6 +132,16 @@ jobs:
   publish:
     needs: [verify-tag-ci, smoke, fork-leg]
     runs-on: ubuntu-latest
+    # id-token for npm OIDC provenance, contents for the GitHub Release.
+    permissions:
+      id-token: write
+      contents: write
+    # Two dispatches for the same tag can both clear the gates and race into
+    # `npm publish`. Never cancel in flight: aborting mid-publish is worse than
+    # letting a redundant run finish and be rejected as a duplicate version.
+    concurrency:
+      group: release-${{ github.repository }}
+      cancel-in-progress: false
     # Human-approved live-E2E gate: a GitHub Environment with required
     # reviewers, configured out-of-band (docs/release-checklist-0.7.0.md
     # step 0). Until reviewers are configured, GitHub treats a first-use
