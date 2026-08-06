@@ -469,6 +469,11 @@ describe("extension tool registration", () => {
         rendered,
         /^Kimi settings \(provider v\d+\.\d+\.\d+\)\n\nKimi usage\n  Current week\n\s+0% used/m,
       );
+      // fakeApiKeyRegistry resolves source: "KIMI_API_KEY" — distinct from
+      // the "OAuth" source used by the dedicated auth-source-label test, so
+      // together they prove the label tracks the resolved AuthResult.source
+      // rather than a hardcoded string (WS-D item 2).
+      assert.match(rendered, /Auth source: KIMI_API_KEY/);
       assert.deepEqual(
         items
           .filter(
@@ -511,6 +516,43 @@ describe("extension tool registration", () => {
       } else {
         process.env.KIMI_API_KEY = originalKimiApiKey;
       }
+    }
+  });
+
+  it("displays the resolved auth-source label in /kimi-settings (plan PR 3, WS-D item 2)", async () => {
+    const cwd = tempDir("kimi-extension-cwd");
+    const { commands, pi } = makePi();
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ usage: { limit: 100, remaining: 100 } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+
+    try {
+      await withCwd(cwd, () => loadKimiExtension(pi));
+      const kimiCommand = commands.get("kimi-settings");
+      assert.ok(kimiCommand);
+
+      let rendered = "";
+      await runSettingsHandler(
+        kimiCommand.handler,
+        {
+          cwd,
+          mode: "tui",
+          ui: { notify: () => {} },
+          reload: async () => {},
+          modelRegistry: fakeForcedRefreshOAuthRegistry("stale-access", "fresh-access"),
+        } as unknown as ExtensionCommandContext,
+        (list, done) => {
+          rendered = list.render(80).join("\n");
+          done();
+        },
+      );
+
+      assert.match(rendered, /Auth source: OAuth/);
+    } finally {
+      globalThis.fetch = originalFetch;
     }
   });
 

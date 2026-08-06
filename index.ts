@@ -33,7 +33,7 @@ import {
 import { Input, SettingsList, type SettingItem, truncateToWidth } from "@earendil-works/pi-tui";
 import os from "node:os";
 
-import { forceRefreshKimiAuth } from "./src/auth.ts";
+import { forceRefreshKimiAuth, resolveKimiAuth } from "./src/auth.ts";
 import {
   type KimiCodeConfig,
   type KimiCodeConfigPatch,
@@ -197,13 +197,18 @@ async function openSettingsMenu(
   // whether session_start has fired yet on this state — keep it current here
   // too rather than trusting only the session_start assignment (plan PR 3).
   state.modelRegistry = ctx.modelRegistry;
-  const usageToken = await getKimiUsageToken(state.modelRegistry);
+  // Resolved once here (rather than via getKimiUsageToken) so the
+  // human-readable auth-source label (WS-D item 2, AuthResult.source) is
+  // available to display alongside the usage summary below.
+  const resolvedAuth = await resolveKimiAuth(state.modelRegistry, "usage");
+  const usageToken = resolvedAuth?.token ?? null;
   const [usageSnapshot, modelsRefreshed] = await Promise.all([
     fetchKimiUsageSnapshot({ token: usageToken ?? undefined, registry: state.modelRegistry }),
     refreshModelExtras(state, usageToken),
   ]);
   if (modelsRefreshed) await registerKimiProvider(pi, state);
   const usage = usageSnapshot.summary;
+  const authSource = resolvedAuth?.source;
 
   const projectTrusted = await isKimiProjectConfigApproved(ctx, ctx.cwd);
   const homeDraft = loadHomeKimiCodeConfig(os.homedir());
@@ -374,6 +379,11 @@ async function openSettingsMenu(
       onChange,
       render(width: number) {
         const usageLines = usage.split("\n").map((line) => truncateToWidth(`  ${line}`, width));
+        // WS-D item 2: display the resolved AuthResult.source as the
+        // auth-source label (e.g. "OAuth", "KIMI_API_KEY").
+        const authSourceLines = authSource
+          ? [truncateToWidth(theme.fg("dim", `  Auth source: ${authSource}`), width)]
+          : [];
         return [
           truncateToWidth(
             theme.fg("accent", theme.bold(`Kimi settings (provider v${PROVIDER_VERSION})`)),
@@ -382,6 +392,7 @@ async function openSettingsMenu(
           "",
           truncateToWidth(theme.fg("accent", theme.bold("Kimi usage")), width),
           ...usageLines,
+          ...authSourceLines,
           "",
           ...list.render(width),
         ];
