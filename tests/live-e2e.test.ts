@@ -282,7 +282,10 @@ describe("live E2E matrix (opt-in, package-level, kimi-override matrix + native 
         // but BOTH K2.7 models (kimi-for-coding, kimi-for-coding-highspeed)
         // reject any messages[].tools with 400 "tokenization failed" — K3 is
         // the plan's reliability bar, so k3 carries this contract probe; the
-        // K2.7 limitation is a server-side capability gap to watch.
+        // K2.7 limitation is a server-side capability gap to watch; (3) a
+        // message-level tool name colliding with a request-level one draws
+        // 400 "duplicate tool name ..." — deferred declarations must be
+        // strictly additive.
         model: "k3",
         max_tokens: 16,
         tools: [toolDef],
@@ -290,7 +293,15 @@ describe("live E2E matrix (opt-in, package-level, kimi-override matrix + native 
           { role: "system", content: "You are a helpful assistant." },
           { role: "user", content: "Say hi" },
           { role: "assistant", content: "hi" },
-          { role: "system", tools: [toolDef] },
+          {
+            role: "system",
+            tools: [
+              {
+                ...toolDef,
+                function: { ...toolDef.function, name: "noop_deferred" },
+              },
+            ],
+          },
           { role: "user", content: "Reply with the single word: ok" },
         ],
       }),
