@@ -1,6 +1,7 @@
 import { beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { Api, Model, ThinkingLevel } from "@earendil-works/pi-ai";
+import { KIMI_LOGIN_REQUIRED_MESSAGE } from "../src/auth.ts";
 import { DEFAULT_KIMI_CODE_CONFIG, type KimiResolvedModelConfig } from "../src/config.ts";
 import {
   applyKimiPayloadMutations,
@@ -1107,6 +1108,51 @@ describe("streamSimpleKimi", () => {
       "OAuth bearer must never ride as an apiKey/x-api-key header",
     );
     assert.equal(requests[1]?.hasApiKeyHeader, false);
+  });
+
+  it("bearer-mode 401 with a refresh that doesn't rotate the credential surfaces the actionable /login kimi-coding error (plan PR 3, WS-D item 3)", async () => {
+    const registry = {
+      async getProviderAuth() {
+        // Forced refresh keeps returning the same (already-rejected) bearer
+        // — models a dead OAuth grant that cannot be rotated.
+        return { auth: { headers: { Authorization: "Bearer stale-bearer" } }, source: "OAuth" };
+      },
+    };
+    setStoreResolvedKimiConfig({
+      model: defaultModelConfig,
+      protocol: "anthropic",
+      uploads: DEFAULT_KIMI_CODE_CONFIG.uploads,
+      modelRegistry: registry,
+    });
+
+    const fakeFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          error: { type: "invalid_authentication_error", message: "unauthorized" },
+        }),
+        { status: 401, headers: { "content-type": "application/json" } },
+      );
+
+    const stream = streamSimpleKimi(
+      streamModel(),
+      { messages: [] },
+      {
+        headers: { Authorization: "Bearer stale-bearer" },
+        fetch: fakeFetch,
+      },
+    );
+    const events = await collectAsyncIterable(stream);
+
+    const errorEvent = events.find((e) => (e as { type: string }).type === "error") as
+      | { error?: { errorMessage?: string } }
+      | undefined;
+    assert.ok(errorEvent, "expected a terminal error event");
+    assert.equal(
+      errorEvent.error?.errorMessage,
+      KIMI_LOGIN_REQUIRED_MESSAGE,
+      "a refresh that doesn't rotate the credential must surface the actionable login message, " +
+        "not the raw upstream 401 text",
+    );
   });
 });
 

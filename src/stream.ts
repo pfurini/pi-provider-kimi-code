@@ -53,6 +53,7 @@ const streamSimpleOpenAICompletions: KimiStreamSimple =
   piAiRuntime.streamSimpleOpenAICompletions ??
   piAiRuntime.lazyApi?.(() => import(openAICompletionsModule)).streamSimple!;
 import {
+  KIMI_LOGIN_REQUIRED_MESSAGE,
   type KimiAuthRegistry,
   forceRefreshKimiAuth,
   isKimiAuthErrorMessage,
@@ -396,6 +397,7 @@ export function streamSimpleKimi(
           // Speculative OAuth refresh on the first auth error. We retry once
           // so short-lived Kimi tokens invalidated before the local expires
           // timestamp lapses don't surface as raw 401s to the user.
+          let eventToPush: AssistantMessageEvent = event;
           if (
             attempt === 0 &&
             event.type === "error" &&
@@ -411,16 +413,24 @@ export function streamSimpleKimi(
               shouldRetry = true;
               break; // discard prefixBuffer — don't leak the stale start
             }
+            // WS-D item 3: a forced refresh that doesn't yield a new
+            // credential means the login itself is dead, not just the
+            // in-memory token — forward the actionable /login kimi-coding
+            // error instead of the raw upstream 401 text.
             console.error(
-              "[kimi-coding] refresh did not yield a new token, forwarding original error",
+              "[kimi-coding] refresh did not yield a new token, surfacing /login kimi-coding error",
             );
+            eventToPush = {
+              ...event,
+              error: { ...event.error, errorMessage: KIMI_LOGIN_REQUIRED_MESSAGE },
+            };
           }
 
           // First non-start, non-retry event: flush buffered prefix, then
           // stream normally.
           for (const e of prefixBuffer) filtered.push(e);
           prefixBuffer = [];
-          filtered.push(event);
+          filtered.push(eventToPush);
         }
 
         // Stream ended normally: flush any remaining buffered starts.
@@ -436,12 +446,22 @@ export function streamSimpleKimi(
         // started, and flushing the buffered `start` would resurrect the
         // phantom empty assistant message this PR set out to fix.
         console.error("[kimi-coding] stream error:", err);
+        let authRefreshFailed = false;
         if (attempt === 0 && isKimiAuthErrorMessage(err instanceof Error ? err.message : err)) {
           const refreshed = await boundRefreshAccessToken(currentKey);
           if (refreshed && refreshed !== currentKey) {
             console.error("[kimi-coding] retrying stream after thrown error with refreshed token");
             currentKey = refreshed;
             shouldRetry = true;
+          } else {
+            // WS-D item 3: mirror the in-stream branch above — a forced
+            // refresh that doesn't rotate the credential means /login is
+            // required, not just a retry, so surface the actionable message
+            // instead of the raw thrown error text.
+            console.error(
+              "[kimi-coding] refresh did not yield a new token, surfacing /login kimi-coding error",
+            );
+            authRefreshFailed = true;
           }
         }
         if (!shouldRetry) {
@@ -455,7 +475,11 @@ export function streamSimpleKimi(
               model: model.id,
               content: [],
               stopReason: "error",
-              errorMessage: err instanceof Error ? err.message : String(err),
+              errorMessage: authRefreshFailed
+                ? KIMI_LOGIN_REQUIRED_MESSAGE
+                : err instanceof Error
+                  ? err.message
+                  : String(err),
               usage: {
                 input: 0,
                 output: 0,
