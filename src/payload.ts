@@ -9,7 +9,7 @@ import type { KimiResolvedModelConfig, ModelReasoningEntry } from "./config.ts";
 
 import { getBaseUrl } from "./constants.ts";
 import { resolveKimiIdentityHeaders } from "./device.ts";
-import type { IdentityMode } from "./identity-modes.ts";
+import { DEFAULT_IDENTITY_MODE, type IdentityMode } from "./identity-modes.ts";
 import { type ToolSchemaCache, optimizeToolSchemas } from "./schema-dedup.ts";
 
 // =============================================================================
@@ -172,7 +172,7 @@ export async function uploadKimiFile(
   }
 
   const uploadIdentity = resolveKimiIdentityHeaders(
-    deps?.identityHeaders ?? "kimi-code-compatible",
+    deps?.identityHeaders ?? DEFAULT_IDENTITY_MODE,
     "uploads",
   );
   const postUpload = (token: string) =>

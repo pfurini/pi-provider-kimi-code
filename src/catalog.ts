@@ -8,7 +8,7 @@ import { KIMI_CODING_MODEL_ID, KIMI_MODEL_CATALOG_VERSION } from "./models.ts";
 
 import { type KimiWireProtocol, getBaseUrl } from "./constants.ts";
 import { resolveKimiIdentityHeaders } from "./device.ts";
-import type { IdentityMode } from "./identity-modes.ts";
+import { DEFAULT_IDENTITY_MODE, type IdentityMode } from "./identity-modes.ts";
 import { drainResponseBody } from "./auth.ts";
 
 const DEFAULT_DISCOVERY_TIMEOUT_MS = 2500;
@@ -122,7 +122,7 @@ export async function discoverKimiModelMetadata(
   const timeout =
     timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs).unref() : undefined;
   const identity = resolveKimiIdentityHeaders(
-    options.identityHeaders ?? "kimi-code-compatible",
+    options.identityHeaders ?? DEFAULT_IDENTITY_MODE,
     "catalog",
   );
   const requestModels = (token: string, signal: AbortSignal) =>

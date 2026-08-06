@@ -6,7 +6,7 @@ import {
 } from "./auth.ts";
 import { getBaseUrl } from "./constants.ts";
 import { resolveKimiIdentityHeaders } from "./device.ts";
-import type { IdentityMode } from "./identity-modes.ts";
+import { DEFAULT_IDENTITY_MODE, type IdentityMode } from "./identity-modes.ts";
 
 const RESET_TIME_KEYS = [
   "resetTime",
@@ -341,7 +341,7 @@ export async function fetchKimiUsageSnapshot(
   if (!token) {
     return { summary: "Usage: missing credentials. Run /login kimi-coding." };
   }
-  const mode = options.identityHeaders ?? "kimi-code-compatible";
+  const mode = options.identityHeaders ?? DEFAULT_IDENTITY_MODE;
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? 15_000);

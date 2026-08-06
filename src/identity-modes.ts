@@ -11,6 +11,11 @@ import { KIMI_CODE_USER_AGENT, PROVIDER_VERSION } from "./constants.ts";
 
 export type IdentityMode = "native" | "minimal" | "kimi-code-compatible";
 
+// Callers with no state.config.provider.identityHeaders in scope (module-level
+// helpers invoked before an IdentityMode is threaded through) fall back to
+// this — the pre-PR-4 wire behavior — rather than each repeating the literal.
+export const DEFAULT_IDENTITY_MODE: IdentityMode = "kimi-code-compatible";
+
 // The six package request classes. `chat` is the model request (native defers
 // to the model/provider's own headers); the other five are the package's own
 // authenticated HTTP calls to Moonshot.

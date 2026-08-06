@@ -272,12 +272,12 @@ export function resolveKimiIdentityHeaders(
   env: NodeJS.ProcessEnv = process.env,
 ): Record<string, string> {
   const descriptor = identityDescriptorFor(mode, requestClass);
-  const custom = customProviderHeaders(env);
   if (descriptor.mshIdentity) {
     // kimi-code-compatible: full upstream identity (UA + six X-Msh-* + lazy
-    // device id) over custom headers — identical to getKimiProviderHeaders.
-    return { ...custom, ...getCommonHeaders() };
+    // device id) over custom headers.
+    return getKimiProviderHeaders(env);
   }
+  const custom = customProviderHeaders(env);
   const identity: Record<string, string> = {};
   if (descriptor.userAgent !== null) {
     identity["User-Agent"] = asciiHeaderValue(descriptor.userAgent);

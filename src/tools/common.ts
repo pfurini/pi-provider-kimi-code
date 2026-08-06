@@ -12,7 +12,7 @@ import {
 } from "../auth.ts";
 import { getBaseUrl } from "../constants.ts";
 import { resolveKimiIdentityHeaders } from "../device.ts";
-import type { IdentityMode, RequestClass } from "../identity-modes.ts";
+import { DEFAULT_IDENTITY_MODE, type IdentityMode, type RequestClass } from "../identity-modes.ts";
 
 export const KIMI_TOOL_TIMEOUT_MS = 180_000;
 
@@ -116,7 +116,7 @@ export function buildHeaders(
   toolCallId: string,
 ): Record<string, string> {
   return {
-    ...resolveKimiIdentityHeaders(mode ?? "kimi-code-compatible", requestClass),
+    ...resolveKimiIdentityHeaders(mode ?? DEFAULT_IDENTITY_MODE, requestClass),
     Authorization: `Bearer ${accessToken}`,
     "Content-Type": "application/json",
     "X-Msh-Tool-Call-Id": toolCallId,
