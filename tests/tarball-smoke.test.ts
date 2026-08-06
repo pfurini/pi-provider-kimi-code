@@ -33,21 +33,13 @@ import { stripTypeScriptTypes } from "node:module";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
+import { ALLOWED_TOP_LEVEL } from "../scripts/tarball-allowlist.ts";
+
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(here, "..");
 
-// The only top-level segments a packed path may start with (R4). Verified
-// against the actual current pack (44 files): LICENSE is npm's own forced
-// inclusion (not in package.json's `files` array).
-const ALLOWED_TOP_LEVEL = new Set([
-  "LICENSE",
-  "README.md",
-  "THIRD_PARTY_NOTICES.md",
-  "index.ts",
-  "package.json",
-  "src",
-  "vendor",
-]);
+// Verified against the actual current pack (44 files): LICENSE is npm's own
+// forced inclusion (not in package.json's `files` array).
 
 const EXCLUDED_TOP_LEVEL_PREFIXES = [
   "tests/",

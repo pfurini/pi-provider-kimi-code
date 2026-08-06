@@ -22,23 +22,16 @@ import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import process from "node:process";
 
+import { ALLOWED_TOP_LEVEL } from "./tarball-allowlist.ts";
+
 const packageRoot = resolve(new URL("..", import.meta.url).pathname);
 
 const defaultSmokeDir = join(tmpdir(), "pi-provider-kimi-code-smoke");
 const smokeDir = resolve(process.env.SMOKE_DIR || defaultSmokeDir);
 
-// Same allowed set + strip-safety exception as tests/tarball-smoke.test.ts
-// (R4). Kept in sync manually — both read the same manifest.json for the
-// strip-safety flag, so only the top-level allow-list needs to match.
-const ALLOWED_TOP_LEVEL = new Set([
-  "LICENSE",
-  "README.md",
-  "THIRD_PARTY_NOTICES.md",
-  "index.ts",
-  "package.json",
-  "src",
-  "vendor",
-]);
+// Strip-safety exceptions still come from vendor/manifest.json below — both
+// this script and tests/tarball-smoke.test.ts (R4) read that same manifest,
+// so only the top-level allow-list needed sharing.
 
 const failures = [];
 
