@@ -215,6 +215,22 @@ function tokenFromCredential(credential: RefreshModelsContext["credential"]): st
   return undefined;
 }
 
+// Shared by both places createKimiRefreshModels adopts a new extras set
+// (cache restore and the online-refresh publish callback): keeps
+// modelExtras, resolvedModel, and catalogSource from drifting out of sync.
+function applyKimiCatalogExtras(
+  state: KimiRuntimeState,
+  extras: KimiOAuthExtras,
+  catalogSource: "native" | "live" | "cached",
+): void {
+  state.modelExtras = extras;
+  state.resolvedModel = resolveKimiModelConfig(
+    state.config.model,
+    getKimiModelMetadata(extras, KIMI_CODING_MODEL_ID),
+  );
+  state.catalogSource = catalogSource;
+}
+
 // The extension-facing refreshModels hook (R-C1): pi.registerProvider's
 // ProviderConfigInput.refreshModels returns the live override model list
 // directly (the composer publishes it into the in-memory catalog via its own
@@ -234,12 +250,7 @@ export function createKimiRefreshModels(
     const validStored = context.stored ? context.stored.models.filter(isCompatibleStoredModel) : [];
     const cachedExtras = validStored.length ? storedModelsToExtras(validStored) : {};
     const cachedModels = buildOverrideModels(nativeSnapshot, cachedExtras, reasoningMap);
-    state.modelExtras = cachedExtras;
-    state.resolvedModel = resolveKimiModelConfig(
-      state.config.model,
-      getKimiModelMetadata(cachedExtras, KIMI_CODING_MODEL_ID),
-    );
-    state.catalogSource = validStored.length ? "cached" : "native";
+    applyKimiCatalogExtras(state, cachedExtras, validStored.length ? "cached" : "native");
 
     // Step 3: offline phase — no fetch, no persist.
     if (!context.allowNetwork) return cachedModels;
@@ -328,14 +339,7 @@ export function createKimiRefreshModels(
         ...(Number.isFinite(lastModified) ? { lastModified } : {}),
         checkedAt: Date.now(),
       },
-      update: () => {
-        state.modelExtras = extras;
-        state.resolvedModel = resolveKimiModelConfig(
-          state.config.model,
-          getKimiModelMetadata(extras, KIMI_CODING_MODEL_ID),
-        );
-        state.catalogSource = "live";
-      },
+      update: () => applyKimiCatalogExtras(state, extras, "live"),
     });
 
     return buildOverrideModels(nativeSnapshot, extras, reasoningMap);
