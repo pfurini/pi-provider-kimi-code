@@ -45,10 +45,10 @@ parts of the Kimi Code surface that Pi's built-in provider does not cover:
 
 Pi support is **fork-only** (design decision D1): this package requires the Pi fork build that
 exports the `piForkCapabilities` marker set containing `composed-default-stream-fn` (WS-P/WS-Q).
-The peer range (`>=0.83.0 <0.84.0`) is a formality — because the fork self-reports the same
-version as the merged-upstream Pi release, semver alone cannot tell them apart. The real gate is
-structural: `assertKimiForkCapabilities` (`src/fork-capabilities.ts`) checks for the capability
-marker at the top of the `KimiCode()` factory, before any provider registration.
+The declared peer range is a formality — because the fork self-reports the same version as the
+merged-upstream Pi release, semver alone cannot tell them apart. The real gate is structural:
+`assertKimiForkCapabilities` (`src/fork-capabilities.ts`) checks for the capability marker at the
+top of the `KimiCode()` factory, before any provider registration.
 
 On a published/stock Pi build (no `piForkCapabilities`, or a set missing the marker), activation
 throws an actionable error naming the fork requirement instead of silently degrading — a silent
