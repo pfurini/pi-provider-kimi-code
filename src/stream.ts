@@ -298,6 +298,20 @@ export function streamSimpleKimi(
   const wireModelId = (model as Model<Api> & { wireModelId?: unknown }).wireModelId;
   const boundRefreshAccessToken = (token: string) =>
     forceRefreshKimiAuth(streamConfig.modelRegistry, token, { signal: options?.signal });
+  // Shared by both the in-stream "error" event branch and the thrown-error
+  // catch block below: attempt exactly one forced refresh and log the
+  // WS-D item 3 outcome. Returns the new token on success, or null when the
+  // refresh didn't rotate the credential — meaning /login itself is dead,
+  // not just the in-memory token — so the caller should surface
+  // KIMI_LOGIN_REQUIRED_MESSAGE instead of the raw upstream error.
+  const tryForcedRefresh = async (key: string): Promise<string | null> => {
+    const refreshed = await boundRefreshAccessToken(key);
+    if (refreshed && refreshed !== key) return refreshed;
+    console.error(
+      "[kimi-coding] refresh did not yield a new token, surfacing /login kimi-coding error",
+    );
+    return null;
+  };
   const buildPatchedOptions = (token: string): SimpleStreamOptions => {
     const upload: Uploader | undefined = token
       ? (mimeType, data) =>
@@ -406,20 +420,13 @@ export function streamSimpleKimi(
             console.error(
               `[kimi-coding] upstream error on first event, attempting refresh: ${event.error?.errorMessage?.slice(0, 200)}`,
             );
-            const refreshed = await boundRefreshAccessToken(currentKey);
-            if (refreshed && refreshed !== currentKey) {
+            const refreshed = await tryForcedRefresh(currentKey);
+            if (refreshed) {
               console.error("[kimi-coding] retrying stream with refreshed token");
               currentKey = refreshed;
               shouldRetry = true;
               break; // discard prefixBuffer — don't leak the stale start
             }
-            // WS-D item 3: a forced refresh that doesn't yield a new
-            // credential means the login itself is dead, not just the
-            // in-memory token — forward the actionable /login kimi-coding
-            // error instead of the raw upstream 401 text.
-            console.error(
-              "[kimi-coding] refresh did not yield a new token, surfacing /login kimi-coding error",
-            );
             eventToPush = {
               ...event,
               error: { ...event.error, errorMessage: KIMI_LOGIN_REQUIRED_MESSAGE },
@@ -448,19 +455,12 @@ export function streamSimpleKimi(
         console.error("[kimi-coding] stream error:", err);
         let authRefreshFailed = false;
         if (attempt === 0 && isKimiAuthErrorMessage(err instanceof Error ? err.message : err)) {
-          const refreshed = await boundRefreshAccessToken(currentKey);
-          if (refreshed && refreshed !== currentKey) {
+          const refreshed = await tryForcedRefresh(currentKey);
+          if (refreshed) {
             console.error("[kimi-coding] retrying stream after thrown error with refreshed token");
             currentKey = refreshed;
             shouldRetry = true;
           } else {
-            // WS-D item 3: mirror the in-stream branch above — a forced
-            // refresh that doesn't rotate the credential means /login is
-            // required, not just a retry, so surface the actionable message
-            // instead of the raw thrown error text.
-            console.error(
-              "[kimi-coding] refresh did not yield a new token, surfacing /login kimi-coding error",
-            );
             authRefreshFailed = true;
           }
         }

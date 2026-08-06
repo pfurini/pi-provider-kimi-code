@@ -141,39 +141,42 @@ export async function fetchWithAuthRetry(
   request: (token: string) => Promise<Response>,
 ): Promise<Response> {
   const response = await request(accessToken);
+  // Only classify a 429's body — every other status's class is determined by
+  // the status code alone, so parsing (a clone + json()) would be wasted work.
+  const parsedBody = response.status === 429 ? await parseJsonBody(response) : undefined;
 
-  if (response.status === 429) {
-    const parsedBody = await parseJsonBody(response);
-    if (classifyKimiResponseError(429, parsedBody) === "quota-exhausted") {
+  switch (classifyKimiResponseError(response.status, parsedBody)) {
+    case "quota-exhausted":
       await drainResponseBody(response);
       throw new KimiQuotaExhaustedError();
+
+    case "auth-no-refresh": {
+      // 402/403 are classified auth-class (never refreshed) per the classifier
+      // contract, but the status alone does not mean the credential itself is
+      // bad — Moonshot also returns 403 for non-auth request-level refusals
+      // (e.g. a content-safety block on moonshot_fetch). Keep the classifier's
+      // "do not refresh" verdict, but lead with the real body instead of
+      // always claiming a login problem; /login kimi-coding is offered as a
+      // fallback, not the diagnosis.
+      const bodyText = await drainResponseBody(response);
+      throw new Error(
+        `Kimi Code rejected the request (${response.status}${bodyText ? `: ${bodyText}` : ""}). ` +
+          "If this is unexpected, sign in again with /login kimi-coding.",
+      );
     }
-    return response;
-  }
 
-  const errorClass = classifyKimiResponseError(response.status, undefined);
-  if (errorClass !== "auth-refresh" && errorClass !== "auth-no-refresh") return response;
+    case "auth-refresh": {
+      await drainResponseBody(response);
+      const refreshed = await deps.refreshAccessToken(accessToken);
+      if (!refreshed || refreshed === accessToken) {
+        throw new Error(KIMI_LOGIN_REQUIRED_MESSAGE);
+      }
+      return request(refreshed);
+    }
 
-  const bodyText = await drainResponseBody(response);
-  if (errorClass === "auth-no-refresh") {
-    // 402/403 are classified auth-class (never refreshed) per the classifier
-    // contract, but the status alone does not mean the credential itself is
-    // bad — Moonshot also returns 403 for non-auth request-level refusals
-    // (e.g. a content-safety block on moonshot_fetch). Keep the classifier's
-    // "do not refresh" verdict, but lead with the real body instead of
-    // always claiming a login problem; /login kimi-coding is offered as a
-    // fallback, not the diagnosis.
-    throw new Error(
-      `Kimi Code rejected the request (${response.status}${bodyText ? `: ${bodyText}` : ""}). ` +
-        "If this is unexpected, sign in again with /login kimi-coding.",
-    );
+    default:
+      return response;
   }
-
-  const refreshed = await deps.refreshAccessToken(accessToken);
-  if (!refreshed || refreshed === accessToken) {
-    throw new Error(KIMI_LOGIN_REQUIRED_MESSAGE);
-  }
-  return request(refreshed);
 }
 
 export function textComponent(text: string) {
