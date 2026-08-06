@@ -6,13 +6,16 @@
     "baseUrl": "https://api.kimi.com/coding/v1"
   },
   "conversations": [
+    "builtin-dollar-tool",
+    "deferred-tools-message",
     "image-inline-user",
     "multi-turn-tool-result",
+    "oversized-tool-call-id",
     "system-tools-user-text",
     "thinking-reasoning-echo"
   ],
-  "corpusHash": "e387e6bde7aa6a0c716e649f59136ce333c893777489aa3a8fb37dda6daccd0e",
-  "nodeVersion": "v26.6.0",
+  "corpusHash": "5cabba471112f7f6756b26d7b177be573f1f89566c41849579a999df5837c880",
+  "nodeVersion": "v26.7.0",
   "scope": "override-mode (openai-completions / kimi transport) only",
   "sourceSHA": "7c919f0376c0331d0d057ef3643c7adcc2c55802"
 }

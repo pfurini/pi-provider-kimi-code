@@ -94,7 +94,9 @@ OpenAI-serializer defaults pi-ai emits that the official kimi client omits and
 the server ignores:
 
 - top-level `store` (pi-ai: `store: false`; upstream: absent)
-- per-tool `function.strict` (pi-ai: `strict: false`; upstream: absent)
+- per-tool `function.strict` (pi-ai: `strict: false`; upstream: absent) —
+  applies wherever a tool is declared on the wire: the top-level `tools`
+  array or a mid-conversation `messages[].tools` deferred-tool declaration
 
 A §4.4 No/Verify normalization can **never** be allowlisted. When the oracle
 surfaces a *mandatory* divergence, the fix is to close it in
@@ -113,5 +115,10 @@ The two independent authorings are what let the oracle catch *assembly* drift,
 not just leaf-conversion drift. Current corpus: `system-tools-user-text`,
 `multi-turn-tool-result`, `thinking-reasoning-echo` (top-level `thinking` object
 + `reasoning_content` back-fill), `image-inline-user` (inline data-URL image on
-the override path). The oracle-parity suite also asserts these two corpora name
-the same conversations.
+the override path), `builtin-dollar-tool` (`$`-prefixed tool collapses to a
+bare `builtin_function` declaration), `deferred-tools-message` (mid-conversation
+`messages[].tools` declaration, synthesized as a `{role:"system", tools:[...]}`
+message right after the tool result that unlocked it), `oversized-tool-call-id`
+(a >64-char tool-call id truncated identically on both sides via the shared
+vendored `sanitizeToolCallId`). The oracle-parity suite also asserts these two
+corpora name the same conversations.

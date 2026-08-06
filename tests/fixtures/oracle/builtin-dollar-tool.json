@@ -1,0 +1,46 @@
+{
+  "max_completion_tokens": 32768,
+  "messages": [
+    {
+      "content": "You are a coding agent.",
+      "role": "system"
+    },
+    {
+      "content": "Search for the latest Kimi release notes.",
+      "role": "user"
+    }
+  ],
+  "model": "kimi-for-coding",
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  },
+  "tools": [
+    {
+      "function": {
+        "description": "Read a file from disk.",
+        "name": "read_file",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "description": "Path to read",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "name": "$web_search"
+      },
+      "type": "builtin_function"
+    }
+  ]
+}

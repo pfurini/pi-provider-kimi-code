@@ -19,7 +19,9 @@
  * defaults pi-ai emits that the official kimi client omits and the Kimi server
  * ignores:
  *   - top-level `store` (pi-ai sends `store:false`; upstream sends nothing)
- *   - per-tool `function.strict` (pi-ai sends `strict:false`; upstream omits)
+ *   - per-tool `function.strict` (pi-ai sends `strict:false`; upstream omits) —
+ *     wherever the tool lives on the wire, top-level `tools` OR a
+ *     mid-conversation `messages[].tools` deferred-tool declaration
  * Both are stripped from BOTH sides before comparison. Schema `parameters` is
  * mandatory and is reconciled by canonicalization (deref), never allowlisting.
  *
@@ -60,6 +62,36 @@ const READ_FILE_TOOL = {
 // conversation does not mean to test. Keep the two literals in sync.
 const PI_IMAGE_PNG_1x1 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
+// $-prefixed builtin tool (see BUILTIN_WEB_SEARCH_TOOL in
+// scripts/oracle/conversations.mjs — keep the two literals in sync).
+const BUILTIN_WEB_SEARCH_TOOL = {
+  name: "$web_search",
+  description: "Built-in web search.",
+  parameters: {
+    type: "object",
+    properties: { query: { type: "string", description: "Search query" } },
+    required: ["query"],
+    additionalProperties: false,
+  },
+} as unknown as Context["tools"] extends (infer T)[] ? T : never;
+
+// Deferred (mid-conversation) tool declaration (see WEB_SEARCH_TOOL in
+// scripts/oracle/conversations.mjs — keep the two literals in sync).
+const WEB_SEARCH_TOOL = {
+  name: "web_search",
+  description: "Search the web for information.",
+  parameters: {
+    type: "object",
+    properties: { query: { type: "string", description: "Search query" } },
+    required: ["query"],
+    additionalProperties: false,
+  },
+} as unknown as Context["tools"] extends (infer T)[] ? T : never;
+
+// Oversized tool-call id (see OVERSIZED_TOOL_CALL_ID in
+// scripts/oracle/conversations.mjs — keep the two literals in sync).
+const OVERSIZED_TOOL_CALL_ID = `call_read_${"a".repeat(60)}`; // 70 chars, > 64
 
 const ZERO_USAGE: Usage = {
   input: 0,
@@ -164,6 +196,100 @@ const PI_CONTEXTS: Record<string, Context> = {
       },
     ],
   },
+  // $-prefixed builtin tool: mirrors the kosong "builtin-dollar-tool"
+  // conversation. READ_FILE_TOOL still gets full schema normalization;
+  // $web_search collapses to a bare builtin_function declaration.
+  "builtin-dollar-tool": {
+    systemPrompt: "You are a coding agent.",
+    messages: [
+      { role: "user", content: "Search for the latest Kimi release notes.", timestamp: 0 },
+    ],
+    tools: [READ_FILE_TOOL, BUILTIN_WEB_SEARCH_TOOL],
+  },
+  // Mid-conversation deferred tools: mirrors the kosong
+  // "deferred-tools-message" conversation. `addedToolNames` on the toolResult
+  // message is the load point our fork's deferredToolsMode:"kimi" compat uses
+  // to synthesize a `{role:"system", tools:[...]}` message right after the
+  // tool result — matching the kosong side's hand-authored synthetic system
+  // message. `web_search` is deliberately absent from `tools` (Context.tools)
+  // top-level position in the wire output — it is declared ONLY via the
+  // deferred message, mirroring the kosong side.
+  "deferred-tools-message": {
+    systemPrompt: "You are a coding agent.",
+    messages: [
+      { role: "user", content: "Show me package.json.", timestamp: 0 },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "call_read_1",
+            name: "read_file",
+            arguments: { path: "package.json" },
+          },
+        ],
+        api: "openai-completions",
+        provider: "kimi-coding",
+        model: "kimi-for-coding",
+        usage: ZERO_USAGE,
+        stopReason: "toolUse",
+        timestamp: 0,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "call_read_1",
+        toolName: "read_file",
+        content: [{ type: "text", text: '{"name":"demo","version":"1.0.0"}' }],
+        isError: false,
+        addedToolNames: ["web_search"],
+        timestamp: 0,
+      },
+      { role: "user", content: "Now search the web for the latest version.", timestamp: 0 },
+    ],
+    // web_search must still be declared in Context.tools for getToolsByName /
+    // getToolsByName-equivalent lookup to find it by the deferred name — it is
+    // filtered OUT of the top-level wire `tools` param because it is deferred
+    // (see openai-completions.ts's activeTools filter), not because it is
+    // absent from Context.tools.
+    tools: [READ_FILE_TOOL, WEB_SEARCH_TOOL],
+  },
+  // Oversized (>64 char) tool-call id: mirrors the kosong
+  // "oversized-tool-call-id" conversation. A single occurrence so neither
+  // side's uniqueness-suffix collision handling is exercised — see
+  // OVERSIZED_TOOL_CALL_ID's comment in scripts/oracle/conversations.mjs.
+  "oversized-tool-call-id": {
+    systemPrompt: "You are a coding agent.",
+    messages: [
+      { role: "user", content: "Show me package.json.", timestamp: 0 },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: OVERSIZED_TOOL_CALL_ID,
+            name: "read_file",
+            arguments: { path: "package.json" },
+          },
+        ],
+        api: "openai-completions",
+        provider: "kimi-coding",
+        model: "kimi-for-coding",
+        usage: ZERO_USAGE,
+        stopReason: "toolUse",
+        timestamp: 0,
+      },
+      {
+        role: "toolResult",
+        toolCallId: OVERSIZED_TOOL_CALL_ID,
+        toolName: "read_file",
+        content: [{ type: "text", text: '{"name":"demo","version":"1.0.0"}' }],
+        isError: false,
+        timestamp: 0,
+      },
+      { role: "user", content: "Thanks.", timestamp: 0 },
+    ],
+    tools: [READ_FILE_TOOL],
+  },
 };
 
 // Per-conversation reasoning level (ThinkingLevel), threaded into the stream
@@ -181,16 +307,29 @@ const PI_REASONING: Record<string, ThinkingLevel> = {
 const ALLOWLISTED_TOP_LEVEL = ["store"] as const;
 const ALLOWLISTED_TOOL_FUNCTION = ["strict"] as const;
 
+function stripToolFunctionAllowlist(tools: unknown): void {
+  if (!Array.isArray(tools)) return;
+  for (const tool of tools) {
+    const fn =
+      tool && typeof tool === "object" ? (tool as Record<string, unknown>).function : undefined;
+    if (fn && typeof fn === "object") {
+      for (const key of ALLOWLISTED_TOOL_FUNCTION) delete (fn as Record<string, unknown>)[key];
+    }
+  }
+}
+
 function stripAllowlisted(body: Record<string, unknown>): Record<string, unknown> {
   const out = structuredClone(body);
   for (const key of ALLOWLISTED_TOP_LEVEL) delete out[key];
-  const tools = out.tools;
-  if (Array.isArray(tools)) {
-    for (const tool of tools) {
-      const fn =
-        tool && typeof tool === "object" ? (tool as Record<string, unknown>).function : undefined;
-      if (fn && typeof fn === "object") {
-        for (const key of ALLOWLISTED_TOOL_FUNCTION) delete (fn as Record<string, unknown>)[key];
+  // Top-level tools AND mid-conversation messages[].tools (deferred tools,
+  // §4.4 line 269): pi-ai's OpenAI-serializer `strict: false` default rides
+  // on every function-tool it emits, wherever the tool lives on the wire —
+  // not just the top-level `tools` array — so the allowlist must reach both.
+  stripToolFunctionAllowlist(out.tools);
+  if (Array.isArray(out.messages)) {
+    for (const message of out.messages) {
+      if (message && typeof message === "object") {
+        stripToolFunctionAllowlist((message as Record<string, unknown>).tools);
       }
     }
   }
