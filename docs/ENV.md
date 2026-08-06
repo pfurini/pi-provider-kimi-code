@@ -23,6 +23,7 @@
 | Variable                           | Description                                                                                                                                                  |
 | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `KIMI_CODE_UPLOAD_THRESHOLD_BYTES` | Minimum image size (in bytes) before uploading to Kimi's `/v1/files` endpoint as an `ms://` reference instead of inlining base64. Default: `1048576` (1 MB). |
+| `KIMI_IMAGE_MAX_EDGE_PX`           | Longest-edge ceiling (pixels) for the image compression ladder. Oversized images are downsampled to fit before the upload threshold applies. Maps to `image.max_edge_px`. Default: `2000`.                |
 
 ## Model identity overrides
 

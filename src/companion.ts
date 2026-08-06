@@ -7,11 +7,14 @@
 // model's own canonical `api` (src/stream.ts), so this overlay never
 // constructs or projects model metadata itself (WS-B item 1).
 
-import type { Api, Model } from "@earendil-works/pi-ai";
+import type { Api, ImageContent, Model } from "@earendil-works/pi-ai";
 import type {
   BeforeProviderHeadersEvent,
   BeforeProviderRequestEvent,
+  ContextEvent,
   ExtensionAPI,
+  InputEvent,
+  InputEventResult,
 } from "@earendil-works/pi-coding-agent";
 
 // ProviderHeaders (Record<string, string | null>, null = suppress) is not
@@ -20,6 +23,7 @@ type ProviderHeaders = Record<string, string | null>;
 
 import { NATIVE_KIMI_API, OVERRIDE_KIMI_API, PROVIDER_ID } from "./constants.ts";
 import { resolveKimiIdentityHeaders } from "./device.ts";
+import { sanitizeContextImages, sanitizeInputImages } from "./image-ingest.ts";
 import {
   type JsonRecord,
   type NormalizeKimiPayloadContext,
@@ -95,4 +99,41 @@ function applyIdentityHeaders(target: ProviderHeaders, identity: Record<string, 
     if (present.has(name.toLowerCase())) continue;
     target[name] = value;
   }
+}
+
+// Early image-ingestion layers (D7 §4.5). `input` gates + compresses a user's
+// attached images before the agent processes them; `context` sanitizes images
+// already in history before each LLM call. Both are scoped on ctx.model.provider
+// — unlike the provider hooks (B3, scoped on the REQUEST's event.model), these
+// events carry no request model and are session-scoped, so ctx.model (the
+// session's selected model) is the correct, non-B3-violating discriminator: a
+// non-Kimi session is left untouched. These are the EARLY layers; the overlay's
+// gate (payload.ts) remains the fail-closed owner that guarantees wire-safety
+// even when these do not run (compaction, bare-Agent callers). Stored history is
+// never rewritten in place — the context handler returns a fresh message array.
+export function registerKimiImageIngestion(pi: ExtensionAPI, state: KimiRuntimeState): void {
+  pi.on("input", async (event: InputEvent, ctx): Promise<InputEventResult | undefined> => {
+    if (ctx.model?.provider !== PROVIDER_ID) return undefined;
+    const images = event.images;
+    if (images === undefined || images.length === 0) return undefined;
+    const {
+      images: kept,
+      notes,
+      changed,
+    } = await sanitizeInputImages(images, state.config.image.max_edge_px);
+    if (!changed) return undefined;
+    const text =
+      notes.length > 0 ? [event.text, ...notes].filter(Boolean).join("\n\n") : event.text;
+    return { action: "transform", text, images: kept as ImageContent[] };
+  });
+
+  pi.on("context", async (event: ContextEvent, ctx) => {
+    if (ctx.model?.provider !== PROVIDER_ID) return undefined;
+    const { messages, changed } = await sanitizeContextImages(
+      event.messages,
+      state.config.image.max_edge_px,
+    );
+    if (!changed) return undefined;
+    return { messages };
+  });
 }

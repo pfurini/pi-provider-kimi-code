@@ -55,7 +55,11 @@ import {
   resolveKimiModelConfig,
 } from "./src/models.ts";
 import { discoverKimiModelMetadata } from "./src/catalog.ts";
-import { registerKimiProviderHooks, registerNativeKimiOverlay } from "./src/companion.ts";
+import {
+  registerKimiImageIngestion,
+  registerKimiProviderHooks,
+  registerNativeKimiOverlay,
+} from "./src/companion.ts";
 import {
   captureNativeSnapshotAndAssert,
   registerKimiOverrideProvider,
@@ -543,6 +547,9 @@ export function KimiCode(overrides?: KimiCodeConfigPatch): ExtensionFactory {
     // (provider-scoped and idempotent, so they survive mode transitions without
     // re-registration).
     registerKimiProviderHooks(pi, state);
+    // WS-E §4.5: early image gate + compression on the input and context events
+    // (the overlay backstop in payload.ts remains the fail-closed wire owner).
+    registerKimiImageIngestion(pi, state);
 
     registerConfiguredMoonshotTools(pi, state, { updateActiveTools: false });
 

@@ -143,6 +143,7 @@ Project config overrides home config with a deep merge. Missing files or missing
 {
   "protocol": "openai",
   "uploads": { "thresholdBytes": 1048576 },
+  "image": { "max_edge_px": 2000 },
   "tools": {
     "moonshot_search": { "enabled": true, "default_collapsed": true },
     "moonshot_fetch": { "enabled": true, "default_collapsed": true }
