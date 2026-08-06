@@ -268,13 +268,28 @@ describe("ReasoningKeyDialect contract (reasoning-key.ts @ 53c832dfd, R2 item (a
     ]);
   });
 
-  it("runtime dialect constants match the vendored source (drift tripwire)", () => {
+  it("runtime dialect constants are an intentional subset of the vendored source (drift tripwire)", () => {
     // The runtime observe/echo (stream.ts + payload.ts) validates against these
     // re-declared constants because reasoning-key.ts is not strip-safe to import.
-    // If a re-vendor changes the vendored keys or order, this fails until the
-    // runtime copy in src/runtime-state.ts is updated to match.
-    assert.deepEqual([...RUNTIME_KNOWN_REASONING_KEYS], [...mod.KNOWN_REASONING_KEYS]);
+    // Unlike the vendored provenance triple pinned above, the runtime set is
+    // deliberately narrower: it is the intersection of the fork parser's
+    // observable reasoningFields ("reasoning_content"/"reasoning"/"reasoning_text",
+    // openai-completions.ts:488) and this vendored dialect's valid keys.
+    // "reasoning_details" is excluded — the fork parser never surfaces it, so
+    // accepting it in KNOWN_REASONING_KEYS would be unobservable dead state.
+    // "reasoning_text" is excluded too — it is a Pi-ism, not a Kimi wire
+    // dialect key, so accepting it would risk echoing it back to Moonshot.
+    assert.deepEqual([...RUNTIME_KNOWN_REASONING_KEYS], ["reasoning_content", "reasoning"]);
     assert.equal(RUNTIME_DEFAULT_REASONING_KEY, mod.DEFAULT_REASONING_KEY);
+    assert.equal(RUNTIME_KNOWN_REASONING_KEYS[0], mod.KNOWN_REASONING_KEYS[0]);
+    for (const key of RUNTIME_KNOWN_REASONING_KEYS) {
+      assert.ok(
+        mod.KNOWN_REASONING_KEYS.includes(key),
+        `runtime key "${key}" must remain a subset of the vendored provenance triple`,
+      );
+    }
+    // A re-vendor that changes the vendored default/head still fails this
+    // test until the runtime copy in src/runtime-state.ts is reconciled.
   });
 
   it("echoes the default before any observation", () => {

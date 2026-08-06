@@ -16,18 +16,24 @@ import type {
 import type { KimiOAuthExtras } from "./models.ts";
 import type { ToolSchemaCache } from "./tool-schema.ts";
 
-// R2 reasoning-key dialect. Mirrors the vendored reasoning-key.ts constants
-// (src/vendor/kimi-code/kosong/provider/bases/openai/reasoning-key.ts @ pin
-// 7c919f0376): the priority scan order, whose first entry is the default
-// outbound dialect. We cannot import them from the vendored file at runtime —
-// it uses a TypeScript parameter property (`stripSafe: false`) that Node's
-// strip-only loader rejects — so they are re-declared here and pinned to the
-// vendored values by a drift assertion in tests/vendor-drift.test.ts.
-export const KNOWN_REASONING_KEYS = [
-  "reasoning_content",
-  "reasoning_details",
-  "reasoning",
-] as const;
+// R2 reasoning-key dialect. This is the intersection of two sets, not a copy
+// of the full vendored provenance triple (reasoning-key.ts @ pin
+// 7c919f0376): the fork parser's observable `reasoningFields` — the ONLY
+// channel that ever populates a thinking block's `thinkingSignature`
+// (.pi-fork/checkout/packages/ai/src/api/openai-completions.ts:488) —
+// are "reasoning_content" / "reasoning" / "reasoning_text", intersected
+// with the vendored dialect's valid outbound keys. "reasoning_details"
+// (OpenRouter, array-typed) is excluded: the fork parser never surfaces it,
+// so accepting it here would be unobservable dead state. "reasoning_text"
+// is excluded too: it is a Pi-ism, not a Kimi wire dialect key, so accepting
+// it would risk echoing it back to Moonshot outbound (see
+// tests/reasoning-key-echo.test.ts's "does not flip the dialect for a wire
+// key outside the vendored known set"). We cannot import the vendored
+// constants at runtime — reasoning-key.ts uses a TypeScript parameter
+// property (`stripSafe: false`) that Node's strip-only loader rejects — so
+// this narrowed set is re-declared here and pinned as an intentional subset
+// of the vendored provenance triple by tests/vendor-drift.test.ts.
+export const KNOWN_REASONING_KEYS = ["reasoning_content", "reasoning"] as const;
 
 export type ReasoningKey = (typeof KNOWN_REASONING_KEYS)[number];
 
