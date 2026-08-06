@@ -1,100 +1,63 @@
-// Device identification: device-id persistence, Kimi Code-compatible request
-// headers, and the cross-platform device-model string. Pure helpers live near
-// the side-effecting one-shots (file IO) they support.
+// Device identification adapter over the vendored kimi-code identity module
+// (companion follow-up, WS-K). Device-id mint/persist and the custom-header
+// line dialect delegate to `src/vendor/kimi-code/oauth/identity.ts`, so vendor
+// drift detection (npm run check:vendor, tests/vendor-drift.test.ts) protects
+// live behavior. What stays adapter-side and why:
+//   - the sw_vers-free macOS version read (WS-K keeps it here: the vendored
+//     deviceModel() spawns sw_vers, we source the version from the plist);
+//   - the D5 custom-header safety layer (token-name regex + ASCII sanitize)
+//     over the vendored parse, which only splits `Name: Value` lines;
+//   - identity-mode gating (native/minimal/kimi-code-compatible) and lazy
+//     minting, so native/minimal never touch the device-id file.
+// The User-Agent builders (createKimiUserAgent) live at their two production
+// call sites (constants.ts KIMI_CODE_USER_AGENT, identity-modes.ts
+// PI_PROVIDER_USER_AGENT); this file consumes the resulting constants, so it
+// does not import the builder itself (an unused import would be flagged).
 
-import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import os from "node:os";
-import { dirname } from "node:path";
 
+import { KIMI_CODE_USER_AGENT, KIMI_UPSTREAM_VERSION, getKimiCodeHome } from "./constants.ts";
 import {
-  DEVICE_ID_PATH,
-  KIMI_CODE_USER_AGENT,
-  KIMI_UPSTREAM_VERSION,
-  KIMI_PLATFORM,
-} from "./constants.ts";
-
-function createDeviceId(): string {
-  return randomBytes(16).toString("hex");
-}
-
-function ensurePrivateFile(path: string): void {
-  try {
-    chmodSync(path, 0o600);
-  } catch {
-    // Ignore chmod failures on platforms/filesystems that do not support it.
-  }
-}
-
-function readPersistedDeviceId(): string | null {
-  try {
-    if (!existsSync(DEVICE_ID_PATH)) return null;
-    const deviceId = readFileSync(DEVICE_ID_PATH, "utf8").trim();
-    return deviceId || null;
-  } catch {
-    return null;
-  }
-}
-
-function persistDeviceId(deviceId: string): void {
-  try {
-    mkdirSync(dirname(DEVICE_ID_PATH), { recursive: true });
-    writeFileSync(DEVICE_ID_PATH, deviceId, "utf8");
-    ensurePrivateFile(DEVICE_ID_PATH);
-  } catch {
-    // Ignore persistence failures and fall back to the in-memory device id.
-  }
-}
-
-// Normalize Node's lower-case `process.platform` (`linux`, `freebsd`,
-// `sunos`...) to the canonical OS names used by Kimi Code identity headers.
-const SYSTEM_NAME: Record<string, string> = {
-  aix: "AIX",
-  freebsd: "FreeBSD",
-  linux: "Linux",
-  openbsd: "OpenBSD",
-  sunos: "SunOS",
-};
+  KIMI_CODE_PLATFORM,
+  createKimiDeviceId,
+  parseKimiCodeCustomHeaders as parseVendoredCustomHeaders,
+} from "#oauth-identity";
+import { type IdentityMode, type RequestClass, identityDescriptorFor } from "./identity-modes.ts";
 
 export interface DeviceModelInput {
-  platform: NodeJS.Platform;
+  /** os.type() output: "Darwin" | "Windows_NT" | "Linux" | "FreeBSD" | … */
+  osType: string;
   release: string;
+  /** os.arch() output: "x64" | "arm64" | … */
   arch: string;
-  /** macOS productVersion (e.g. "15.2"). Required only on darwin. */
+  /** macOS productVersion (e.g. "15.2"), sourced from the plist. Used only on Darwin. */
   macVersion?: string;
 }
 
-// Pure function exposed for tests. Mirrors upstream Kimi Code identity
-// formatting in `packages/oauth/src/identity.ts`.
+function joinDeviceModelSegments(segments: Array<string | undefined>): string {
+  return segments.filter((segment): segment is string => Boolean(segment)).join(" ");
+}
+
+// Pure function exposed for tests. Mirrors the vendored kimi-code deviceModel()
+// (oauth/identity.ts): keys on os.type() output (Darwin / Windows_NT / else),
+// takes os.arch()-style arch tokens (x64/arm64), and reports the full Windows
+// kernel release. The one intentional divergence from the vendored path is the
+// macOS version source — the vendored deviceModel() spawns `sw_vers`, while WS-K
+// keeps this adapter sw_vers-free and feeds macVersion from the plist
+// (parseMacProductVersion). Empty-segment handling (join of non-empty parts) is
+// an adapter nicety: real os.* inputs are never empty, so the wire output is
+// byte-identical to upstream for every live value.
 export function computeDeviceModel(input: DeviceModelInput): string {
-  const { platform, release, arch, macVersion } = input;
-  if (platform === "darwin") {
-    const version = macVersion || release;
-    if (version && arch) return `macOS ${version} ${arch}`;
-    if (version) return `macOS ${version}`;
-    return `macOS ${arch}`.trim();
+  const { osType, release, arch, macVersion } = input;
+  if (osType === "Darwin") {
+    return joinDeviceModelSegments(["macOS", macVersion || release, arch]);
   }
-  if (platform === "win32") {
-    // Only show the major release (e.g. "Windows 10", "Windows 11") to match
-    // the upstream behavior. Windows 11 still reports kernel version
-    // "10.0.xxxxx"; treat build ≥ 22000 as Windows 11.
-    const parts = release.split(".");
-    let label = parts[0];
-    if (label === "10" && parts.length >= 3) {
-      const build = parseInt(parts[2], 10);
-      if (!isNaN(build) && build >= 22000) {
-        label = "11";
-      }
-    }
-    if (label && arch) return `Windows ${label} ${arch}`;
-    if (label) return `Windows ${label}`;
-    return `Windows ${arch}`.trim();
+  if (osType === "Windows_NT") {
+    return joinDeviceModelSegments(["Windows", release, arch]);
   }
-  const system = SYSTEM_NAME[platform] ?? platform;
-  if (release && arch) return `${system} ${release} ${arch}`;
-  if (release) return `${system} ${release}`;
-  return `${system} ${arch}`.trim();
+  return joinDeviceModelSegments([osType, release, arch]);
 }
 
 // Where macOS keeps its product version. Upstream Kimi Code reads it through
@@ -115,9 +78,9 @@ let DEVICE_MODEL: string | undefined;
 
 function setDeviceModel(macVersion: string | undefined): string {
   DEVICE_MODEL ??= computeDeviceModel({
-    platform: process.platform,
+    osType: os.type(),
     release: os.release(),
-    arch: os.machine() || process.arch,
+    arch: os.arch(),
     macVersion,
   });
   return DEVICE_MODEL;
@@ -137,7 +100,7 @@ async function loadMacDeviceModel(): Promise<void> {
  * exercise the async path without racing the fallback below.
  */
 export const deviceModelReady: Promise<void> = (() => {
-  if (process.platform !== "darwin") {
+  if (os.type() !== "Darwin") {
     // Nothing to read: every other platform derives the model from os.release().
     setDeviceModel(undefined);
     return Promise.resolve();
@@ -176,36 +139,32 @@ export function asciiHeaderValue(value: string, fallback = "unknown"): string {
   return sanitized || fallback;
 }
 
-let DEVICE_ID: string | null = null;
+let DEVICE_ID: string | undefined;
 
+// Device id mint/persist delegates to the vendored createKimiDeviceId
+// (oauth/identity.ts), which read-or-mints under homeDir with randomUUID(),
+// mkdirSync mode 0o700 and writeFileSync mode 0o600 — the exact D5 guarantees,
+// now sourced from upstream so a regression there is caught by vendor drift.
+// The home is resolved lazily (getKimiCodeHome) rather than a module-load-frozen
+// path, and DEVICE_ID memoizes the result for the process.
 function getStableDeviceId(): string {
-  if (DEVICE_ID) {
-    return DEVICE_ID;
-  }
-
-  const persisted = readPersistedDeviceId();
-  if (persisted) {
-    DEVICE_ID = persisted;
-    return DEVICE_ID;
-  }
-
-  DEVICE_ID = createDeviceId();
-  persistDeviceId(DEVICE_ID);
-  return DEVICE_ID;
+  return (DEVICE_ID ??= createKimiDeviceId(getKimiCodeHome()));
 }
 
+// Custom headers (KIMI_CODE_CUSTOM_HEADERS). The vendored parse only splits
+// `Name: Value` lines (trim, skip empty names); it does NOT validate header-name
+// tokens or ASCII-sanitize values. The adapter delegates the line dialect to the
+// vendored parse, then re-applies the D5 safety layer: the RFC token-name regex
+// drops malformed names (e.g. "Bad Header") and asciiHeaderValue strips non-ASCII
+// values, so `new Headers(...)` never throws. Intentional divergence from the
+// vendored parse (see docs/upstream-interfaces.md).
 export function parseKimiCodeCustomHeaders(
   env: NodeJS.ProcessEnv = process.env,
 ): Record<string, string> {
-  const raw = env.KIMI_CODE_CUSTOM_HEADERS?.trim();
-  if (!raw) return {};
   const headers: Record<string, string> = {};
-  for (const line of raw.split("\n")) {
-    const colon = line.indexOf(":");
-    if (colon < 0) continue;
-    const name = line.slice(0, colon).trim();
+  for (const [name, value] of Object.entries(parseVendoredCustomHeaders(env))) {
     if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name)) continue;
-    headers[name] = asciiHeaderValue(line.slice(colon + 1));
+    headers[name] = asciiHeaderValue(value);
   }
   return headers;
 }
@@ -213,7 +172,7 @@ export function parseKimiCodeCustomHeaders(
 export function getCommonHeaders(): Record<string, string> {
   const headers = {
     "User-Agent": KIMI_CODE_USER_AGENT,
-    "X-Msh-Platform": KIMI_PLATFORM,
+    "X-Msh-Platform": KIMI_CODE_PLATFORM,
     "X-Msh-Version": KIMI_UPSTREAM_VERSION,
     "X-Msh-Device-Name": os.hostname(),
     "X-Msh-Device-Model": getDeviceModel(),
@@ -239,13 +198,47 @@ function isReservedProviderHeader(name: string): boolean {
   return RESERVED_PROVIDER_HEADERS.has(normalized) || normalized.startsWith("x-msh-");
 }
 
-export function getKimiProviderHeaders(
-  env: NodeJS.ProcessEnv = process.env,
-): Record<string, string> {
-  const customHeaders = Object.fromEntries(
+// Custom headers (KIMI_CODE_CUSTOM_HEADERS) reserved-filtered — applied at the
+// lowest precedence in EVERY identity mode (D5), so they can never override
+// auth, content-negotiation, or any X-Msh-* header.
+function customProviderHeaders(env: NodeJS.ProcessEnv): Record<string, string> {
+  return Object.fromEntries(
     Object.entries(parseKimiCodeCustomHeaders(env)).filter(
       ([name]) => !isReservedProviderHeader(name),
     ),
   );
-  return { ...customHeaders, ...getCommonHeaders() };
+}
+
+export function getKimiProviderHeaders(
+  env: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  return { ...customProviderHeaders(env), ...getCommonHeaders() };
+}
+
+// D5 identity resolver: the single place that decides which identity headers a
+// request carries, driven by the src/identity-modes.ts truth table. Both the
+// before_provider_headers hook and the stream overlay's mergeKimiRequestHeaders
+// call it for the chat class; the five non-chat request classes each call it
+// with their own class. Only kimi-code-compatible emits the X-Msh-* set and
+// reads/creates ~/.kimi-code/device_id (via getCommonHeaders → getStableDeviceId);
+// native/minimal never touch the device-id file. Custom headers apply in all
+// modes at lowest precedence. X-Msh-Tool-Call-Id is NOT identity — the datasource
+// tools add it on top of this resolver's output regardless of mode.
+export function resolveKimiIdentityHeaders(
+  mode: IdentityMode,
+  requestClass: RequestClass,
+  env: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  const descriptor = identityDescriptorFor(mode, requestClass);
+  if (descriptor.mshIdentity) {
+    // kimi-code-compatible: full upstream identity (UA + six X-Msh-* + lazy
+    // device id) over custom headers.
+    return getKimiProviderHeaders(env);
+  }
+  const custom = customProviderHeaders(env);
+  const identity: Record<string, string> = {};
+  if (descriptor.userAgent !== null) {
+    identity["User-Agent"] = asciiHeaderValue(descriptor.userAgent);
+  }
+  return { ...custom, ...identity };
 }

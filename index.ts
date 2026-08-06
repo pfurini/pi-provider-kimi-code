@@ -10,26 +10,34 @@
  *
  * Source layout:
  *   src/constants.ts  — module-level consts + env-driven configuration
- *   src/device.ts     — device id + kimi-cli-compatible request headers
- *   src/oauth.ts      — device flow, token refresh, kimi-cli reuse,
- *                       login/refresh handlers, stream-level auth refresh
- *   src/models.ts     — /v1/models discovery + extras-merging helpers
- *   src/payload.ts    — payload pipeline + file upload + transforms
+ *   src/runtime-state.ts — KimiRuntimeState: the per-factory state (WS-F)
+ *   src/device.ts     — device id + the mode-gated identity resolver
+ *   src/identity-modes.ts — D5 identity truth table (mode × request class)
+ *   src/auth.ts       — purpose-based resolution + forced 401 refresh +
+ *                       response-error classification via Pi's ModelRegistry
+ *   src/kimi-cli-credentials.ts — read-only upstream Kimi Code CLI credential
+ *                       parsing (future import command)
+ *   src/catalog.ts    — store-backed refreshModels catalog refresh (WS-C,
+ *                       plan PR 8): GET {base}/v1/models via Pi's
+ *                       models.refresh() contract
+ *   src/models.ts     — model building + snapshot/override-merge helpers
+ *   src/payload.ts    — normalizeKimiPayload + file upload + transforms
+ *   src/companion.ts  — native overlay registration + the provider hooks
+ *   src/provider-override.ts — kimi-override registration + snapshot/assert
  *   src/project-trust.ts — project config approval compatibility helpers
- *   src/stream.ts     — empty-response filter + streamSimpleKimi orchestrator
+ *   src/stream.ts     — empty-response filter + createKimiStreamSimple(state)
  */
 
 import {
   type ExtensionAPI,
   type ExtensionCommandContext,
   type ExtensionFactory,
+  piForkCapabilities,
 } from "@earendil-works/pi-coding-agent";
 import { Input, SettingsList, type SettingItem, truncateToWidth } from "@earendil-works/pi-tui";
 import os from "node:os";
 
-// pi-ai <=0.79 has no "./compat"
-const piAiCompatModule = "@earendil-works/pi-ai/compat";
-
+import { resolveKimiAuth } from "./src/auth.ts";
 import {
   type KimiCodeConfig,
   type KimiCodeConfigPatch,
@@ -41,79 +49,105 @@ import {
   saveProjectKimiCodeConfig,
   type KimiToolName,
 } from "./src/config.ts";
+import { PROVIDER_ID, PROVIDER_VERSION } from "./src/constants.ts";
 import {
-  KIMI_GLOBAL_FALLBACK_SOURCE_ID,
-  PROVIDER_ID,
-  PROVIDER_VERSION,
-  getBaseUrl,
-  getKimiApiType,
-} from "./src/constants.ts";
-import {
-  type KimiOAuthCredentials,
-  type KimiOAuthExtras,
-  buildKimiModelFromConfig,
-  applyKimiOAuthExtrasToModel,
-  KIMI_CODING_HIGHSPEED_MODEL_ID,
   KIMI_CODING_MODEL_ID,
-  KIMI_K3_MODEL_ID,
-  KIMI_MODEL_CATALOG_VERSION,
-  discoverKimiModelMetadata,
   getKimiModelMetadata,
-  hasKimiModelMetadata,
   resolveKimiModelConfig,
 } from "./src/models.ts";
 import {
-  getKimiApiKey,
-  loginKimiCode,
-  refreshKimiAuthToken,
-  refreshKimiCodeToken,
-} from "./src/oauth.ts";
+  registerKimiImageIngestion,
+  registerKimiProviderHooks,
+  registerNativeKimiOverlay,
+} from "./src/companion.ts";
+import { registerKimiPromptAddenda } from "./src/prompt-addenda.ts";
+import {
+  captureNativeSnapshotAndAssert,
+  registerKimiOverrideProvider,
+} from "./src/provider-override.ts";
+import { DEFAULT_REASONING_KEY, type KimiRuntimeState } from "./src/runtime-state.ts";
+import { assertKimiForkCapabilities } from "./src/fork-capabilities.ts";
 import { isKimiProjectConfigApproved } from "./src/project-trust.ts";
 import {
   type KimiConfigScope,
   buildSettingsTheme,
+  describeCatalogSource,
+  formatActiveAddenda,
   formatByteSize,
+  formatIdentityMode,
+  formatProviderMode,
   formatScopeDescription,
   parseByteSizeInput,
 } from "./src/settings-ui.ts";
-import { setStoreResolvedKimiConfig, streamSimpleKimi } from "./src/stream.ts";
-import { fetchKimiUsageSnapshot, getKimiUsageToken } from "./src/usage.ts";
+import { createToolSchemaCache } from "./src/tool-schema.ts";
+import { fetchKimiUsageSnapshot } from "./src/usage.ts";
 import { buildMoonshotFetchTool, buildMoonshotSearchTool } from "./src/tools/moonshot.ts";
-import { buildKimiDatasourceTool } from "./src/tools/datasource.ts";
-interface KimiRuntimeState {
-  cwd: string;
-  config: KimiCodeConfig;
-  fallbackSourceId: string;
-  modelExtras: KimiOAuthExtras;
-  projectTrusted: boolean;
-  overrides?: KimiCodeConfigPatch;
+
+function buildKimiTool(toolName: KimiToolName, state: KimiRuntimeState) {
+  const opts = {
+    defaultCollapsed: state.config.tools[toolName].default_collapsed,
+    registry: state.modelRegistry,
+    identityHeaders: state.config.provider.identityHeaders,
+  };
+  if (toolName === "moonshot_search") {
+    return buildMoonshotSearchTool({ ...opts, service: state.config.services.search });
+  }
+  if (toolName === "moonshot_fetch") {
+    return buildMoonshotFetchTool({ ...opts, service: state.config.services.fetch });
+  }
+  return undefined;
 }
 
-function buildKimiTool(toolName: KimiToolName, config: KimiCodeConfig) {
-  const opts = { defaultCollapsed: config.tools[toolName].default_collapsed };
-  if (toolName === "moonshot_search") return buildMoonshotSearchTool(opts);
-  if (toolName === "moonshot_fetch") return buildMoonshotFetchTool(opts);
-  if (toolName === "kimi_datasource") return buildKimiDatasourceTool(opts);
-  return undefined;
+// WS-G item 3 (plan PR 7): before claiming a Kimi tool's name, check whether
+// another source already provides it. A name we ourselves registered on an
+// earlier pass of THIS factory (tracked in state.registeredKimiToolNames, not
+// re-derived from pi.getAllTools()'s sourceInfo) is never a collision — only
+// a name some OTHER source owns is. On a genuine collision: warn once per
+// name (per-factory dedupe, WS-F) and skip both registration and activation,
+// so the tool stays off rather than silently shadowing (or being shadowed
+// by) the foreign one.
+function hasForeignToolNameCollision(
+  pi: ExtensionAPI,
+  state: KimiRuntimeState,
+  toolName: KimiToolName,
+): boolean {
+  if (state.registeredKimiToolNames?.has(toolName)) return false;
+  const collides = pi.getAllTools().some((tool) => tool.name === toolName);
+  if (!collides) return false;
+
+  state.warnedDuplicateToolNames ??= new Set();
+  if (!state.warnedDuplicateToolNames.has(toolName)) {
+    state.warnedDuplicateToolNames.add(toolName);
+    console.warn(
+      `[kimi-coding] "${toolName}" is already provided by another tool source; ` +
+        "skipping registration and leaving it inactive to avoid shadowing it.",
+    );
+  }
+  return true;
 }
 
 function registerConfiguredMoonshotTools(
   pi: ExtensionAPI,
-  config: KimiCodeConfig,
+  state: KimiRuntimeState,
   options: { updateActiveTools: boolean },
 ): void {
+  const config = state.config;
+  const claimedByUs = new Set<KimiToolName>();
   for (const toolName of KIMI_TOOL_NAMES) {
-    if (config.tools[toolName].enabled) {
-      const tool = buildKimiTool(toolName, config);
-      if (tool) pi.registerTool(tool);
-    }
+    if (!config.tools[toolName].enabled) continue;
+    if (hasForeignToolNameCollision(pi, state, toolName)) continue;
+    const tool = buildKimiTool(toolName, state);
+    if (!tool) continue;
+    pi.registerTool(tool);
+    (state.registeredKimiToolNames ??= new Set()).add(toolName);
+    claimedByUs.add(toolName);
   }
 
   if (!options.updateActiveTools) return;
 
   const activeTools = new Set(pi.getActiveTools());
   for (const toolName of KIMI_TOOL_NAMES) {
-    if (config.tools[toolName].enabled) {
+    if (config.tools[toolName].enabled && claimedByUs.has(toolName)) {
       activeTools.add(toolName);
     } else {
       activeTools.delete(toolName);
@@ -134,14 +168,12 @@ function reloadEffectiveKimiRuntimeConfig(
   state.cwd = cwd;
   state.config = config;
   state.projectTrusted = projectTrusted;
-  setStoreResolvedKimiConfig({
-    model: resolveKimiModelConfig(
-      config.model,
-      getKimiModelMetadata(state.modelExtras, KIMI_CODING_MODEL_ID),
-    ),
-    protocol: config.protocol,
-    uploads: config.uploads,
-  });
+  // The stream closure reads state.resolvedModel live (WS-F), so recompute it
+  // here on every reload instead of pushing it into a module-global store.
+  state.resolvedModel = resolveKimiModelConfig(
+    config.model,
+    getKimiModelMetadata(state.modelExtras, KIMI_CODING_MODEL_ID),
+  );
   return config;
 }
 
@@ -152,32 +184,8 @@ function applyEffectiveKimiRuntimeConfig(
   options: { updateActiveTools: boolean; projectTrusted: boolean },
 ): KimiCodeConfig {
   const config = reloadEffectiveKimiRuntimeConfig(state, cwd, options.projectTrusted);
-  registerConfiguredMoonshotTools(pi, config, options);
+  registerConfiguredMoonshotTools(pi, state, options);
   return config;
-}
-
-async function refreshModelExtras(
-  state: KimiRuntimeState,
-  token = getKimiUsageToken(),
-): Promise<boolean> {
-  if (!token) return false;
-  const extras = await discoverKimiModelMetadata(token, state.config.protocol, {
-    refreshAccessToken: refreshKimiAuthToken,
-  });
-  if (Object.keys(extras).length === 0) return false;
-  Object.assign(state.modelExtras, extras);
-  return true;
-}
-
-// Discovery can lose a race with a concurrent OAuth refresh: the token it
-// started with may already be dead by the time the request goes out. Retry
-// once, but only when the stored token actually changed underneath us.
-async function discoverModelExtras(state: KimiRuntimeState): Promise<boolean> {
-  const token = getKimiUsageToken();
-  if (await refreshModelExtras(state, token)) return true;
-  const refreshedToken = getKimiUsageToken();
-  if (!refreshedToken || refreshedToken === token) return false;
-  return refreshModelExtras(state, refreshedToken);
 }
 
 async function openSettingsMenu(
@@ -185,20 +193,35 @@ async function openSettingsMenu(
   ctx: ExtensionCommandContext,
   state: KimiRuntimeState,
 ): Promise<void> {
-  const modelDiscoveryToken = getKimiUsageToken();
-  const [usageSnapshot, initialModelsRefreshed] = await Promise.all([
-    fetchKimiUsageSnapshot(),
-    refreshModelExtras(state),
+  // Command handlers always receive a live ctx.modelRegistry, independent of
+  // whether session_start has fired yet on this state — keep it current here
+  // too rather than trusting only the session_start assignment (plan PR 3).
+  state.modelRegistry = ctx.modelRegistry;
+  // Resolved once here (rather than via getKimiUsageToken) so the
+  // human-readable auth-source label (WS-D item 2, AuthResult.source) is
+  // available to display alongside the usage summary below.
+  const resolvedAuth = await resolveKimiAuth(state.modelRegistry, "usage");
+  const usageToken = resolvedAuth?.token ?? null;
+  // WS-C (plan PR 8): "/kimi-settings may force refresh" — force:true bypasses
+  // the freshness TTL/etag conditional (src/catalog.ts). Only when this
+  // factory owns a provider (KimiCode): KimiTools() must never
+  // register/unregister or refresh a provider it does not own (WS-G item 5).
+  // Pi's own refresh() updates the live model list and catalogSource in
+  // place (via context.publish/return) — no manual re-register needed.
+  const [usageSnapshot] = await Promise.all([
+    fetchKimiUsageSnapshot({
+      token: usageToken ?? undefined,
+      registry: state.modelRegistry,
+      identityHeaders: state.config.provider.identityHeaders,
+    }),
+    state.registersProvider && state.modelRegistry
+      ? state.modelRegistry.refresh({ providers: [PROVIDER_ID], allowNetwork: true, force: true })
+      : Promise.resolve(),
   ]);
-  let modelsRefreshed = initialModelsRefreshed;
-  const refreshedToken = getKimiUsageToken();
-  if (!modelsRefreshed && refreshedToken && refreshedToken !== modelDiscoveryToken) {
-    modelsRefreshed = await refreshModelExtras(state);
-  }
-  if (modelsRefreshed) await registerKimiProvider(pi, state);
   const usage = usageSnapshot.summary;
+  const authSource = resolvedAuth?.source;
 
-  const projectTrusted = await isKimiProjectConfigApproved(ctx, ctx.cwd);
+  const projectTrusted = isKimiProjectConfigApproved(ctx);
   const homeDraft = loadHomeKimiCodeConfig(os.homedir());
   const drafts: Record<KimiConfigScope, KimiCodeConfig> = {
     project: projectTrusted ? loadProjectKimiCodeConfig(ctx.cwd) : homeDraft,
@@ -229,7 +252,6 @@ async function openSettingsMenu(
       for (const toolName of KIMI_TOOL_NAMES) {
         list.updateValue(toolName, formatToolMenuValue(toolName));
       }
-      list.updateValue("protocol", drafts[scope].protocol);
       list.updateValue("uploadThreshold", formatByteSize(drafts[scope].uploads.thresholdBytes));
     };
 
@@ -254,12 +276,6 @@ async function openSettingsMenu(
       if (id === "scope") {
         scope = newValue as KimiConfigScope;
         refreshDisplays();
-        return;
-      }
-      if (id === "protocol") {
-        drafts[scope].protocol = newValue as KimiCodeConfig["protocol"];
-        list.updateValue(id, newValue);
-        save();
         return;
       }
       if (id === "uploadThreshold") {
@@ -330,13 +346,6 @@ async function openSettingsMenu(
       });
     }
     items.push({
-      id: "protocol",
-      label: "Protocol",
-      description: "API protocol for Kimi requests",
-      currentValue: drafts[scope].protocol,
-      values: ["openai", "anthropic"],
-    });
-    items.push({
       id: "uploadThreshold",
       label: "Upload threshold",
       description: "Max size for inline file uploads",
@@ -367,14 +376,43 @@ async function openSettingsMenu(
       onChange,
       render(width: number) {
         const usageLines = usage.split("\n").map((line) => truncateToWidth(`  ${line}`, width));
+        // WS-D item 2: display the resolved AuthResult.source as the
+        // auth-source label (e.g. "OAuth", "KIMI_API_KEY").
+        const authSourceLines = authSource
+          ? [truncateToWidth(theme.fg("dim", `  Auth source: ${authSource}`), width)]
+          : [];
+        // WS-L (plan PR 6): see formatActiveAddenda's doc (R5) for why this
+        // renders identically under KimiTools().
+        const addendaLines = formatActiveAddenda(state.config)
+          .split("\n")
+          .map((line) => truncateToWidth(`  ${line}`, width));
+        // WS-G item 4 (plan PR 7) / WS-C (plan PR 8): mode/identity/catalog
+        // source, computed from state alone (R5 precedent) — renders
+        // identically under KimiTools(), which never registers a provider.
+        const catalogSource = describeCatalogSource({
+          mode: state.config.provider.mode,
+          catalogSource: state.catalogSource,
+        });
+        const providerLines = [
+          `  Mode: ${formatProviderMode(state.config)}`,
+          `  Identity: ${formatIdentityMode(state.config)}`,
+          `  Catalog: ${catalogSource}`,
+        ].map((line) => truncateToWidth(theme.fg("dim", line), width));
         return [
           truncateToWidth(
             theme.fg("accent", theme.bold(`Kimi settings (provider v${PROVIDER_VERSION})`)),
             width,
           ),
           "",
+          truncateToWidth(theme.fg("accent", theme.bold("Provider")), width),
+          ...providerLines,
+          "",
           truncateToWidth(theme.fg("accent", theme.bold("Kimi usage")), width),
           ...usageLines,
+          ...authSourceLines,
+          "",
+          truncateToWidth(theme.fg("accent", theme.bold("Active prompt addendum")), width),
+          ...addendaLines,
           "",
           ...list.render(width),
         ];
@@ -404,198 +442,37 @@ function saveScopeKimiCodeConfig(
   }
 }
 
-function filterAvailableKimiModels<T extends { id: string }>(
-  models: T[],
-  extras: KimiOAuthExtras,
-): T[] {
-  const available =
-    extras.modelCatalogVersion === KIMI_MODEL_CATALOG_VERSION && extras.modelCatalog
-      ? new Set(Object.keys(extras.modelCatalog))
-      : null;
-  return models.filter((model) => !available || available.has(model.id));
-}
-
-function catalogModelIds(extras: KimiOAuthExtras): string[] {
-  if (extras.modelCatalogVersion === KIMI_MODEL_CATALOG_VERSION && extras.modelCatalog) {
-    return Object.keys(extras.modelCatalog);
-  }
-  return [KIMI_CODING_MODEL_ID, KIMI_CODING_HIGHSPEED_MODEL_ID, KIMI_K3_MODEL_ID];
-}
-
-function buildKimiCatalogModels(state: KimiRuntimeState) {
-  return catalogModelIds(state.modelExtras).map((modelId) =>
-    applyKimiOAuthExtrasToModel(
-      buildKimiModelFromConfig(state.config.model, modelId),
-      getKimiModelMetadata(state.modelExtras, modelId),
-      state.config.model.reasoningMap,
-    ),
-  );
-}
-
-// Node reports a missing subpath export (pi-ai <=0.79) and a missing package
-// with these codes. All mean "this pi-ai has no compat layer", which is an
-// expected configuration rather than a failure worth reporting: the fallback
-// simply does not exist there.
+// Mode dispatch (D3 — never inferred from `protocol`): kimi-override clones the
+// cached native snapshot onto the openai-completions transport; native installs
+// the minimal companion overlay. The two registration bodies live in
+// src/provider-override.ts and src/companion.ts respectively.
 //
-// MODULE_NOT_FOUND (the CJS code, without the ERR_ prefix) covers pi's jiti
-// extension loader on old pi versions: it aliases the bare "@earendil-works/pi-ai"
-// specifier straight to dist/index.js, so the "/compat" subpath degrades into
-// the bogus file path "dist/index.js/compat" and fails legacy CJS resolution
-// instead of exports-map resolution.
-const MODULE_UNAVAILABLE_CODES = new Set([
-  "ERR_MODULE_NOT_FOUND",
-  "ERR_PACKAGE_PATH_NOT_EXPORTED",
-  "MODULE_NOT_FOUND",
-]);
-
-// Every api id this extension can hand out, not only the one for the currently
-// configured protocol: sessions persist the api id that was current when the
-// model was resolved, so a session created before a protocol switch still
-// carries the other id and would keep crashing. streamSimpleKimi routes on the
-// model's wireProtocol / the resolved runtime config and never on model.api, so
-// both ids dispatch identically.
-const KIMI_FALLBACK_APIS = [getKimiApiType("openai"), getKimiApiType("anthropic")];
-
-type PiAiApiRegistry = {
-  registerApiProvider: (
-    provider: {
-      api: string;
-      stream: typeof streamSimpleKimi;
-      streamSimple: typeof streamSimpleKimi;
-    },
-    sourceId: string,
-  ) => void;
-  unregisterApiProviders: (sourceId: string) => void;
-  getApiProvider: (api: string) => unknown;
-};
-
-async function loadPiAiApiRegistry(action: string): Promise<PiAiApiRegistry | null> {
-  try {
-    return (await import(piAiCompatModule)) as PiAiApiRegistry;
-  } catch (error: unknown) {
-    const code = (error as { code?: unknown } | undefined)?.code;
-    if (typeof code === "string" && MODULE_UNAVAILABLE_CODES.has(code)) return null;
-    console.error(
-      `[pi-provider-kimi-code] failed to ${action} the global api fallback:`,
-      error instanceof Error ? error.message : error,
-    );
-    return null;
+// Every registration unregisters first (I3). Pi's registerProvider merges
+// defined fields over the previous registration and preserves omitted ones, so
+// registering the minimal native overlay after an override would retain stale
+// `models`/`baseUrl`/`refreshModels`. unregister-then-register guarantees a
+// clean slate on every mode transition (override→native, native→override,
+// project-trust flip, cwd/session change — all route through here after the
+// reload refreshes state.config.provider.mode). unregisterProvider is a safe
+// no-op when nothing is registered, so the first registration is fine.
+//
+// Exported for tests/mode-transition.test.ts (the transition mechanism).
+export async function registerKimiProvider(
+  pi: ExtensionAPI,
+  state: KimiRuntimeState,
+): Promise<void> {
+  if (state.config.provider.mode === "kimi-override") {
+    // Snapshot check hoisted ABOVE the unregister: before the first
+    // session_start caches a native snapshot there is nothing to clone, so keep
+    // the current registration rather than tearing it down and installing
+    // nothing (registerKimiOverrideProvider would no-op).
+    if (!state.nativeSnapshot) return;
+    pi.unregisterProvider(PROVIDER_ID);
+    registerKimiOverrideProvider(pi, state);
+    return;
   }
-}
-
-let nextFallbackSourceId = 0;
-const liveFallbackSources = new Set<string>();
-
-function createKimiGlobalFallbackSourceId(): string {
-  nextFallbackSourceId += 1;
-  return `${KIMI_GLOBAL_FALLBACK_SOURCE_ID}:${nextFallbackSourceId}`;
-}
-
-async function registerKimiGlobalApiFallback(sourceId: string): Promise<void> {
-  if (!liveFallbackSources.has(sourceId)) return;
-  const registry = await loadPiAiApiRegistry("register");
-  if (!registry) return;
-  for (const api of KIMI_FALLBACK_APIS) {
-    // Never displace an entry someone else owns: this is a shared,
-    // process-wide table and the fallback only exists to fill a hole, not to
-    // win a conflict. pi-ai installs its own builtins under the same rule.
-    if (registry.getApiProvider(api)) continue;
-    registry.registerApiProvider(
-      { api, stream: streamSimpleKimi, streamSimple: streamSimpleKimi },
-      sourceId,
-    );
-  }
-}
-
-// The registry outlives each session. Remove only the entries owned by the
-// retiring runtime, then hand any holes to another live runtime.
-async function unregisterKimiGlobalApiFallback(sourceId: string): Promise<void> {
-  if (!liveFallbackSources.delete(sourceId)) return;
-  const registry = await loadPiAiApiRegistry("unregister");
-  if (!registry) return;
-  registry.unregisterApiProviders(sourceId);
-  const successor = liveFallbackSources.values().next().value;
-  if (successor) await registerKimiGlobalApiFallback(successor);
-}
-
-async function registerKimiProvider(pi: ExtensionAPI, state: KimiRuntimeState): Promise<void> {
-  await registerKimiGlobalApiFallback(state.fallbackSourceId);
-  pi.registerProvider(PROVIDER_ID, {
-    baseUrl: getBaseUrl(state.config.protocol),
-    apiKey: "$KIMI_API_KEY",
-    api: getKimiApiType(state.config.protocol),
-    streamSimple: streamSimpleKimi,
-
-    models: filterAvailableKimiModels(buildKimiCatalogModels(state), state.modelExtras),
-
-    oauth: {
-      name: "Kimi Code (OAuth)",
-      login: async (callbacks) => {
-        const credentials = await loginKimiCode(callbacks);
-        return credentials;
-      },
-      refreshToken: async (credentials) => {
-        const refreshed = await refreshKimiCodeToken(credentials);
-        return refreshed;
-      },
-      getApiKey: getKimiApiKey,
-      // Reflect server-side model identity on the registered model after login
-      // / refresh. We never rewrite the model id (pi-side `/model` selections
-      // and persisted sessions reference it); only the human-facing name, the
-      // context window, and an out-of-band `wireModelId` carried into the
-      // request payload by streamSimpleKimi.
-      modifyModels: (models, cred) => {
-        const extras = cred as KimiOAuthCredentials;
-        // Retain previously discovered extras when this credential carries
-        // none (legacy format or failed discovery): applying empty metadata
-        // would strip thinking levels the startup discovery already found.
-        if (hasKimiModelMetadata(extras)) state.modelExtras = extras;
-        reloadEffectiveKimiRuntimeConfig(state, state.cwd, state.projectTrusted);
-        const available =
-          extras.modelCatalogVersion === KIMI_MODEL_CATALOG_VERSION && extras.modelCatalog
-            ? new Set(Object.keys(extras.modelCatalog))
-            : null;
-        if (!available) {
-          return [
-            ...models.filter((model) => model.provider !== PROVIDER_ID),
-            ...models
-              .filter((model) => model.provider === PROVIDER_ID)
-              .map((model) => {
-                const metadata = getKimiModelMetadata(extras, model.id);
-                if (!hasKimiModelMetadata(metadata)) return model;
-                return applyKimiOAuthExtrasToModel(
-                  model,
-                  metadata,
-                  state.config.model.reasoningMap,
-                );
-              }),
-          ];
-        }
-        const catalogModels = catalogModelIds(extras).map((modelId) => {
-          const existing = models.find(
-            (model) => model.provider === PROVIDER_ID && model.id === modelId,
-          );
-          return applyKimiOAuthExtrasToModel(
-            existing ?? {
-              ...buildKimiModelFromConfig(state.config.model, modelId),
-              api: getKimiApiType(state.config.protocol),
-              provider: PROVIDER_ID,
-              baseUrl: getBaseUrl(state.config.protocol),
-            },
-            getKimiModelMetadata(extras, modelId),
-            state.config.model.reasoningMap,
-          );
-        });
-        let insertedCatalog = false;
-        return models.flatMap((model) => {
-          if (model.provider !== PROVIDER_ID) return [model];
-          if (insertedCatalog) return [];
-          insertedCatalog = true;
-          return catalogModels;
-        });
-      },
-    },
-  });
+  pi.unregisterProvider(PROVIDER_ID);
+  registerNativeKimiOverlay(pi, state);
 }
 
 // What pi throws from any `pi` method once the extension runtime behind it has
@@ -604,6 +481,9 @@ async function registerKimiProvider(pi: ExtensionAPI, state: KimiRuntimeState): 
 // worst case is that a reload race gets logged instead of ignored.
 const STALE_EXTENSION_RUNTIME_PREFIX = "This extension ctx is stale";
 
+// Deliberately not factory-owned (WS-F): this is a test-observability handle for
+// the deferred discovery started by the most recent load, never read on a
+// request path, so it carries no request behavior between factories.
 let pendingModelDiscovery: Promise<void> = Promise.resolve();
 
 /**
@@ -618,32 +498,68 @@ export function kimiModelDiscoverySettled(): Promise<void> {
 // pi's extension loader awaits this factory before it builds the session, and
 // the TUI only draws its first frame after that returns, so a network round
 // trip here is a stall the user sees on every launch and every /reload. The
-// stored OAuth credential already carries the last known catalog (pi replays it
-// through oauth.modifyModels), so register what the config describes right away
-// and fold the fresh metadata in when it lands.
-function startModelDiscovery(pi: ExtensionAPI, state: KimiRuntimeState): void {
-  pendingModelDiscovery = discoverModelExtras(state)
-    .then((discovered) => {
-      if (!discovered) return;
-      reloadEffectiveKimiRuntimeConfig(state, state.cwd, state.projectTrusted);
-      return registerKimiProvider(pi, state);
-    })
+// registration above (registerKimiProvider) already restored the last known
+// catalog offline (registerProvider auto-fires allowNetwork:false — model-
+// runtime.ts), so this kicks the online refresh in the background and folds
+// the fresh catalog in via createKimiRefreshModels's own publish/return
+// (src/catalog.ts) when it lands — no manual re-register needed (WS-C, plan
+// PR 8; the CATALOG_FRESHNESS_TTL_MS gate there, not a metadata-presence
+// check here, is what stops a session that just refreshed from re-fetching).
+function startModelRefresh(state: KimiRuntimeState): void {
+  pendingModelDiscovery = (
+    state.modelRegistry?.refresh({ providers: [PROVIDER_ID], allowNetwork: true }) ??
+    Promise.resolve()
+  )
+    .then(() => {})
     .catch((error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
-      // A /reload retires this extension runtime while discovery may still be
-      // in flight, and registering against a retired runtime throws. The
-      // reloaded factory runs its own discovery, so there is nothing to redo.
+      // A /reload retires this extension runtime while the refresh may still
+      // be in flight, and Pi's own registry throws reaching a retired
+      // runtime. The reloaded factory runs its own refresh, so there is
+      // nothing to redo.
       if (message.startsWith(STALE_EXTENSION_RUNTIME_PREFIX)) return;
       // Anything else used to surface as an extension load failure, back when
       // this ran inside the factory. Deferring it must not make it invisible:
-      // the provider stays registered with the metadata it already had, and
+      // the provider stays registered with the catalog it already had, and
       // the user needs to know why it stopped refreshing.
-      console.error("[kimi-coding] deferred model discovery failed:", message);
+      console.error("[kimi-coding] deferred catalog refresh failed:", message);
     });
+}
+
+// WS-A item 4: a second KimiCode()/KimiTools() install against an
+// already-installed ExtensionAPI handle is an actionable configuration error,
+// not a silent double-registration. Keyed on the `pi` handle itself (not the
+// factory instance) so separate `pi` handles / separate agents stay isolated —
+// exactly the isolation a duplicate install on the SAME handle would break.
+const installedExtensionApis = new WeakSet<ExtensionAPI>();
+
+function claimSingleInstall(pi: ExtensionAPI, factoryName: string): void {
+  if (installedExtensionApis.has(pi)) {
+    throw new Error(
+      "pi-provider-kimi-code is already installed on this Pi extension API handle. " +
+        `${factoryName}() must not be invoked more than once for the same ExtensionAPI.`,
+    );
+  }
+  installedExtensionApis.add(pi);
+}
+
+function registerKimiSettingsCommand(pi: ExtensionAPI, state: KimiRuntimeState): void {
+  pi.registerCommand("kimi-settings", {
+    description: "Show Kimi usage and configure optional Kimi tools",
+    handler: async (_args, ctx) => {
+      if (ctx.mode !== "tui") {
+        ctx.ui.notify("/kimi-settings requires TUI mode", "error");
+        return;
+      }
+      await openSettingsMenu(pi, ctx, state);
+    },
+  });
 }
 
 export function KimiCode(overrides?: KimiCodeConfigPatch): ExtensionFactory {
   return async (pi: ExtensionAPI) => {
+    assertKimiForkCapabilities(piForkCapabilities);
+    claimSingleInstall(pi, "KimiCode");
     const cwd = process.cwd();
     const config = loadKimiCodeConfig(
       { cwd, home: os.homedir(), includeProject: false },
@@ -652,47 +568,104 @@ export function KimiCode(overrides?: KimiCodeConfigPatch): ExtensionFactory {
     const state: KimiRuntimeState = {
       cwd,
       config,
-      fallbackSourceId: createKimiGlobalFallbackSourceId(),
+      resolvedModel: { ...config.model },
       modelExtras: {},
       projectTrusted: false,
       overrides,
+      uploadCache: new Map(),
+      schemaCache: createToolSchemaCache(),
+      // Seed the R2 reasoning-key dialect to the default; the streaming overlay
+      // re-derives it per response from the observed inbound wire key.
+      reasoningKey: DEFAULT_REASONING_KEY,
+      registersProvider: true,
     };
     reloadEffectiveKimiRuntimeConfig(state, cwd, false);
-    liveFallbackSources.add(state.fallbackSourceId);
-    try {
-      await registerKimiProvider(pi, state);
-    } catch (error) {
-      liveFallbackSources.delete(state.fallbackSourceId);
-      throw error;
-    }
+    await registerKimiProvider(pi, state);
+    // WS-E: register the provider request/headers hooks once per factory
+    // (provider-scoped and idempotent, so they survive mode transitions without
+    // re-registration).
+    registerKimiProviderHooks(pi, state);
+    // WS-E §4.5: early image gate + compression on the input and context events
+    // (the overlay backstop in payload.ts remains the fail-closed wire owner).
+    registerKimiImageIngestion(pi, state);
+    // WS-L (plan PR 6): K3 system-prompt addenda, all off by default. Register
+    // only here (not KimiTools()) — KimiTools() layers tools/settings on
+    // another provider and must not inject a system prompt.
+    registerKimiPromptAddenda(pi, state);
 
-    registerConfiguredMoonshotTools(pi, state.config, { updateActiveTools: false });
+    registerConfiguredMoonshotTools(pi, state, { updateActiveTools: false });
 
     pi.on("session_start", async (_event, ctx) => {
-      const projectTrusted = await isKimiProjectConfigApproved(ctx, ctx.cwd);
+      // Every auth-consuming call in this file — usage, catalog refresh,
+      // uploads, Moonshot tools — reaches Pi's canonical getProviderAuth
+      // through this one field (plan PR 3, D-A). Set it before anything
+      // below that might read it.
+      state.modelRegistry = ctx.modelRegistry;
+      const projectTrusted = isKimiProjectConfigApproved(ctx);
       applyEffectiveKimiRuntimeConfig(pi, state, ctx.cwd, {
         updateActiveTools: true,
         projectTrusted,
       });
+      captureNativeSnapshotAndAssert(ctx, state);
       await registerKimiProvider(pi, state);
+      // WS-C (plan PR 8): kick a non-blocking online catalog refresh once the
+      // override provider (and its refreshModels) is registered and a live
+      // registry is available. Never awaited — registration must not block on
+      // the network (§6); CATALOG_FRESHNESS_TTL_MS (src/catalog.ts) is what
+      // stops a session that already refreshed from re-fetching on every
+      // session_start, replacing the old !hasKimiModelMetadata gate.
+      if (state.config.provider.mode === "kimi-override") {
+        startModelRefresh(state);
+      }
     });
 
-    pi.on("session_shutdown", async () => {
-      await unregisterKimiGlobalApiFallback(state.fallbackSourceId);
+    registerKimiSettingsCommand(pi, state);
+  };
+}
+
+// WS-G item 5: install the configured Moonshot tools and the /kimi-settings
+// command WITHOUT registering (or unregistering) a provider and without running
+// model discovery. For hosts that want Kimi's tools/settings layered on top of a
+// different active provider. Shares the duplicate-install guard with KimiCode()
+// (one install per ExtensionAPI handle); separate handles stay isolated.
+export function KimiTools(overrides?: KimiCodeConfigPatch): ExtensionFactory {
+  return async (pi: ExtensionAPI) => {
+    // Same D1 gate as KimiCode(): the Moonshot tools use the fork-only forced-
+    // refresh path, which degrades silently on a published Pi.
+    assertKimiForkCapabilities(piForkCapabilities);
+    claimSingleInstall(pi, "KimiTools");
+    const cwd = process.cwd();
+    const config = loadKimiCodeConfig(
+      { cwd, home: os.homedir(), includeProject: false },
+      overrides,
+    );
+    const state: KimiRuntimeState = {
+      cwd,
+      config,
+      resolvedModel: { ...config.model },
+      modelExtras: {},
+      projectTrusted: false,
+      overrides,
+      uploadCache: new Map(),
+      schemaCache: createToolSchemaCache(),
+      reasoningKey: DEFAULT_REASONING_KEY,
+      registersProvider: false,
+    };
+    reloadEffectiveKimiRuntimeConfig(state, cwd, false);
+    registerConfiguredMoonshotTools(pi, state, { updateActiveTools: false });
+
+    pi.on("session_start", async (_event, ctx) => {
+      // Tools still need the live registry for getProviderAuth (D-A); no
+      // provider registration, snapshot capture, or discovery here.
+      state.modelRegistry = ctx.modelRegistry;
+      const projectTrusted = isKimiProjectConfigApproved(ctx);
+      applyEffectiveKimiRuntimeConfig(pi, state, ctx.cwd, {
+        updateActiveTools: true,
+        projectTrusted,
+      });
     });
 
-    pi.registerCommand("kimi-settings", {
-      description: "Show Kimi usage and configure optional Kimi tools",
-      handler: async (_args, ctx) => {
-        if (ctx.mode !== "tui") {
-          ctx.ui.notify("/kimi-settings requires TUI mode", "error");
-          return;
-        }
-        await openSettingsMenu(pi, ctx, state);
-      },
-    });
-
-    startModelDiscovery(pi, state);
+    registerKimiSettingsCommand(pi, state);
   };
 }
 

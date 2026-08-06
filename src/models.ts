@@ -1,17 +1,42 @@
 // Model identity: discovery against the server's /v1/models endpoint, plus the
-// extras-merging helpers used by both registration and the OAuth modifyModels hook.
+// extras-merging helpers used by provider registration. Historically also fed
+// pi's OAuth modifyModels hook; that hook was retired in plan PR 2/3 — Pi's
+// own getProviderAuth resolution replaces it (src/auth.ts).
 
-import type { Api, Model, OAuthCredentials, ThinkingLevelMap } from "@earendil-works/pi-ai";
+import type { Api, Model, ThinkingLevelMap } from "@earendil-works/pi-ai";
 import type {
   KimiInputModality,
   KimiResolvedModelConfig,
   ModelConfig,
   ModelReasoningMap,
 } from "./config.ts";
-import { DEFAULT_KIMI_CODE_CONFIG } from "./config.ts";
 
-import { type KimiWireProtocol, getBaseUrl } from "./constants.ts";
-import { getKimiProviderHeaders } from "./device.ts";
+import { type KimiWireProtocol, OVERRIDE_KIMI_API, getDefaultBaseUrl } from "./constants.ts";
+
+// Startup-assertion silent-inert guard (§4.2/§4.4, §10 I10). Pi's
+// provider-composer overlay dispatch is gated on `model.api === overlay.api`;
+// a mismatch makes the overlay silently inert (the request falls through to
+// native dispatch with none of this package's middleware — device headers,
+// payload normalization, auth). Every native Kimi model is expected to carry
+// `overlayApi`; a divergence should not happen with Pi's own kimi-coding
+// provider, but if it ever does the operator needs an actionable warning, not
+// a silently broken session, so this never throws (E8).
+export function assertNativeKimiApiMatchesOverlay(
+  nativeModels: readonly Model<Api>[],
+  overlayApi: Api,
+): void {
+  for (const model of nativeModels) {
+    if (model.api === overlayApi) continue;
+    console.warn(
+      `[pi-provider-kimi-code] native model "${model.id}" has api "${model.api}", but the ` +
+        `registered overlay only handles "${overlayApi}". Pi's provider composer silently skips ` +
+        `the overlay for this model — requests for it dispatch through native Kimi handling with ` +
+        `none of this package's middleware (device headers, payload normalization, credential ` +
+        `resolution). This should not happen with Pi's own kimi-coding provider; if it does, file ` +
+        `an issue against pi-provider-kimi-code.`,
+    );
+  }
+}
 
 export interface KimiModelMetadata {
   wireModelId?: string;
@@ -29,18 +54,6 @@ export interface KimiModelMetadata {
 export interface KimiOAuthExtras extends KimiModelMetadata {
   modelCatalog?: Record<string, KimiModelMetadata>;
   modelCatalogVersion?: number;
-}
-
-export type KimiOAuthCredentials = OAuthCredentials & KimiOAuthExtras;
-
-const DEFAULT_DISCOVERY_TIMEOUT_MS = 2500;
-
-export interface DiscoverKimiModelMetadataOptions {
-  timeoutMs?: number;
-  // 401 recovery for runtime callers (extension startup, settings menu).
-  // oauth.ts's login/refresh flows must NOT pass this: they call discovery
-  // while holding the OAuth lock, and refreshKimiAuthToken would re-enter it.
-  refreshAccessToken?: (currentToken: string) => Promise<string | null>;
 }
 
 function mergeInputModalities(
@@ -89,8 +102,8 @@ function resolveModelCost(
   return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 }
 
-// Policy: a model's output cap tracks its context window unless the user
-// explicitly configured model.maxTokens. pi-ai clamps the request cap to
+// Policy: a model's output cap tracks its context window unless the caller
+// explicitly requests a different cap. pi-ai clamps the request cap to
 // contextWindow - used - 4096 (clampMaxTokensToContext in
 // @earendil-works/pi-ai), so setting maxTokens to the window yields the official
 // kimi-code behavior (computeCompletionBudgetCap: maxCtx, clamped to
@@ -99,29 +112,28 @@ function resolveModelCost(
 // per-request cap still wins (options.maxTokens ?? model.maxTokens). Reconcile
 // wherever contextWindow is authored so the two stay in lockstep.
 //
-// "Explicitly configured" means any value other than the built-in default:
-// ensureKimiCodeConfig materializes the full default config (including
-// maxTokens) into the home config file, so config-source tracking cannot
-// distinguish a deliberate 32000 from a materialized default. A user who
-// explicitly sets the default value gets the window cap — indistinguishable
-// from the materialized-default case, and the intended new behavior anyway.
-const DEFAULT_MODEL_MAX_TOKENS = DEFAULT_KIMI_CODE_CONFIG.model.maxTokens;
-
-// True while the cap is "unset": still the built-in default, or already
-// tracking the context window (set by an earlier withWindowCappedMaxTokens
-// call, before discovery grew the window).
+// True while the cap is "unset": tracking the context window (either the
+// caller never supplied a maxTokens baseline — buildKimiModelFromConfig below
+// defaults it to the window — or an earlier call here already capped it,
+// before discovery grew the window). No config/native default is hardcoded
+// (WS-H, DoD "no native value hardcoded") — the baseline is always an
+// explicit caller-supplied parameter (buildKimiModelFromConfig's `baseline`
+// argument; production never calls this path, see its own doc comment).
 function isWindowTrackedMaxTokens(model: Model<Api>): boolean {
-  return model.maxTokens === DEFAULT_MODEL_MAX_TOKENS || model.maxTokens === model.contextWindow;
+  return model.maxTokens === model.contextWindow;
 }
 
-function withWindowCappedMaxTokens<M extends Model<Api>>(model: M): M {
-  if (!isWindowTrackedMaxTokens(model)) return model;
-  return { ...model, maxTokens: model.contextWindow };
-}
-
+// Production never builds models this way (native/override both start from
+// Pi's own native snapshot, src/provider-override.ts / src/companion.ts) —
+// this is a test-only construction helper (tests/model-max-tokens.test.ts,
+// tests/discovery.test.ts). `baseline` supplies the context/output limits
+// explicitly: omitting `maxTokens` defaults the cap to the window (the
+// "unset" case above); passing it pins an explicit override that survives a
+// later applyKimiOAuthExtrasToModel window grow.
 export function buildKimiModelFromConfig(
   config: ModelConfig,
   modelId = KIMI_CODING_MODEL_ID,
+  baseline: { contextWindow: number; maxTokens?: number },
 ): Model<Api> {
   const isHighSpeed = modelId === KIMI_CODING_HIGHSPEED_MODEL_ID;
   const name =
@@ -132,15 +144,15 @@ export function buildKimiModelFromConfig(
         : modelId === KIMI_CODING_MODEL_ID
           ? "Kimi for Coding"
           : modelId;
-  return withWindowCappedMaxTokens({
+  return {
     id: modelId,
     name,
     reasoning: config.reasoning,
     input: [...config.input] as unknown as ("text" | "image" | "video")[],
     cost: { ...resolveModelCost(modelId) },
-    contextWindow: config.contextWindow,
-    maxTokens: config.maxTokens,
-  } as Model<Api>);
+    contextWindow: baseline.contextWindow,
+    maxTokens: baseline.maxTokens ?? baseline.contextWindow,
+  } as Model<Api>;
 }
 
 export function resolveKimiModelConfig(
@@ -163,147 +175,6 @@ export function resolveKimiModelConfig(
   if (extras.supportEfforts) resolved.supportEfforts = [...extras.supportEfforts];
   if (extras.defaultEffort) resolved.defaultEffort = extras.defaultEffort;
   return resolved;
-}
-
-interface KimiServerModel {
-  id?: unknown;
-  display_name?: unknown;
-  context_length?: unknown;
-  supports_reasoning?: unknown;
-  supports_image_in?: unknown;
-  supports_video_in?: unknown;
-  supports_thinking_type?: unknown;
-  protocol?: unknown;
-  think_efforts?: unknown;
-}
-
-function parseSupportsThinkingType(value: unknown): "only" | "no" | "both" | undefined {
-  if (value === "only" || value === "no" || value === "both") return value;
-  return undefined;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function parseThinkEfforts(value: unknown): {
-  supportEfforts?: string[];
-  defaultEffort?: string;
-} {
-  if (!isRecord(value) || value.support !== true) return {};
-  const validEfforts = Array.isArray(value.valid_efforts)
-    ? value.valid_efforts.filter(
-        (effort): effort is string => typeof effort === "string" && !!effort,
-      )
-    : [];
-  return {
-    ...(validEfforts.length > 0 ? { supportEfforts: validEfforts } : {}),
-    ...(typeof value.default_effort === "string" && value.default_effort
-      ? { defaultEffort: value.default_effort }
-      : {}),
-  };
-}
-
-function parseKimiModelMetadata(model: KimiServerModel): KimiModelMetadata | undefined {
-  if (typeof model.id !== "string" || !model.id) return undefined;
-  const metadata: KimiModelMetadata = { wireModelId: model.id };
-  if (typeof model.display_name === "string") metadata.modelDisplay = model.display_name;
-  if (typeof model.context_length === "number" && model.context_length > 0) {
-    metadata.contextLength = model.context_length;
-  }
-  const thinkingType = parseSupportsThinkingType(model.supports_thinking_type);
-  if (thinkingType) {
-    metadata.supportsThinkingType = thinkingType;
-  } else if (typeof model.supports_reasoning === "boolean") {
-    metadata.supportsReasoning = model.supports_reasoning;
-  }
-  if (typeof model.supports_image_in === "boolean") {
-    metadata.supportsImageIn = model.supports_image_in;
-  }
-  if (typeof model.supports_video_in === "boolean") {
-    metadata.supportsVideoIn = model.supports_video_in;
-  }
-  if (model.protocol === "openai" || model.protocol === "anthropic") {
-    metadata.protocol = model.protocol;
-  }
-  Object.assign(metadata, parseThinkEfforts(model.think_efforts));
-  return metadata;
-}
-
-export function buildModelsUrl(baseUrl: string): string {
-  const base = baseUrl.replace(/\/+$/, "");
-  return base.endsWith("/v1") ? `${base}/models` : `${base}/v1/models`;
-}
-
-function getModelsUrl(protocol?: KimiWireProtocol): string {
-  return buildModelsUrl(getBaseUrl(protocol));
-}
-
-export function isOfficialKimiModelsUrl(url: string): boolean {
-  try {
-    const parsed = new URL(url);
-    return parsed.origin === "https://api.kimi.com" && parsed.pathname === "/coding/v1/models";
-  } catch {
-    return false;
-  }
-}
-
-export async function discoverKimiModelMetadata(
-  accessToken: string,
-  protocol?: KimiWireProtocol,
-  options: DiscoverKimiModelMetadataOptions = {},
-): Promise<KimiOAuthExtras> {
-  if (!accessToken) return {};
-  const modelsUrl = getModelsUrl(protocol);
-  if (!isOfficialKimiModelsUrl(modelsUrl)) return {};
-  const timeoutMs = options.timeoutMs ?? DEFAULT_DISCOVERY_TIMEOUT_MS;
-  const controller = new AbortController();
-  const timeout =
-    timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs).unref() : undefined;
-  const requestModels = (token: string, signal: AbortSignal) =>
-    fetch(modelsUrl, {
-      signal,
-      headers: {
-        ...getKimiProviderHeaders(),
-        Authorization: `Bearer ${token}`,
-        Accept: "application/json",
-      },
-    });
-  try {
-    let response = await requestModels(accessToken, controller.signal);
-    if (response.status === 401 && options.refreshAccessToken) {
-      const refreshed = await options.refreshAccessToken(accessToken);
-      if (refreshed && refreshed !== accessToken) {
-        const retryController = new AbortController();
-        const retryTimeout =
-          timeoutMs > 0 ? setTimeout(() => retryController.abort(), timeoutMs).unref() : undefined;
-        try {
-          response = await requestModels(refreshed, retryController.signal);
-        } finally {
-          if (retryTimeout) clearTimeout(retryTimeout);
-        }
-      }
-    }
-    if (!response.ok) return {};
-    const json = (await response.json()) as { data?: unknown };
-    const list = Array.isArray(json.data) ? (json.data as KimiServerModel[]) : [];
-    const modelCatalog: Record<string, KimiModelMetadata> = {};
-    for (const model of list) {
-      const metadata = parseKimiModelMetadata(model);
-      if (metadata) modelCatalog[metadata.wireModelId!] = metadata;
-    }
-    const preferred = modelCatalog[KIMI_CODING_MODEL_ID];
-    if (!preferred) {
-      return Object.keys(modelCatalog).length > 0
-        ? { modelCatalog, modelCatalogVersion: KIMI_MODEL_CATALOG_VERSION }
-        : {};
-    }
-    return { ...preferred, modelCatalog, modelCatalogVersion: KIMI_MODEL_CATALOG_VERSION };
-  } catch {
-    return {};
-  } finally {
-    if (timeout) clearTimeout(timeout);
-  }
 }
 
 export function getKimiModelMetadata(extras: KimiOAuthExtras, modelId: string): KimiModelMetadata {
@@ -403,4 +274,136 @@ export function applyKimiOAuthExtrasToModel(
   // Reconcile the output cap with the (possibly discovery-updated) window.
   if (windowTracked) next.maxTokens = next.contextWindow;
   return next;
+}
+
+// =============================================================================
+// kimi-override mode: clone the native snapshot onto openai-completions
+// =============================================================================
+// Deliberately independent of applyKimiOAuthExtrasToModel above: that helper
+// derives `cost` from a catalog-advertised display name and deletes
+// `thinkingLevelMap` when the catalog carries no efforts for the model — both
+// wrong here. §6: native wins for everything the catalog does not advertise
+// (output limits, prices, compat); the catalog-advertised map wins over
+// native absence, native wins when the catalog is silent/unavailable, and a
+// map is never synthesized from local defaults.
+
+function cloneModelForOverride(
+  native: Model<Api>,
+  metadata: KimiModelMetadata | undefined,
+  reasoningMap: ModelReasoningMap,
+): Model<Api> {
+  const next: Model<Api> & {
+    wireModelId?: string;
+    supportsThinkingType?: "only" | "no" | "both";
+    supportEfforts?: string[];
+    defaultEffort?: string;
+  } = {
+    ...native,
+    api: OVERRIDE_KIMI_API,
+    baseUrl: getDefaultBaseUrl(),
+    // Additive merge (E9): never drop native compat flags
+    // (allowEmptySignature/forceAdaptiveThinking live on the anthropic
+    // compat variant; deferredToolsMode on the openai-completions one — the
+    // cast is deliberate, carrying both onto one clone is the point).
+    compat: {
+      ...(native.compat as Record<string, unknown> | undefined),
+      deferredToolsMode: "kimi",
+    },
+  } as Model<Api>;
+
+  if (!metadata) return next;
+
+  // Overlay only server-advertised fields. Output limits (contextWindow
+  // partially excepted below — only when the catalog positively advertises
+  // it), prices, and compat are never touched here.
+  if (typeof metadata.modelDisplay === "string" && metadata.modelDisplay) {
+    next.name = metadata.modelDisplay;
+  }
+  if (typeof metadata.contextLength === "number" && metadata.contextLength > 0) {
+    next.contextWindow = metadata.contextLength;
+  }
+  if (typeof metadata.wireModelId === "string" && metadata.wireModelId) {
+    next.wireModelId = metadata.wireModelId;
+  }
+  if (typeof metadata.supportsThinkingType === "string") {
+    next.reasoning = metadata.supportsThinkingType !== "no";
+    next.supportsThinkingType = metadata.supportsThinkingType;
+  } else if (typeof metadata.supportsReasoning === "boolean") {
+    next.reasoning = metadata.supportsReasoning;
+  }
+  if (
+    typeof metadata.supportsImageIn === "boolean" ||
+    typeof metadata.supportsVideoIn === "boolean"
+  ) {
+    const input = mergeInputModalities(next.input as KimiInputModality[], metadata);
+    (next as unknown as { input: string[] }).input = input;
+  }
+  if (metadata.supportEfforts) next.supportEfforts = [...metadata.supportEfforts];
+  if (metadata.defaultEffort) next.defaultEffort = metadata.defaultEffort;
+
+  // Thinking-map precedence: the catalog map wins only when the catalog
+  // actually advertises efforts for this model; otherwise `next` already
+  // carries whatever native had (present or absent) from the initial
+  // `...native` spread above — never synthesized, never stripped.
+  const catalogThinkingMap = buildKimiThinkingLevelMap(reasoningMap, metadata);
+  if (catalogThinkingMap) next.thinkingLevelMap = catalogThinkingMap;
+
+  return next;
+}
+
+/**
+ * Builds the kimi-override transport's model list from a cached native
+ * snapshot (R6 — snapshot once, never re-derive from an already-overridden
+ * registry) plus whatever catalog extras discovery has found so far (may be
+ * empty — override MVP must work with no catalog at all, WS-B acceptance).
+ *
+ * Exclusions (never silently bypassed, §6):
+ *  - a catalog id with no matching native model (e.g. an account-specific
+ *    model this package has no baseline metadata for) is rejected with a
+ *    startup warning naming the id, never registered with guessed metadata;
+ *  - a native model whose catalog entry advertises a `protocol` other than
+ *    the single override transport (openai-completions) is excluded from the
+ *    override with a startup warning naming the id — the override is
+ *    single-transport (one registration, one `extension.api`; review I2).
+ */
+export function buildOverrideModels(
+  nativeSnapshot: readonly Model<Api>[],
+  extras: KimiOAuthExtras,
+  reasoningMap: ModelReasoningMap,
+): Model<Api>[] {
+  const catalog =
+    extras.modelCatalogVersion === KIMI_MODEL_CATALOG_VERSION ? extras.modelCatalog : undefined;
+  const nativeIds = new Set(nativeSnapshot.map((model) => model.id));
+
+  if (catalog) {
+    for (const id of Object.keys(catalog)) {
+      if (nativeIds.has(id)) continue;
+      console.warn(
+        `[pi-provider-kimi-code] kimi-override: catalog model "${id}" has no native baseline; ` +
+          `excluded rather than registered with guessed metadata.`,
+      );
+    }
+  }
+
+  const models: Model<Api>[] = [];
+  for (const native of nativeSnapshot) {
+    const metadata = catalog?.[native.id];
+    // A registration cannot leave one model on the native path while
+    // overriding the rest: registering `models` replaces the composer's
+    // whole model list and strips headers for the ones it does keep (§4.2),
+    // so "left native" is unreachable here — the model is simply unavailable
+    // while kimi-override mode is active. The fork's API-indexed stream map
+    // (§4.2, models.ts:750-753) is the future mixed-protocol path that would
+    // let a conflicting model stay reachable without switching modes.
+    if (metadata?.protocol && metadata.protocol !== "kimi") {
+      console.warn(
+        `[pi-provider-kimi-code] kimi-override: catalog model "${native.id}" advertises protocol ` +
+          `"${metadata.protocol}", which conflicts with the single openai-completions override ` +
+          `transport; unavailable in override mode. Switch provider.mode to "native" to use it.`,
+      );
+      continue;
+    }
+    models.push(cloneModelForOverride(native, metadata, reasoningMap));
+  }
+  return models;
 }

@@ -19,7 +19,6 @@ on:
         type: string
 
 permissions:
-  actions: write
   contents: write
   issues: write
   pull-requests: read
@@ -175,10 +174,26 @@ jobs:
 
       - name: Update package.json and constants version
         run: |
-          npm version '${{ steps.version.outputs.version }}' --no-git-tag-version
-          sed -i 's/^export const PROVIDER_VERSION = ".*";$/export const PROVIDER_VERSION = "${{ steps.version.outputs.version }}";/' src/constants.ts
-          git add package.json src/constants.ts
-          git commit -m "chore: release ${{ steps.version.outputs.tag }}"
+          # Idempotency (plan PR 10, R1): scripts/next-version.sh derives the
+          # next version from the newest git *tag*, not from package.json. A
+          # pre-bumped tree (package.json already at the computed version, as
+          # this PR ships for 0.7.0) must not error `npm version` (unchanged)
+          # or `git commit` (empty index) — skip both when already at target.
+          current_version=$(node -p "require('./package.json').version")
+          target_version='${{ steps.version.outputs.version }}'
+          if [ "$current_version" = "$target_version" ]; then
+            echo "package.json is already at $target_version; skipping npm version bump."
+          else
+            npm version "$target_version" --no-git-tag-version
+            sed -i 's/^export const PROVIDER_VERSION = ".*";$/export const PROVIDER_VERSION = "'"$target_version"'";/' src/constants.ts
+            git add package.json src/constants.ts
+          fi
+
+          if git diff --cached --quiet; then
+            echo "nothing to commit"
+          else
+            git commit -m "chore: release ${{ steps.version.outputs.tag }}"
+          fi
           git push origin HEAD:${{ env.SOURCE_REF }}
 
       - name: Create and push tag
@@ -191,19 +206,33 @@ jobs:
           git tag "$tag"
           git push origin "$tag"
 
-      - name: Trigger release workflow for new tag
+      # No auto-dispatch of release-on-tag.yml (plan PR 10, R3): publishing is
+      # a deliberate, manually-dispatched, environment-approved step, not a
+      # fully automated chain from a tag push. This posts an instruction
+      # comment instead of a createWorkflowDispatch call.
+      - name: Post next-steps comment (manual publish dispatch required)
+        if: env.ISSUE_NUMBER != ''
+        continue-on-error: true
         uses: actions/github-script@v9
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
-            await github.rest.actions.createWorkflowDispatch({
+            const tag = '${{ steps.version.outputs.tag }}';
+            const body = [
+              `🏷️ Tag \`${tag}\` created.`,
+              '',
+              'Publishing does not happen automatically. Next steps:',
+              '1. Run the live E2E suite with real credentials (`KIMI_LIVE=1 KIMI_LIVE_BEARER=… node --test tests/live-contracts.test.ts tests/live-e2e.test.ts`) and record the run URL.',
+              '2. Confirm `ci.yml` is green on the tag\'s exact commit.',
+              `3. Approve the \`release-live-e2e\` environment and manually dispatch \`release-on-tag.yml\` with tag=\`${tag}\` and live_e2e_run_url set to the step-1 run.`,
+              '',
+              'See docs/release-checklist-0.7.0.md.',
+            ].join('\n');
+            await github.rest.issues.createComment({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              workflow_id: 'release-on-tag.yml',
-              ref: 'main',
-              inputs: {
-                tag: '${{ steps.version.outputs.tag }}'
-              }
+              issue_number: Number(process.env.ISSUE_NUMBER),
+              body,
             });
 
       - name: Update started comment on success

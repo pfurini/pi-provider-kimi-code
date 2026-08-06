@@ -7,20 +7,22 @@ import {
   type KimiCodeConfigSources,
 } from "../src/config.ts";
 import { PROVIDER_VERSION } from "../src/constants.ts";
+import type { PromptAddendum } from "../src/prompt-addenda.ts";
 import {
   buildConfigScopeTitle,
   buildKimiMainTitle,
   buildSettingsTheme,
+  describeCatalogSource,
+  formatActiveAddenda,
   formatByteSize,
-  formatProtocolStatus,
+  formatIdentityMode,
+  formatProviderMode,
   formatScopeDescription,
   formatToolStatus,
   formatUploadThresholdStatus,
   homeRelative,
   moonshotStatus,
   parseByteSizeInput,
-  protocolMenuItem,
-  setProtocol,
   setUploadThreshold,
   toggleCollapsed,
   toggleEnabled,
@@ -41,8 +43,6 @@ function config(overrides: Partial<KimiCodeConfig> = {}): KimiCodeConfig {
 function sources(overrides: Partial<KimiCodeConfigSources> = {}): KimiCodeConfigSources {
   return {
     model: {
-      contextWindow: "default",
-      maxTokens: "default",
       input: "default",
       reasoning: "default",
       reasoningMap: "default",
@@ -56,10 +56,14 @@ function sources(overrides: Partial<KimiCodeConfigSources> = {}): KimiCodeConfig
     tools: {
       moonshot_search: { enabled: "home", default_collapsed: "home" },
       moonshot_fetch: { enabled: "project", default_collapsed: "default" },
-      kimi_datasource: { enabled: "default", default_collapsed: "default" },
     },
     uploads: { thresholdBytes: "runtime" },
-    protocol: "env",
+    image: { max_edge_px: "default" },
+    provider: { mode: "default", identityHeaders: "default" },
+    services: {
+      search: { baseUrl: "default", authRef: "default" },
+      fetch: { baseUrl: "default", authRef: "default" },
+    },
     ...overrides,
   };
 }
@@ -85,12 +89,10 @@ describe("byte size helpers", () => {
 
 describe("settings title, status, and menu helpers", () => {
   const effectiveConfig = config({
-    protocol: "anthropic",
     uploads: { thresholdBytes: 1536 },
     tools: {
       moonshot_search: { enabled: true, default_collapsed: false },
       moonshot_fetch: { enabled: false, default_collapsed: true },
-      kimi_datasource: { enabled: true, default_collapsed: true },
     },
   });
 
@@ -101,14 +103,21 @@ describe("settings title, status, and menu helpers", () => {
         `Kimi settings (provider v${PROVIDER_VERSION})`,
         "",
         "Model: Kimi K2",
-        "Protocol: anthropic (env)",
+        "Mode: native (default)",
+        "Identity: native (default)",
         "Upload threshold: 1.50 KiB (runtime)",
         "",
         "Effective tools:",
         "- moonshot_search: enabled (home)",
         "- moonshot_fetch: disabled (project)",
-        "- kimi_datasource: enabled (default)",
       ].join("\n"),
+    );
+  });
+
+  it("does not render a Protocol: line (removed, plan PR 7)", () => {
+    assert.doesNotMatch(
+      buildKimiMainTitle(effectiveConfig, { modelDisplay: "Kimi K2" }, sources()),
+      /Protocol:/,
     );
   });
 
@@ -119,29 +128,24 @@ describe("settings title, status, and menu helpers", () => {
         "Edit home config",
         "File: ~/.pi/providers/kimi-coding/config.json",
         "",
-        "protocol: anthropic",
         "upload threshold: 1.50 KiB",
         "",
         "moonshot_search: enabled, default expanded",
         "moonshot_fetch: disabled, default collapsed",
-        "kimi_datasource: enabled, default collapsed",
       ].join("\n"),
     );
-    assert.equal(formatProtocolStatus(effectiveConfig), "protocol: anthropic");
     assert.equal(formatUploadThresholdStatus(effectiveConfig), "upload threshold: 1.50 KiB");
     assert.equal(formatToolStatus(effectiveConfig, "moonshot_search"), "enabled, default expanded");
     assert.equal(
       toolMenuItem(effectiveConfig, "moonshot_search"),
       "moonshot_search -> enabled, default expanded",
     );
-    assert.equal(protocolMenuItem(effectiveConfig), "Protocol -> anthropic");
     assert.equal(uploadThresholdMenuItem(effectiveConfig), "Upload threshold -> 1.50 KiB");
     assert.equal(
       moonshotStatus(effectiveConfig),
       [
         "moonshot_search: enabled, default expanded",
         "moonshot_fetch: disabled, default collapsed",
-        "kimi_datasource: enabled, default collapsed",
       ].join("\n"),
     );
     assert.equal(
@@ -159,19 +163,73 @@ describe("settings title, status, and menu helpers", () => {
   });
 });
 
+describe("formatActiveAddenda (Slice C, plan PR 6)", () => {
+  // Injected test catalog (never depends on shipped content), so these tests
+  // stay stable regardless of what the shipped catalog contains.
+  const catalog: PromptAddendum[] = [
+    {
+      id: "addendum-a",
+      version: "1.2.0",
+      appliesTo: ["k3"],
+      rationale: ["test fixture"],
+      text: "A",
+    },
+    {
+      id: "addendum-b",
+      version: "0.4.1",
+      appliesTo: ["kimi-for-coding"],
+      rationale: ["test fixture"],
+      text: "B",
+    },
+  ];
+
+  it("lists a line per enabled addendum, computed from config alone", () => {
+    // R5: no provider/handler present here — proves /kimi-settings renders
+    // identically under KimiTools(), which never registers before_agent_start.
+    const activeConfig = config({
+      prompts: { "addendum-a": { enabled: true }, "addendum-b": { enabled: false } },
+    });
+
+    assert.equal(formatActiveAddenda(activeConfig, catalog), "- addendum-a v1.2.0 (enabled)");
+  });
+
+  it("lists every enabled addendum in catalog order", () => {
+    const activeConfig = config({
+      prompts: { "addendum-a": { enabled: true }, "addendum-b": { enabled: true } },
+    });
+
+    assert.equal(
+      formatActiveAddenda(activeConfig, catalog),
+      ["- addendum-a v1.2.0 (enabled)", "- addendum-b v0.4.1 (enabled)"].join("\n"),
+    );
+  });
+
+  it("returns 'none' when every addendum is off", () => {
+    const offConfig = config({
+      prompts: { "addendum-a": { enabled: false }, "addendum-b": { enabled: false } },
+    });
+
+    assert.equal(formatActiveAddenda(offConfig, catalog), "none");
+  });
+
+  it("treats a missing prompts entry as disabled", () => {
+    const missingConfig = config({ prompts: {} });
+
+    assert.equal(formatActiveAddenda(missingConfig, catalog), "none");
+  });
+});
+
 describe("settings config mutators", () => {
-  it("returns updated copies for tool, protocol, and upload edits", () => {
+  it("returns updated copies for tool and upload edits", () => {
     const base = config();
 
     const enabled = toggleEnabled(base, "moonshot_search");
     const expanded = toggleCollapsed(base, "moonshot_search");
-    const protocol = setProtocol(base, "anthropic");
     const threshold = setUploadThreshold(base, 2048);
 
     assert.equal(base.tools.moonshot_search.enabled, false);
     assert.equal(enabled.tools.moonshot_search.enabled, true);
     assert.equal(expanded.tools.moonshot_search.default_collapsed, false);
-    assert.equal(protocol.protocol, "anthropic");
     assert.equal(threshold.uploads.thresholdBytes, 2048);
   });
 });
@@ -212,6 +270,56 @@ describe("SettingsList helpers", () => {
     assert.equal(
       formatScopeDescription("project", "/tmp/project", "/tmp/home"),
       "Writes to the project config file: .pi/providers/kimi-coding/config.json",
+    );
+  });
+});
+
+describe("formatProviderMode (WS-G item 4, plan PR 7)", () => {
+  it("renders native and kimi-override", () => {
+    assert.equal(
+      formatProviderMode(config({ provider: { ...config().provider, mode: "native" } })),
+      "native",
+    );
+    assert.equal(
+      formatProviderMode(config({ provider: { ...config().provider, mode: "kimi-override" } })),
+      "kimi-override",
+    );
+  });
+});
+
+describe("formatIdentityMode (WS-G item 4, plan PR 7)", () => {
+  it("renders all three identity values", () => {
+    for (const mode of ["native", "minimal", "kimi-code-compatible"] as const) {
+      assert.equal(
+        formatIdentityMode(config({ provider: { ...config().provider, identityHeaders: mode } })),
+        mode,
+      );
+    }
+  });
+});
+
+describe("describeCatalogSource (WS-C, plan PR 8)", () => {
+  it("native mode is always 'native', regardless of catalogSource", () => {
+    assert.equal(describeCatalogSource({ mode: "native", catalogSource: "live" }), "native");
+    assert.equal(describeCatalogSource({ mode: "native", catalogSource: undefined }), "native");
+  });
+
+  it("kimi-override reports state.catalogSource verbatim", () => {
+    assert.equal(describeCatalogSource({ mode: "kimi-override", catalogSource: "live" }), "live");
+    assert.equal(
+      describeCatalogSource({ mode: "kimi-override", catalogSource: "cached" }),
+      "cached",
+    );
+    assert.equal(
+      describeCatalogSource({ mode: "kimi-override", catalogSource: "native" }),
+      "native",
+    );
+  });
+
+  it("kimi-override with no catalogSource yet (before the first refresh) falls back to 'native'", () => {
+    assert.equal(
+      describeCatalogSource({ mode: "kimi-override", catalogSource: undefined }),
+      "native",
     );
   });
 });

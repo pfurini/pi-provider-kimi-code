@@ -1,16 +1,20 @@
-import { defineTool, type AgentToolResult } from "@earendil-works/pi-coding-agent";
+import {
+  defineTool,
+  type AgentToolResult,
+  type ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "@earendil-works/pi-ai";
 
 import {
   type BuildKimiToolOptions,
   buildHeaders,
-  getKimiBaseV1,
   buildKimiToolDeps,
   buildTimeoutSignal,
   errorResult,
   fetchWithAuthRetry,
   firstText,
   readErrorBody,
+  resolveToolAuth,
   shouldCollapse,
   textComponent,
 } from "./common.ts";
@@ -110,7 +114,7 @@ export function buildMoonshotSearchTool(options: BuildKimiToolOptions = {}) {
   const deps = buildKimiToolDeps(options);
   const defaultCollapsed = options.defaultCollapsed ?? true;
 
-  return defineTool({
+  return defineTool<typeof moonshotSearchSchema, MoonshotSearchResult[]>({
     name: "moonshot_search",
     label: "Moonshot Search",
     description:
@@ -119,23 +123,29 @@ export function buildMoonshotSearchTool(options: BuildKimiToolOptions = {}) {
       "Search the web with Kimi Coding, then fetch the few relevant result URLs before answering",
     parameters: moonshotSearchSchema,
 
-    async execute(toolCallId, params, signal) {
-      const accessToken = deps.getAccessToken();
-      if (!accessToken) {
-        return errorResult<MoonshotSearchResult[]>(
-          "Missing Kimi Code OAuth credentials. Run /login kimi-coding first.",
-        );
+    async execute(toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {
+      const resolved = await resolveToolAuth(
+        deps,
+        ctx?.modelRegistry ?? options.registry,
+        options.service,
+      );
+      if ("error" in resolved) {
+        return errorResult<MoonshotSearchResult[]>(resolved.error);
       }
+      const { token: accessToken, base, refresh } = resolved;
 
       const timeout = buildTimeoutSignal(signal);
       try {
-        const response = await fetchWithAuthRetry(deps, accessToken, (token) =>
-          deps.fetch(`${getKimiBaseV1()}/search`, {
-            method: "POST",
-            headers: buildHeaders(token, toolCallId),
-            body: JSON.stringify({ text_query: params.query }),
-            signal: timeout.signal,
-          }),
+        const response = await fetchWithAuthRetry(
+          accessToken,
+          (token) =>
+            deps.fetch(`${base}/search`, {
+              method: "POST",
+              headers: buildHeaders(options.identityHeaders, "search", token, toolCallId),
+              body: JSON.stringify({ text_query: params.query }),
+              signal: timeout.signal,
+            }),
+          refresh,
         );
 
         if (!response.ok) {
@@ -169,33 +179,39 @@ export function buildMoonshotFetchTool(options: BuildKimiToolOptions = {}) {
   const deps = buildKimiToolDeps(options);
   const defaultCollapsed = options.defaultCollapsed ?? true;
 
-  return defineTool({
+  return defineTool<typeof moonshotFetchSchema, MoonshotFetchResult>({
     name: "moonshot_fetch",
     label: "Moonshot Fetch",
     description: "Fetch a web page through Kimi Coding's server-side Moonshot fetch service.",
     promptSnippet: "Fetch a web page with Kimi Coding's Moonshot fetch service",
     parameters: moonshotFetchSchema,
 
-    async execute(toolCallId, params, signal) {
-      const accessToken = deps.getAccessToken();
-      if (!accessToken) {
-        return errorResult<MoonshotFetchResult>(
-          "Missing Kimi Code OAuth credentials. Run /login kimi-coding first.",
-        );
+    async execute(toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {
+      const resolved = await resolveToolAuth(
+        deps,
+        ctx?.modelRegistry ?? options.registry,
+        options.service,
+      );
+      if ("error" in resolved) {
+        return errorResult<MoonshotFetchResult>(resolved.error);
       }
+      const { token: accessToken, base, refresh } = resolved;
 
       const timeout = buildTimeoutSignal(signal);
       try {
-        const response = await fetchWithAuthRetry(deps, accessToken, (token) =>
-          deps.fetch(`${getKimiBaseV1()}/fetch`, {
-            method: "POST",
-            headers: {
-              ...buildHeaders(token, toolCallId),
-              Accept: "text/markdown",
-            },
-            body: JSON.stringify({ url: params.url }),
-            signal: timeout.signal,
-          }),
+        const response = await fetchWithAuthRetry(
+          accessToken,
+          (token) =>
+            deps.fetch(`${base}/fetch`, {
+              method: "POST",
+              headers: {
+                ...buildHeaders(options.identityHeaders, "fetch", token, toolCallId),
+                Accept: "text/markdown",
+              },
+              body: JSON.stringify({ url: params.url }),
+              signal: timeout.signal,
+            }),
+          refresh,
         );
 
         if (!response.ok) {

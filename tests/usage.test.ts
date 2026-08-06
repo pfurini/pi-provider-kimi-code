@@ -1,8 +1,8 @@
-import { describe, it } from "node:test";
+import { describe, it, before } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+
+import type { Api, Model } from "@earendil-works/pi-ai";
+import { kimiCodingProvider } from "@earendil-works/pi-ai/providers/kimi-coding";
 
 import {
   buildKimiUsageUrl,
@@ -12,6 +12,11 @@ import {
   parseUsageRow,
   parseUsageSummary,
 } from "../src/usage.ts";
+import { DEFAULT_KIMI_CODE_CONFIG } from "../src/config.ts";
+import { buildOverrideModels } from "../src/models.ts";
+import { createKimiStreamSimple } from "../src/stream.ts";
+import { createToolSchemaCache } from "../src/tool-schema.ts";
+import type { KimiRuntimeState } from "../src/runtime-state.ts";
 
 const SHANGHAI = "Asia/Shanghai";
 const NOW = new Date("2026-05-18T04:00:00Z");
@@ -43,56 +48,121 @@ describe("buildKimiUsageUrl", () => {
 describe("fetchKimiUsageSnapshot", () => {
   it("bounds OAuth refresh by the usage timeout", { timeout: 1000 }, async () => {
     const originalFetch = globalThis.fetch;
-    const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
-    const originalKimiCodeHome = process.env.KIMI_CODE_HOME;
-    const originalKimiShareDir = process.env.KIMI_SHARE_DIR;
-    const agentDir = mkdtempSync(join(tmpdir(), "pi-kimi-usage-timeout-"));
-    writeFileSync(
-      join(agentDir, "auth.json"),
-      JSON.stringify({
-        "kimi-coding": {
-          type: "oauth",
-          access: "stale-token",
-          refresh: "refresh-token",
-          expires: Date.now() + 60_000,
-        },
-      }),
-      "utf8",
-    );
-    process.env.PI_CODING_AGENT_DIR = agentDir;
-    process.env.KIMI_CODE_HOME = join(agentDir, "no-kimi-code");
-    process.env.KIMI_SHARE_DIR = join(agentDir, "no-kimi-share");
     let refreshStarted = false;
     let refreshAborted = false;
-    globalThis.fetch = async (input, init) => {
+    globalThis.fetch = async (input) => {
       const url = String(input);
       if (url.endsWith("/usages")) return new Response("unauthorized", { status: 401 });
-      if (url.endsWith("/api/oauth/token")) {
-        refreshStarted = true;
-        return new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener("abort", () => {
+      throw new Error(`unexpected request: ${url}`);
+    };
+    // A registry whose forced getProviderAuth never resolves until the
+    // caller's signal aborts — models Pi's own refresh taking longer than
+    // the usage-fetch timeout should allow.
+    const registry = {
+      async getProviderAuth(
+        _provider: string,
+        options?: { forceOAuthRefresh?: boolean; signal?: AbortSignal },
+      ): Promise<never> {
+        if (options?.forceOAuthRefresh) refreshStarted = true;
+        return new Promise<never>((_resolve, reject) => {
+          options?.signal?.addEventListener("abort", () => {
             refreshAborted = true;
-            reject(init.signal?.reason);
+            reject(options.signal?.reason);
           });
         });
-      }
-      throw new Error(`unexpected request: ${url}`);
+      },
     };
 
     try {
-      const snapshot = await fetchKimiUsageSnapshot({ timeoutMs: 10 });
+      const snapshot = await fetchKimiUsageSnapshot({
+        timeoutMs: 10,
+        token: "stale-token",
+        registry,
+      });
       assert.equal(refreshStarted && !refreshAborted, false);
       assert.match(snapshot.summary, /^Usage: fetch failed/);
     } finally {
       globalThis.fetch = originalFetch;
-      rmSync(agentDir, { recursive: true, force: true });
-      if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-      else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
-      if (originalKimiCodeHome === undefined) delete process.env.KIMI_CODE_HOME;
-      else process.env.KIMI_CODE_HOME = originalKimiCodeHome;
-      if (originalKimiShareDir === undefined) delete process.env.KIMI_SHARE_DIR;
-      else process.env.KIMI_SHARE_DIR = originalKimiShareDir;
     }
+  });
+
+  it("drains the 401 response body before forcing a refresh and retrying (WS-D item 3)", async () => {
+    const originalFetch = globalThis.fetch;
+    const unauthorized = new Response("unauthorized", { status: 401 });
+    let callCount = 0;
+    globalThis.fetch = async () => {
+      callCount++;
+      if (callCount === 1) return unauthorized;
+      return new Response(JSON.stringify({ usage: { limit: 100, remaining: 100 } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    const registry = {
+      async getProviderAuth() {
+        return { auth: { headers: { Authorization: "Bearer fresh-token" } }, source: "OAuth" };
+      },
+    };
+
+    try {
+      await fetchKimiUsageSnapshot({ token: "stale-token", registry });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    assert.equal(callCount, 2);
+    assert.equal(
+      unauthorized.bodyUsed,
+      true,
+      "the 401 body must be drained before the retry, no dangling stream",
+    );
+  });
+
+  it("drains the 401 response body even when the refresh does not yield a new token", async () => {
+    const originalFetch = globalThis.fetch;
+    const unauthorized = new Response("unauthorized", { status: 401 });
+    globalThis.fetch = async () => unauthorized;
+    const registry = {
+      async getProviderAuth() {
+        // Forced refresh keeps returning the same (already-rejected) token.
+        return { auth: { headers: { Authorization: "Bearer stale-token" } }, source: "OAuth" };
+      },
+    };
+
+    try {
+      const snapshot = await fetchKimiUsageSnapshot({ token: "stale-token", registry });
+      assert.equal(snapshot.summary, "Usage: fetch failed (401)");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    assert.equal(
+      unauthorized.bodyUsed,
+      true,
+      "the 401 body must be drained even when the refresh does not rotate the credential",
+    );
+  });
+
+  it("drains the 401 response body even when refreshOnUnauthorized is false", async () => {
+    const originalFetch = globalThis.fetch;
+    const unauthorized = new Response("unauthorized", { status: 401 });
+    globalThis.fetch = async () => unauthorized;
+
+    try {
+      const snapshot = await fetchKimiUsageSnapshot({
+        token: "stale-token",
+        refreshOnUnauthorized: false,
+      });
+      assert.equal(snapshot.summary, "Usage: fetch failed (401)");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    assert.equal(
+      unauthorized.bodyUsed,
+      true,
+      "the 401 body must be drained even when a refresh is not attempted at all",
+    );
   });
 });
 
@@ -264,5 +334,116 @@ describe("formatUsageRow", () => {
       formatResetTime(1_779_163_968, { now: NOW, timeZone: SHANGHAI }),
       "May 19 at 12:12pm (Asia/Shanghai)",
     );
+  });
+});
+
+// =============================================================================
+// Offline contract test: streamed token usage arriving at choices[0].usage
+// (wire-contract test gap; §4.4 Verify row, plan line 272 — "Usage may arrive
+// at choices[0].usage"). This is distinct from every test above, which covers
+// the /usages HTTP snapshot endpoint; this covers the SSE-streamed per-turn
+// token usage on the AssistantMessage the package's stream path returns.
+//
+// The fallback that captures choice-level usage is owned entirely by the
+// fork parser (.pi-fork/checkout/packages/ai/src/api/openai-completions.ts:
+// "Fallback: some providers (e.g., Moonshot) return usage in choice.usage
+// instead of the standard chunk.usage", guarded by `if (!chunk.usage &&
+// choice.usage)`), mirroring the upstream kimi-code oracle's Kimi-specific
+// usage row (kimi.ts:244-257 @ pin 7c919f0376c0331d0d057ef3643c7adcc2c55802).
+// It is otherwise covered only by opt-in live E2E, so a fork sync that
+// regresses this fallback would pass this package's offline suite silently.
+// This test drives the real package stream path (createKimiStreamSimple)
+// against a scripted SSE response so a future fork regression fails CI here.
+describe("offline contract: usage captured from choices[0].usage (wire-contract, §4.4 line 272)", () => {
+  let overrideModel: Model<Api>;
+
+  before(() => {
+    const models = buildOverrideModels(
+      kimiCodingProvider().getModels(),
+      {},
+      DEFAULT_KIMI_CODE_CONFIG.model.reasoningMap,
+    );
+    const model = models.find((m) => m.id === "kimi-for-coding") ?? models[0];
+    assert.ok(model, "expected an override model");
+    overrideModel = model;
+  });
+
+  function makeState(): KimiRuntimeState {
+    return {
+      cwd: "/tmp/kimi-usage-contract",
+      config: { ...DEFAULT_KIMI_CODE_CONFIG },
+      resolvedModel: { ...DEFAULT_KIMI_CODE_CONFIG.model },
+      modelExtras: {},
+      projectTrusted: false,
+      uploadCache: new Map(),
+      schemaCache: createToolSchemaCache(),
+      registersProvider: false,
+    };
+  }
+
+  // Scripted response: a role/text delta, then a chunk carrying usage ONLY at
+  // choices[0].usage — critically, the chunk omits the top-level `usage` key
+  // entirely (not null, not {}), since the fork's fallback is gated by
+  // `!chunk.usage` and a present-but-empty object would still short-circuit
+  // it and make this test pass for the wrong reason.
+  function sseWithChoiceLevelUsage(): Response {
+    const chunk = (body: Record<string, unknown>) =>
+      `data: ${JSON.stringify({
+        id: "c",
+        object: "chat.completion.chunk",
+        created: 1,
+        model: "kimi",
+        ...body,
+      })}\n\n`;
+    const body =
+      chunk({ choices: [{ index: 0, delta: { role: "assistant", content: "hi" } }] }) +
+      chunk({
+        choices: [
+          {
+            index: 0,
+            delta: {},
+            finish_reason: "stop",
+            usage: { prompt_tokens: 1234, completion_tokens: 567 },
+          },
+        ],
+      }) +
+      "data: [DONE]\n\n";
+    return new Response(body, {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    });
+  }
+
+  async function drainToDone(
+    stream: AsyncIterable<{
+      type: string;
+      message?: { usage?: { input: number; output: number } };
+    }>,
+  ): Promise<{ input: number; output: number }> {
+    for await (const event of stream) {
+      if (event.type === "done") {
+        assert.ok(event.message?.usage, "expected a usage field on the done event's message");
+        return event.message.usage;
+      }
+    }
+    throw new Error("stream ended without a done event");
+  }
+
+  it("captures usage from choices[0].usage when chunk.usage is absent", async () => {
+    const state = makeState();
+    const fetchStub: typeof fetch = async () => sseWithChoiceLevelUsage();
+
+    const usage = await drainToDone(
+      createKimiStreamSimple(state)(
+        overrideModel,
+        { messages: [] },
+        { apiKey: "test-key", fetch: fetchStub },
+      ),
+    );
+
+    // Exact distinctive values (not just > 0) so the test discriminates
+    // "captured from choices[0].usage" from "something else zero-filled it".
+    assert.equal(usage.input, 1234);
+    assert.equal(usage.output, 567);
   });
 });

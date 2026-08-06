@@ -16,6 +16,43 @@ All live suites require `KIMI_API_KEY`. `scripts/test_e2e.sh` is the run-all ent
 KIMI_API_KEY=sk-... ./scripts/test_e2e.sh
 ```
 
+The two `node:test` live suites take a subscription bearer instead. Pi will mint one from its own
+credential store (refreshing under its lock — never read `~/.pi/agent/auth.json` directly):
+
+```bash
+KIMI_LIVE=1 KIMI_LIVE_BEARER="$(pi auth print-bearer-token --model k3 --provider kimi-coding --min-expiry 2m)" \
+  node --test tests/live-contracts.test.ts tests/live-e2e.test.ts
+```
+
+Kimi access tokens are short-lived (~15 minutes), so a `--min-expiry` above their remaining
+lifetime fails with `Failed to resolve credential` rather than forcing a refresh — keep it small.
+
+### Known live-run caveats (observed 2026-08-06)
+
+| Symptom | Cause | Action |
+| --- | --- | --- |
+| `moonshot fetch` fails with `500 server_error` | The Moonshot `/fetch` service was returning `server_error` for every URL (bare `curl` reproduces it); `/search` was unaffected | Server-side outage — no package change; re-run when the service recovers |
+| `deferred tools` fails on a K2.7 model | The server rejects `messages[].tools` on `kimi-for-coding`/`-highspeed` with `400 tokenization failed` | Expected: the probe runs on `k3`. See the README deferred-tools note |
+| `/files` upload returns `500` for a hand-crafted minimal PNG | Content-specific server rejection; well-formed encodings up to 12 MiB upload fine | Keep image fixtures as real encoder output |
+
+### Native vs override framing (WS-J)
+
+The full live matrix (plan §7 WS-J) runs in **`kimi-override` mode as the operative path** —
+that is the transport most likely to drift from the official `kimi-code` CLI's own wire shape,
+since it is this package's own clone/registration logic, not a passthrough. **`native` mode is
+the regression baseline** — a much thinner surface (a `{api, streamSimple}` overlay on Pi's own
+provider), exercised to confirm the companion overlay itself does not diverge from Pi's native
+request/response shape.
+
+**Known gap:** several of the scripts below (`smoke.sh`, `provider-payload.sh`,
+`cache/parameters.sh`, `cache/identity.sh`) still set `KIMI_CODE_PROTOCOL` to select a wire
+protocol. That env var predates the `provider.mode` design (plan PR 7) and **`config.ts` no
+longer reads it at all** — setting it in these scripts today is a silent no-op; the scripts
+always exercise whatever `provider.mode` the ambient config resolves to. This is a stale-test-infra
+finding recorded here rather than fixed in this PR (docs-only scope) — a follow-up needs to
+reparametrize these scripts by writing a `provider.mode` config file (or passing
+`KimiCode({provider:{mode}})` through a harness) instead of setting the retired env var.
+
 The cache suites issue many requests and some have long waits. Run an individual suite while investigating one behavior.
 
 | Suite                                     | Purpose                                                                                                                       |
@@ -26,7 +63,7 @@ The cache suites issue many requests and some have long waits. Run an individual
 | `scripts/e2e/thinking-effort-contract.sh` | Uses `/v1/models` to select a server-declared effort, then verifies `thinking.effort` is accepted on selected protocols.      |
 | `scripts/e2e/provider-payload.sh`         | Captures Pi's wire payload and asserts model identity, `thinking.type`, nested effort, and removal of `reasoning_effort`.     |
 | `scripts/e2e/file-upload.sh`              | Uploads a large image and verifies an `ms://` reference with the OpenAI endpoint.                                             |
-| `scripts/e2e/cache/*.sh`                  | Focused cache probes, grouped by TTL, mechanisms, identity, prefix behavior, parameters, and multimodal/concurrency behavior. |
+| `scripts/e2e/cache/*.sh`                  | Focused cache probes, grouped by TTL, mechanisms, identity, prefix behavior, parameters, and multimodal/concurrency behavior. `prompt_cache_key` is **not a cache authority** — this package stopped auto-injecting it from `sessionId` (plan PR 5); Kimi's cache is content-based, keyed purely by prompt prefix. These probes measure prefix/TTL/identity behavior, not the effect of any client-supplied key. See [docs/caching.md](caching.md) for the measured mechanism. |
 
 `./scripts/list_models.sh` remains as a compatibility entry point for `scripts/e2e/model-contract.sh`. `./scripts/test_payload_thinking.sh` remains as a compatibility entry point for `scripts/e2e/thinking-effort-contract.sh`.
 

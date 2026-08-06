@@ -2,8 +2,10 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { PROVIDER_ID } from "./constants.ts";
+import type { IdentityMode } from "./identity-modes.ts";
+import { KIMI_PROMPT_ADDENDA } from "./prompt-addenda.ts";
 
-export const KIMI_TOOL_NAMES = ["moonshot_search", "moonshot_fetch", "kimi_datasource"] as const;
+export const KIMI_TOOL_NAMES = ["moonshot_search", "moonshot_fetch"] as const;
 
 export type KimiToolName = (typeof KIMI_TOOL_NAMES)[number];
 
@@ -27,8 +29,6 @@ export interface ModelGeneration {
 }
 
 export interface ModelConfig {
-  contextWindow: number;
-  maxTokens: number;
   input: KimiInputModality[];
   reasoning: boolean;
   reasoningMap: ModelReasoningMap;
@@ -37,22 +37,57 @@ export interface ModelConfig {
 }
 
 export interface KimiResolvedModelConfig extends ModelConfig {
+  // Per-request values only (§4.4): buildKimiRequestModelConfig always
+  // overwrites both from the request model, so nothing in config.ts ever
+  // authors a native context/output default (WS-H — "no key that nothing
+  // consumes", DoD — "no native value hardcoded"). Set here only from
+  // extras.contextLength when the catalog advertises it (src/models.ts
+  // resolveKimiModelConfig).
+  contextWindow?: number;
+  maxTokens?: number;
   supportsThinkingType?: "only" | "no" | "both";
   supportEfforts?: string[];
   defaultEffort?: string;
+}
+
+// "native" (default): the package registers a minimal overlay on Pi's builtin
+// kimi-coding provider (api + streamSimple only) and reuses Pi's own models,
+// auth, and base URL untouched. "kimi-override": the package snapshots the
+// native models once, clones them onto the openai-completions transport at
+// /coding/v1, and overlays server-advertised catalog fields. Never inferred
+// from `protocol` (D3) — an explicit, deliberate opt-in only.
+export type KimiCodeProviderMode = "native" | "kimi-override";
+
+// [services] (WS-G/WS-H, plan PR 7): per-service base URL and auth
+// reference for the Moonshot tools. `authRef` is always a *reference* —
+// `env:VAR` (read from process.env) or a named Pi credential resolved
+// through getProviderAuth(authRef) — never a raw secret value (I4). No
+// `apiKey`/`key` field exists on this shape; validateServicesConfig
+// actively rejects one.
+export type KimiServiceName = "search" | "fetch";
+
+export interface KimiServiceConfig {
+  baseUrl?: string;
+  authRef?: string;
 }
 
 export interface KimiCodeConfig {
   model: ModelConfig;
   tools: Record<KimiToolName, { enabled: boolean; default_collapsed: boolean }>;
   uploads: { thresholdBytes: number };
-  protocol: "openai" | "anthropic";
+  // Longest-edge ceiling (px) for the image compression ladder. Applied before
+  // the upload threshold, which then acts on the compressed bytes.
+  image: { max_edge_px: number };
+  provider: { mode: KimiCodeProviderMode; identityHeaders: IdentityMode };
+  services: Record<KimiServiceName, KimiServiceConfig>;
+  // System-prompt addenda (WS-L, plan PR 6). Keyed by PromptAddendum.id; a
+  // present key not enabled explicitly (or absent entirely) means off. Never
+  // env-overridable — enablement is a deliberate, file-only opt-in.
+  prompts: Record<string, { enabled: boolean }>;
 }
 
 export type KimiCodeConfigPatch = Partial<{
   model: Partial<{
-    contextWindow: unknown;
-    maxTokens: unknown;
     input: unknown;
     reasoning: unknown;
     reasoningMap: unknown;
@@ -61,13 +96,14 @@ export type KimiCodeConfigPatch = Partial<{
   }>;
   tools: Partial<Record<KimiToolName, Partial<{ enabled: unknown; default_collapsed: unknown }>>>;
   uploads: Partial<{ thresholdBytes: unknown }>;
-  protocol: unknown;
+  image: Partial<{ max_edge_px: unknown }>;
+  provider: Partial<{ mode: unknown; identityHeaders: unknown }>;
+  services: Partial<Record<KimiServiceName, Partial<{ baseUrl: unknown; authRef: unknown }>>>;
+  prompts: Partial<Record<string, Partial<{ enabled: unknown }>>>;
 }>;
 
 export interface KimiCodeConfigSources {
   model: {
-    contextWindow: KimiConfigSource;
-    maxTokens: KimiConfigSource;
     input: KimiConfigSource;
     reasoning: KimiConfigSource;
     reasoningMap: KimiConfigSource;
@@ -80,7 +116,9 @@ export interface KimiCodeConfigSources {
   };
   tools: Record<KimiToolName, { enabled: KimiConfigSource; default_collapsed: KimiConfigSource }>;
   uploads: { thresholdBytes: KimiConfigSource };
-  protocol: KimiConfigSource;
+  image: { max_edge_px: KimiConfigSource };
+  provider: { mode: KimiConfigSource; identityHeaders: KimiConfigSource };
+  services: Record<KimiServiceName, { baseUrl: KimiConfigSource; authRef: KimiConfigSource }>;
 }
 
 export interface LoadKimiCodeConfigOptions {
@@ -88,6 +126,14 @@ export interface LoadKimiCodeConfigOptions {
   home: string;
   env?: NodeJS.ProcessEnv;
   includeProject?: boolean;
+  // Defense-in-depth (WS-H, plan PR 7) on top of includeProject's whole-layer
+  // gate: when the project layer IS included but this is explicitly false,
+  // SENSITIVE_PROJECT_KEYS are stripped from it before merging. Defaults to
+  // true (trusted) — today `includeProject: projectTrusted` at the call site
+  // (index.ts) means "included" already implies "trusted", so this strip is
+  // a no-op belt unless a future caller sets includeProject:true with
+  // projectTrusted:false explicitly (see R2).
+  projectTrusted?: boolean;
 }
 
 export class ConfigError extends Error {
@@ -110,10 +156,19 @@ function makeDefaultTools(): KimiCodeConfig["tools"] {
   return tools;
 }
 
+// Keeps DEFAULT_KIMI_CODE_CONFIG.prompts in sync with the addendum catalog:
+// one { enabled: false } entry per KIMI_PROMPT_ADDENDA id (WS-L "every
+// addendum ships OFF until proven").
+export function defaultPromptsConfig(): KimiCodeConfig["prompts"] {
+  const prompts: KimiCodeConfig["prompts"] = {};
+  for (const addendum of KIMI_PROMPT_ADDENDA) {
+    prompts[addendum.id] = { enabled: false };
+  }
+  return prompts;
+}
+
 export const DEFAULT_KIMI_CODE_CONFIG: KimiCodeConfig = {
   model: {
-    contextWindow: 262144,
-    maxTokens: 32000,
     input: ["text", "image"],
     reasoning: true,
     reasoningMap: {
@@ -131,26 +186,11 @@ export const DEFAULT_KIMI_CODE_CONFIG: KimiCodeConfig = {
   },
   tools: makeDefaultTools(),
   uploads: { thresholdBytes: 1048576 },
-  protocol: "openai",
+  image: { max_edge_px: 2000 },
+  provider: { mode: "native", identityHeaders: "native" },
+  services: { search: {}, fetch: {} },
+  prompts: defaultPromptsConfig(),
 };
-
-let runtimeOverride: KimiCodeConfigPatch = {};
-
-export function setRuntimeKimiCodeConfigOverride(patch: KimiCodeConfigPatch): void {
-  runtimeOverride = mergeConfigPatch(runtimeOverride, patch);
-}
-
-export function replaceRuntimeKimiCodeConfigOverride(patch: KimiCodeConfigPatch): void {
-  runtimeOverride = patch;
-}
-
-export function clearRuntimeKimiCodeConfigOverride(): void {
-  runtimeOverride = {};
-}
-
-export function getRuntimeKimiCodeConfigOverride(): KimiCodeConfigPatch {
-  return clone(runtimeOverride) as KimiCodeConfigPatch;
-}
 
 export function getGlobalKimiCodeConfigPath(home: string): string {
   return join(home, PI_CONFIG_DIR_NAME, "providers", PROVIDER_ID, "config.json");
@@ -227,9 +267,6 @@ function mergeConfigPatch<T extends Record<string, unknown>>(
 function envConfigPatch(env: NodeJS.ProcessEnv): KimiCodeConfigPatch {
   const patch: KimiCodeConfigPatch = {};
 
-  const maxContext = parsePositiveNumber(env.KIMI_MODEL_MAX_CONTEXT_SIZE);
-  if (maxContext !== undefined) patch.model = { ...patch.model, contextWindow: maxContext };
-
   const temp = parseFiniteNumber(env.KIMI_MODEL_TEMPERATURE);
   const topP = parseFiniteNumber(env.KIMI_MODEL_TOP_P);
   const maxCompletionTokens = parsePositiveNumber(env.KIMI_MODEL_MAX_COMPLETION_TOKENS);
@@ -254,8 +291,8 @@ function envConfigPatch(env: NodeJS.ProcessEnv): KimiCodeConfigPatch {
   const uploadThreshold = parsePositiveNumber(env.KIMI_CODE_UPLOAD_THRESHOLD_BYTES);
   if (uploadThreshold !== undefined) patch.uploads = { thresholdBytes: uploadThreshold };
 
-  const protocol = env.KIMI_CODE_PROTOCOL?.trim();
-  if (protocol) patch.protocol = protocol;
+  const imageMaxEdge = parsePositiveNumber(env.KIMI_IMAGE_MAX_EDGE_PX);
+  if (imageMaxEdge !== undefined) patch.image = { max_edge_px: imageMaxEdge };
 
   const capabilities = env.KIMI_MODEL_CAPABILITIES;
   if (capabilities) {
@@ -310,13 +347,26 @@ function requireBoolean(raw: unknown, configPath: string, pointer: string): bool
   return fail(configPath, pointer, `expected a boolean, got ${JSON.stringify(raw)}`);
 }
 
-function requireProtocol(
+function requireProviderMode(
   raw: unknown,
   configPath: string,
   pointer: string,
-): KimiCodeConfig["protocol"] {
-  if (raw === "openai" || raw === "anthropic") return raw;
-  return fail(configPath, pointer, `expected "openai" | "anthropic", got ${JSON.stringify(raw)}`);
+): KimiCodeProviderMode {
+  if (raw === "native" || raw === "kimi-override") return raw;
+  return fail(
+    configPath,
+    pointer,
+    `expected "native" | "kimi-override", got ${JSON.stringify(raw)}`,
+  );
+}
+
+function requireIdentityMode(raw: unknown, configPath: string, pointer: string): IdentityMode {
+  if (raw === "native" || raw === "minimal" || raw === "kimi-code-compatible") return raw;
+  return fail(
+    configPath,
+    pointer,
+    `expected "native" | "minimal" | "kimi-code-compatible", got ${JSON.stringify(raw)}`,
+  );
 }
 
 function requireInputArray(raw: unknown, configPath: string, pointer: string): KimiInputModality[] {
@@ -383,12 +433,6 @@ function requireGeneration(raw: unknown, configPath: string, pointer: string): M
 function validateModelConfig(raw: unknown, configPath: string, pointer: string): ModelConfig {
   const model = requireRecord(raw, configPath, pointer);
   return {
-    contextWindow: requirePositiveNumber(
-      model.contextWindow,
-      configPath,
-      `${pointer}/contextWindow`,
-    ),
-    maxTokens: requirePositiveNumber(model.maxTokens, configPath, `${pointer}/maxTokens`),
     input: requireInputArray(model.input, configPath, `${pointer}/input`),
     reasoning: requireBoolean(model.reasoning, configPath, `${pointer}/reasoning`),
     reasoningMap: requireReasoningMap(model.reasoningMap, configPath, `${pointer}/reasoningMap`),
@@ -433,7 +477,118 @@ export function validateKimiCodeConfig(
         "/uploads/thresholdBytes",
       ),
     },
-    protocol: requireProtocol(config.protocol, configPath, "/protocol"),
+    image: {
+      max_edge_px: requirePositiveNumber(
+        requireRecord(config.image, configPath, "/image").max_edge_px,
+        configPath,
+        "/image/max_edge_px",
+      ),
+    },
+    provider: validateProviderConfig(config.provider, configPath, "/provider"),
+    // Migration: a config predating `services` (or one that omits it)
+    // defaults to both services empty (no baseUrl/authRef override).
+    services: validateServicesConfig(
+      config.services ?? { search: {}, fetch: {} },
+      configPath,
+      "/services",
+    ),
+    // Migration: a config predating `prompts` (or one that omits it) defaults
+    // to all-off, mirroring the provider.identityHeaders precedent above.
+    // Unknown addendum ids are accepted and preserved (forward-compat) —
+    // buildKimiPromptAddendum iterates the catalog, not the config keys, so an
+    // unrecognized id is simply never applied.
+    prompts: validatePromptsConfig(
+      config.prompts ?? defaultPromptsConfig(),
+      configPath,
+      "/prompts",
+    ),
+  };
+}
+
+const KIMI_SERVICE_NAMES = ["search", "fetch"] as const satisfies readonly KimiServiceName[];
+
+function requireOptionalNonEmptyString(
+  raw: unknown,
+  configPath: string,
+  pointer: string,
+): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw === "string" && raw.length > 0) return raw;
+  return fail(configPath, pointer, `expected a non-empty string, got ${JSON.stringify(raw)}`);
+}
+
+function validateServicesConfig(
+  raw: unknown,
+  configPath: string,
+  pointer: string,
+): KimiCodeConfig["services"] {
+  const services = requireRecord(raw, configPath, pointer);
+  const result = {} as KimiCodeConfig["services"];
+  for (const name of KIMI_SERVICE_NAMES) {
+    const entryPointer = `${pointer}/${name}`;
+    const service = requireRecord(services[name] ?? {}, configPath, entryPointer);
+    // I4: raw service API keys must never be persisted — an `apiKey`/`key`
+    // field is rejected outright, naming `authRef` (env:VAR or a named Pi
+    // credential) as the only supported way to point at a credential.
+    for (const rejectedKey of ["apiKey", "key"] as const) {
+      if (Object.hasOwn(service, rejectedKey)) {
+        fail(
+          configPath,
+          `${entryPointer}/${rejectedKey}`,
+          "raw service API keys are not supported; use `authRef` " +
+            '("env:VAR" or a named Pi credential) instead',
+        );
+      }
+    }
+    const entry: KimiServiceConfig = {};
+    const baseUrl = requireOptionalNonEmptyString(
+      service.baseUrl,
+      configPath,
+      `${entryPointer}/baseUrl`,
+    );
+    if (baseUrl !== undefined) entry.baseUrl = baseUrl;
+    const authRef = requireOptionalNonEmptyString(
+      service.authRef,
+      configPath,
+      `${entryPointer}/authRef`,
+    );
+    if (authRef !== undefined) entry.authRef = authRef;
+    result[name] = entry;
+  }
+  return result;
+}
+
+function validatePromptsConfig(
+  raw: unknown,
+  configPath: string,
+  pointer: string,
+): KimiCodeConfig["prompts"] {
+  const record = requireRecord(raw, configPath, pointer);
+  const result: KimiCodeConfig["prompts"] = {};
+  for (const [id, value] of Object.entries(record)) {
+    const entryPointer = `${pointer}/${id}`;
+    const entry = requireRecord(value, configPath, entryPointer);
+    result[id] = { enabled: requireBoolean(entry.enabled, configPath, `${entryPointer}/enabled`) };
+  }
+  return result;
+}
+
+function validateProviderConfig(
+  raw: unknown,
+  configPath: string,
+  pointer: string,
+): KimiCodeConfig["provider"] {
+  const provider = requireRecord(raw, configPath, pointer);
+  return {
+    mode: requireProviderMode(provider.mode, configPath, `${pointer}/mode`),
+    // Migration: a config predating identityHeaders (or one that simply omits
+    // it) defaults to native. A present-but-unknown value still fails with the
+    // /provider/identityHeaders pointer.
+    identityHeaders: requireIdentityMode(
+      provider.identityHeaders ?? "native",
+      configPath,
+      `${pointer}/identityHeaders`,
+    ),
   };
 }
 
@@ -468,8 +623,6 @@ function buildSources(
   }
   return {
     model: {
-      contextWindow: sourceForPath(layers, ["model", "contextWindow"]),
-      maxTokens: sourceForPath(layers, ["model", "maxTokens"]),
       input: sourceForPath(layers, ["model", "input"]),
       reasoning: sourceForPath(layers, ["model", "reasoning"]),
       reasoningMap: sourceForPath(layers, ["model", "reasoningMap"]),
@@ -482,8 +635,67 @@ function buildSources(
     },
     tools,
     uploads: { thresholdBytes: sourceForPath(layers, ["uploads", "thresholdBytes"]) },
-    protocol: sourceForPath(layers, ["protocol"]),
+    image: { max_edge_px: sourceForPath(layers, ["image", "max_edge_px"]) },
+    provider: {
+      mode: sourceForPath(layers, ["provider", "mode"]),
+      identityHeaders: sourceForPath(layers, ["provider", "identityHeaders"]),
+    },
+    services: {
+      search: {
+        baseUrl: sourceForPath(layers, ["services", "search", "baseUrl"]),
+        authRef: sourceForPath(layers, ["services", "search", "authRef"]),
+      },
+      fetch: {
+        baseUrl: sourceForPath(layers, ["services", "fetch", "baseUrl"]),
+        authRef: sourceForPath(layers, ["services", "fetch", "authRef"]),
+      },
+    },
   };
+}
+
+// Sensitive project-config paths (WS-H, plan PR 7): a project config cannot
+// set the provider mode/identity or per-service endpoints/auth before trust.
+// mode = provider.mode; headers/identity = provider.identityHeaders;
+// endpoints = the new injectable services.*.baseUrl; authRef included
+// defensively (R2).
+export const SENSITIVE_PROJECT_KEYS: readonly (readonly string[])[] = [
+  ["provider", "mode"],
+  ["provider", "identityHeaders"],
+  ["services", "search", "baseUrl"],
+  ["services", "fetch", "baseUrl"],
+  ["services", "search", "authRef"],
+  ["services", "fetch", "authRef"],
+];
+
+function deletePath(
+  config: Record<string, unknown>,
+  path: readonly string[],
+): Record<string, unknown> {
+  const [head, ...rest] = path;
+  if (head === undefined || !Object.hasOwn(config, head)) return config;
+  if (rest.length === 0) {
+    const next = { ...config };
+    delete next[head];
+    return next;
+  }
+  const child = config[head];
+  if (!isRecord(child)) return config;
+  return { ...config, [head]: deletePath(child, rest) };
+}
+
+// Strips every SENSITIVE_PROJECT_KEYS path from an untrusted project layer.
+// Belt-and-suspenders on top of the primary guarantee (the whole project
+// layer is omitted while untrusted, includeProject: projectTrusted at the
+// call site) — makes the per-key contract explicit and independently
+// testable even if the whole-layer gate is ever relaxed (R2).
+export function stripSensitiveProjectConfig(
+  projectConfig: Record<string, unknown>,
+): Record<string, unknown> {
+  let result = projectConfig;
+  for (const path of SENSITIVE_PROJECT_KEYS) {
+    result = deletePath(result, path);
+  }
+  return result;
 }
 
 function loadLayers(
@@ -493,32 +705,83 @@ function loadLayers(
     { source: "home", config: readConfigFile(getGlobalKimiCodeConfigPath(options.home)) },
   ];
   if (options.includeProject !== false) {
-    layers.push({
-      source: "project",
-      config: readConfigFile(getProjectKimiCodeConfigPath(options.cwd)),
-    });
+    const projectTrusted = options.projectTrusted ?? true;
+    let projectConfig = readConfigFile(getProjectKimiCodeConfigPath(options.cwd));
+    if (!projectTrusted) projectConfig = stripSensitiveProjectConfig(projectConfig);
+    layers.push({ source: "project", config: projectConfig });
   }
-  layers.push(
-    {
-      source: "env",
-      config: envConfigPatch(options.env ?? process.env) as Record<string, unknown>,
-    },
-    { source: "runtime", config: runtimeOverride as Record<string, unknown> },
-  );
+  layers.push({
+    source: "env",
+    config: envConfigPatch(options.env ?? process.env) as Record<string, unknown>,
+  });
   return layers;
+}
+
+// D10: kimi_datasource was removed in favor of the official Kimi datasource MCP
+// plugin. validateToolsConfig only reads KIMI_TOOL_NAMES, so a lingering
+// `tools.kimi_datasource` key is silently ignored and the config still loads —
+// but warn once so users know their key is a no-op and where the tool went. The
+// dedupe is process-global (not per file/path): the notice is documentation, not
+// a per-reload diagnostic, and config reloads on every settings change.
+let datasourceMigrationNoticeShown = false;
+
+function warnDatasourceRemovedOnce(merged: Record<string, unknown>): void {
+  const tools = merged.tools;
+  if (!isRecord(tools) || !Object.hasOwn(tools, "kimi_datasource")) return;
+  if (datasourceMigrationNoticeShown) return;
+  datasourceMigrationNoticeShown = true;
+  console.warn(
+    "[kimi-coding] The built-in kimi_datasource tool has been removed; its " +
+      "`tools.kimi_datasource` config key is ignored. Install the official Kimi " +
+      "datasource MCP plugin to keep those datasource APIs.",
+  );
+}
+
+// Legacy `protocol` migration (§7 WS-H, plan PR 7): `protocol` chose a base
+// URL only; that role now belongs to `provider.mode` ("kimi-override" selects
+// the openai-completions transport at /coding/v1, "native" reuses Pi's own
+// kimi-coding provider untouched). Never inferred (D3) — a config that still
+// carries `protocol` in a file is warned once and the key is simply ignored
+// (config stays valid); a caller that passes `protocol` programmatically
+// (KimiCode({ protocol }) or loadKimiCodeConfig's overrides argument) gets a
+// hard validation error instead, since that is a code change under the
+// caller's direct control, not a stale file a warning can defer.
+export const LEGACY_PROTOCOL_MIGRATION_MESSAGE =
+  'The `protocol` config key has been removed. Use `provider.mode: "kimi-override"` to select ' +
+  "the openai-completions transport at /coding/v1 (or leave `provider.mode` unset for native " +
+  "mode, which reuses Pi's own kimi-coding provider).";
+
+// Process-global one-time dedupe, mirroring warnDatasourceRemovedOnce above:
+// the notice is documentation, not a per-reload diagnostic.
+let protocolMigrationNoticeShown = false;
+
+function warnLegacyProtocolOnce(merged: Record<string, unknown>): void {
+  if (!Object.hasOwn(merged, "protocol")) return;
+  if (protocolMigrationNoticeShown) return;
+  protocolMigrationNoticeShown = true;
+  console.warn(`[kimi-coding] ${LEGACY_PROTOCOL_MIGRATION_MESSAGE}`);
 }
 
 export function loadKimiCodeConfig(
   options: LoadKimiCodeConfigOptions,
   overrides?: KimiCodeConfigPatch,
 ): KimiCodeConfig {
+  if (overrides && Object.hasOwn(overrides, "protocol")) {
+    throw new ConfigError(LEGACY_PROTOCOL_MIGRATION_MESSAGE, "<programmatic>");
+  }
   let merged = clone(DEFAULT_KIMI_CODE_CONFIG) as unknown as Record<string, unknown>;
   for (const layer of loadLayers(options)) {
     merged = mergeConfigPatch(merged, layer.config);
   }
+  // Checked on the file+env merge, before overrides are applied: overrides
+  // never legitimately carry `protocol` (guarded above), so this only ever
+  // catches a file layer in practice (envConfigPatch no longer reads
+  // KIMI_CODE_PROTOCOL into `protocol` at all).
+  warnLegacyProtocolOnce(merged);
   if (overrides) {
     merged = mergeConfigPatch(merged, overrides as Record<string, unknown>);
   }
+  warnDatasourceRemovedOnce(merged);
   return validateKimiCodeConfig(merged);
 }
 

@@ -1,90 +1,30 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 
 import { isKimiProjectConfigApproved } from "../src/project-trust.ts";
 
-function tempDir(name: string): string {
-  return mkdtempSync(join(tmpdir(), `${name}-`));
-}
-
-async function withAgentDir<T>(agentDir: string, fn: () => T | Promise<T>): Promise<T> {
-  const originalDir = process.env.PI_CODING_AGENT_DIR;
-  process.env.PI_CODING_AGENT_DIR = agentDir;
-  try {
-    return await fn();
-  } finally {
-    if (originalDir === undefined) {
-      delete process.env.PI_CODING_AGENT_DIR;
-    } else {
-      process.env.PI_CODING_AGENT_DIR = originalDir;
-    }
-  }
-}
-
-describe("isKimiProjectConfigApproved", () => {
-  it("keeps trusted behavior when Pi has no project trust API", async () => {
-    assert.equal(await isKimiProjectConfigApproved({}, tempDir("kimi-project-trust-cwd")), true);
+describe("isKimiProjectConfigApproved (synchronous, plan PR 7 — fork ctx.isProjectTrusted())", () => {
+  it("returns true when the ctx has no isProjectTrusted API", () => {
+    assert.equal(isKimiProjectConfigApproved({}), true);
+    assert.equal(isKimiProjectConfigApproved(undefined), true);
   });
 
-  it("blocks project config when the current Pi session is untrusted", async () => {
-    assert.equal(
-      await isKimiProjectConfigApproved(
-        { isProjectTrusted: () => false },
-        tempDir("kimi-project-trust-cwd"),
-      ),
-      false,
-    );
+  it("returns false when the current Pi session is untrusted", () => {
+    assert.equal(isKimiProjectConfigApproved({ isProjectTrusted: () => false }), false);
   });
 
-  it("fails closed when the Pi project trust callback throws", async () => {
+  it("returns true when the current Pi session is trusted", () => {
+    assert.equal(isKimiProjectConfigApproved({ isProjectTrusted: () => true }), true);
+  });
+
+  it("fails closed when the Pi project trust callback throws", () => {
     assert.equal(
-      await isKimiProjectConfigApproved(
-        {
-          isProjectTrusted: () => {
-            throw new Error("trust unavailable");
-          },
+      isKimiProjectConfigApproved({
+        isProjectTrusted: () => {
+          throw new Error("trust unavailable");
         },
-        tempDir("kimi-project-trust-cwd"),
-      ),
+      }),
       false,
-    );
-  });
-
-  it("requires saved Pi project trust when the trust store API is available", async () => {
-    const piExports = (await import("@earendil-works/pi-coding-agent")) as Record<string, unknown>;
-    const ProjectTrustStore = piExports.ProjectTrustStore as
-      | (new (agentDir: string) => { set(cwd: string, trusted: boolean): void })
-      | undefined;
-    if (!ProjectTrustStore) return;
-
-    const cwd = tempDir("kimi-project-trust-cwd");
-    const agentDir = tempDir("kimi-project-trust-agent");
-    const ctx = { isProjectTrusted: () => true };
-
-    await withAgentDir(agentDir, async () => {
-      assert.equal(await isKimiProjectConfigApproved(ctx, cwd), false);
-
-      new ProjectTrustStore(agentDir).set(cwd, true);
-      assert.equal(await isKimiProjectConfigApproved(ctx, cwd), true);
-
-      new ProjectTrustStore(agentDir).set(cwd, false);
-      assert.equal(await isKimiProjectConfigApproved(ctx, cwd), false);
-    });
-  });
-
-  it("keeps Pi 0.78 fallback when the trust store API is unavailable", async () => {
-    const piExports = (await import("@earendil-works/pi-coding-agent")) as Record<string, unknown>;
-    if (piExports.ProjectTrustStore) return;
-
-    assert.equal(
-      await isKimiProjectConfigApproved(
-        { isProjectTrusted: () => true },
-        tempDir("kimi-project-trust-cwd"),
-      ),
-      true,
     );
   });
 });

@@ -2,7 +2,23 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { optimizeToolSchemas, resetToolSchemaCache } from "../src/schema-dedup.ts";
+import {
+  createToolSchemaCache,
+  optimizeToolSchemas as optimizeToolSchemasWithCache,
+} from "../src/tool-schema.ts";
+import { normalizeKimiToolSchema } from "../src/vendor/kimi-code/kosong/provider/providers/kimi/kimi-schema.ts";
+
+// WS-F made the memo cache instance-owned (a required-ish argument). These
+// suites were written against the former module-global, so wrap the API in a
+// test-local cache that resetToolSchemaCache() swaps out — reproducing the old
+// process-global semantics at test scope with zero call-site churn.
+let cache = createToolSchemaCache();
+function resetToolSchemaCache(): void {
+  cache = createToolSchemaCache();
+}
+function optimizeToolSchemas(tools: unknown[]): unknown[] {
+  return optimizeToolSchemasWithCache(tools, cache);
+}
 
 const KIMI_PER_TOOL_LIMIT = 15_000;
 
@@ -55,17 +71,25 @@ describe("deduplicateSchema", () => {
     assert.ok(jsonSize(normalized.function.parameters) < KIMI_PER_TOOL_LIMIT);
   });
 
-  it("does not modify tools already under the threshold", () => {
+  it("normalizes small tools via the vendored dialect without a dedup post-pass", () => {
+    // New adapter contract (R1): normalizeKimiToolSchema (deref + type
+    // completion) runs on every OpenAI-shaped tool; the $defs/$ref dedup
+    // post-pass fires only when the normalized schema still exceeds the safe
+    // threshold. Under-limit tools therefore equal the plain vendored
+    // normalization with no dedup extraction applied.
     const small = corpus.filter((t) => jsonSize(t.function.parameters) <= KIMI_PER_TOOL_LIMIT);
     assert.ok(small.length > 0);
 
     resetToolSchemaCache();
     const result = optimizeToolSchemas(small.map((t) => structuredClone(t)));
     for (let i = 0; i < small.length; i++) {
+      const expected = normalizeKimiToolSchema(
+        structuredClone(small[i].function.parameters) as Record<string, unknown>,
+      );
       assert.deepStrictEqual(
         (result[i] as CorpusTool).function.parameters,
-        small[i].function.parameters,
-        `${small[i].function.name} should be unchanged`,
+        expected,
+        `${small[i].function.name} should equal the plain vendored normalization`,
       );
     }
   });
@@ -119,7 +143,11 @@ describe("deduplicateSchema", () => {
     assert.deepStrictEqual(offenders, []);
   });
 
-  it("merges with existing $defs without collision", () => {
+  it("dedup post-pass mints fresh non-colliding $defs on an oversized schema", () => {
+    // normalizeKimiToolSchema derefs, so any pre-existing unreferenced $defs is
+    // inlined/removed before the dedup post-pass runs; the post-pass then mints
+    // fresh d0/d1/... keys for the repeated fragments. This asserts the
+    // collision-free key minting on a schema that is oversized after deref.
     resetToolSchemaCache();
     const repeated = {
       type: "object",
@@ -129,13 +157,13 @@ describe("deduplicateSchema", () => {
         extra: { type: "string", description: "x".repeat(200) },
       },
     };
-    const schema = {
+    const schema: Record<string, unknown> = {
       type: "object",
-      $defs: { existing: { type: "string", description: "pre-existing def" } },
       properties: {} as Record<string, unknown>,
     };
+    const props = schema.properties as Record<string, unknown>;
     for (let i = 0; i < 200; i++) {
-      schema.properties[`p${i}`] = JSON.parse(JSON.stringify(repeated));
+      props[`p${i}`] = JSON.parse(JSON.stringify(repeated));
     }
 
     const tools = [
@@ -146,8 +174,11 @@ describe("deduplicateSchema", () => {
       .parameters as Record<string, unknown>;
     const defs = params.$defs as Record<string, unknown>;
 
-    assert.ok(defs.existing, "pre-existing $defs entry should be preserved");
-    assert.ok(Object.keys(defs).length > 1);
+    assert.ok(defs, "dedup should introduce $defs on an oversized schema");
+    assert.ok(Object.keys(defs).length >= 1);
+    assert.ok(jsonSize(params) < KIMI_PER_TOOL_LIMIT);
+    const uniqueKeys = new Set(Object.keys(defs));
+    assert.equal(uniqueKeys.size, Object.keys(defs).length, "def keys must be unique");
   });
 
   it("handles property names containing dots", () => {
@@ -339,7 +370,10 @@ describe("toolsFingerprint", () => {
     assert.notStrictEqual(result1, result2);
   });
 
-  it("returns original array when nothing to optimize", () => {
+  it("caches the normalized array across identical calls", () => {
+    // The adapter always canonicalizes via the vendored normalizer, so the
+    // first call returns a fresh array; a second identical call is served from
+    // the fingerprint cache (same reference).
     resetToolSchemaCache();
     const tools = [
       {
@@ -351,7 +385,18 @@ describe("toolsFingerprint", () => {
         },
       },
     ];
-    assert.strictEqual(optimizeToolSchemas(tools), tools);
+    const result1 = optimizeToolSchemas(tools);
+    const result2 = optimizeToolSchemas(tools);
+    assert.strictEqual(result1, result2);
+    const params = ((result1[0] as Record<string, unknown>).function as Record<string, unknown>)
+      .parameters;
+    assert.deepStrictEqual(
+      params,
+      normalizeKimiToolSchema({
+        type: "object",
+        properties: { a: { type: "string" } },
+      }),
+    );
   });
 
   it("tolerates non-serializable array entries", () => {

@@ -53,37 +53,27 @@ const streamSimpleOpenAICompletions: KimiStreamSimple =
   piAiRuntime.streamSimpleOpenAICompletions ??
   piAiRuntime.lazyApi?.(() => import(openAICompletionsModule)).streamSimple!;
 import {
-  DEFAULT_KIMI_CODE_CONFIG,
-  type KimiCodeConfig,
-  type KimiResolvedModelConfig,
-} from "./config.ts";
-
-import { ENV_KIMI_CODE_PROTOCOL, PROVIDER_ID, getApiProtocol, getBaseUrl } from "./constants.ts";
-import { getKimiProviderHeaders } from "./device.ts";
-import {
+  KIMI_LOGIN_REQUIRED_MESSAGE,
+  forceRefreshKimiAuth,
   isKimiAuthErrorMessage,
-  readStoredOAuthCredential,
-  refreshKimiAuthToken,
-} from "./oauth.ts";
+  stripBearer,
+} from "./auth.ts";
+import { DEFAULT_KIMI_CODE_CONFIG, type KimiResolvedModelConfig } from "./config.ts";
+
+import { NATIVE_KIMI_API, OVERRIDE_KIMI_API } from "./constants.ts";
+import { resolveKimiIdentityHeaders } from "./device.ts";
+import type { IdentityMode } from "./identity-modes.ts";
 import {
+  type JsonRecord,
+  type KimiPayloadContext,
   type Uploader,
   applyKimiPayloadMutations,
   isRecord,
   resolveCacheRetention,
   uploadKimiFile,
 } from "./payload.ts";
-
-interface KimiStreamRuntimeConfig {
-  model: KimiResolvedModelConfig;
-  protocol: KimiCodeConfig["protocol"];
-  uploads: KimiCodeConfig["uploads"];
-}
-
-let resolvedStore: KimiStreamRuntimeConfig | null = null;
-
-export function setStoreResolvedKimiConfig(config: KimiStreamRuntimeConfig): void {
-  resolvedStore = config;
-}
+import { KNOWN_REASONING_KEYS, type KimiRuntimeState } from "./runtime-state.ts";
+import { createToolSchemaCache } from "./tool-schema.ts";
 
 // =============================================================================
 // Event stream filter: suppress Kimi "(Empty response: ...)" text blocks
@@ -194,21 +184,19 @@ export async function* filterEmptyResponseStream(
 
 const KIMI_API_KEY_ENV_REFERENCES = new Set(["$KIMI_API_KEY", "${KIMI_API_KEY}"]);
 
-// On the normal request path pi resolves the provider credential through its
-// ModelRuntime and hands it to us. Callers that arrive through pi-ai's global
-// api registry (a bare agentLoop() with no streamFn) have no ModelRuntime
-// behind them and pass nothing, so read the same credential store pi itself
-// would have read instead of sending an unauthenticated request. Kept last so
-// an explicit key and the environment override keep their existing precedence.
-function getStoredKimiAccessToken(): string {
-  return readStoredOAuthCredential(PROVIDER_ID)?.access?.trim() || "";
-}
-
+// API-key users: Pi resolves the stored/env key and hands it in
+// options.apiKey. OAuth users: Pi leaves options.apiKey empty and hands the
+// bearer in options.headers.Authorization instead (§4.3) — the caller
+// (streamSimpleKimi) falls back to stripBearer(options?.headers?.Authorization)
+// for that case; this function only ever resolves the apiKey side. Bare
+// pre-session callers with neither route through the fork's composed default
+// stream function (WS-P), so there is no package-owned store fallback here
+// (plan PR 3 removes it — Pi's own resolution is now the only source).
 export function resolveKimiApiKey(apiKey: string | undefined): string {
   if (apiKey !== undefined && KIMI_API_KEY_ENV_REFERENCES.has(apiKey)) {
-    return process.env.KIMI_API_KEY?.trim() || getStoredKimiAccessToken();
+    return process.env.KIMI_API_KEY?.trim() || "";
   }
-  return apiKey || process.env.KIMI_API_KEY || getStoredKimiAccessToken();
+  return apiKey || process.env.KIMI_API_KEY || "";
 }
 
 // SimpleStreamOptions.headers is Record<string, string> on pi <=0.79 and
@@ -217,47 +205,37 @@ export function resolveKimiApiKey(apiKey: string | undefined): string {
 // shapes; defined locally because ProviderHeaders is not exported on old pi.
 type HeaderMap = Record<string, string | null>;
 
-export function mergeKimiRequestHeaders(headers?: HeaderMap): HeaderMap {
-  // Caller values override our Kimi defaults. Nulls are retained rather than
-  // deleted so the suppression semantics reach pi-ai, which strips null
-  // entries (including its own defaults) when building the request.
-  return { ...getKimiProviderHeaders(), ...headers };
+// pi-ai's ProviderResponse.headers is a plain Record; fetch Headers lowercases
+// keys but an SDK-copied record may not. Read case-insensitively.
+function readHeaderCaseInsensitive(
+  headers: Record<string, string>,
+  name: string,
+): string | undefined {
+  const direct = headers[name];
+  if (direct !== undefined) return direct;
+  const lower = name.toLowerCase();
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === lower) return headers[key];
+  }
+  return undefined;
 }
 
-export function streamSimpleKimi(
+// Resolve the request's model config: the factory's resolved coding-model
+// config overlaid with the per-request model's own fields (context/max/input/
+// reasoning) and any discovered thinking capabilities riding on the model
+// object. Shared by the stream closure and the before_provider_request hook so
+// the two never drift on what modelConfig normalizeKimiPayload sees.
+export function buildKimiRequestModelConfig(
+  resolvedModel: KimiResolvedModelConfig,
   model: Model<Api>,
-  context: Context,
-  options?: SimpleStreamOptions,
-): AssistantMessageEventStream {
-  const filtered = createAssistantMessageEventStream();
-  const initialKey = resolveKimiApiKey(options?.apiKey);
-
-  const cacheKeyOverride = (
-    options as (SimpleStreamOptions & { prompt_cache_key?: unknown }) | undefined
-  )?.prompt_cache_key;
-  const cacheKey = (typeof cacheKeyOverride === "string" && cacheKeyOverride) || options?.sessionId;
-  const cacheRetention = resolveCacheRetention(options?.cacheRetention);
-  const streamConfig = resolvedStore ?? {
-    model: {
-      contextWindow: model.contextWindow,
-      maxTokens: model.maxTokens,
-      input: ["text"],
-      reasoning: model.reasoning,
-      reasoningMap: {},
-      thinkingKeep: null,
-      generation: {},
-    },
-    protocol: ENV_KIMI_CODE_PROTOCOL,
-    uploads: DEFAULT_KIMI_CODE_CONFIG.uploads,
-  };
+): KimiResolvedModelConfig {
   const discoveredModel = model as Model<Api> & {
     supportsThinkingType?: "only" | "no" | "both";
-    wireProtocol?: KimiCodeConfig["protocol"];
     supportEfforts?: string[];
     defaultEffort?: string;
   };
-  const modelConfig: KimiResolvedModelConfig = {
-    ...streamConfig.model,
+  return {
+    ...resolvedModel,
     contextWindow: model.contextWindow,
     maxTokens: model.maxTokens,
     input: [...model.input],
@@ -269,59 +247,266 @@ export function streamSimpleKimi(
       : undefined,
     defaultEffort: discoveredModel.defaultEffort,
   };
-  const wireProtocol = discoveredModel.wireProtocol ?? streamConfig.protocol;
-  const apiProtocol = getApiProtocol(wireProtocol);
-  const originalOnPayload = options?.onPayload;
-  // The pi-side model id ("kimi-for-coding") is what users select via /model
-  // and what gets persisted into sessions. The wire model id discovered at
-  // OAuth login (e.g. a versioned alias the server exposes) gets carried on
-  // the model object via modifyModels and rewritten into the request payload
-  // here so /v1/chat/completions and /v1/messages see the real wire id.
-  const wireModelId = (model as Model<Api> & { wireModelId?: unknown }).wireModelId;
-  const buildPatchedOptions = (apiKey: string): SimpleStreamOptions => {
-    const upload: Uploader | undefined = apiKey
-      ? (mimeType, data) =>
-          uploadKimiFile(apiKey, mimeType, data, streamConfig.uploads.thresholdBytes)
+}
+
+export function mergeKimiRequestHeaders(mode: IdentityMode, headers?: HeaderMap): HeaderMap {
+  // The overlay is a fail-closed co-owner of identity (advisor #3): it merges
+  // the mode's chat identity so compaction / branch-summary / direct callers
+  // still carry it. In native mode the resolver returns only a (possibly empty)
+  // custom-header set, so this merge is effectively a no-op there. Caller values
+  // override our defaults; nulls are retained so pi-ai's null-suppression
+  // semantics reach the request builder.
+  return { ...resolveKimiIdentityHeaders(mode, "chat"), ...headers };
+}
+
+// Factory-owned stream function (WS-F). The returned closure reads request
+// behavior live off `state` (resolved model, uploads, model registry, and the
+// per-factory upload/schema caches) rather than any module-global, so two
+// factories built with different config never leak into one another. Production
+// registers createKimiStreamSimple(state) as the overlay's streamSimple.
+export function createKimiStreamSimple(state: KimiRuntimeState): KimiStreamSimple {
+  return (model, context, options) => streamKimi(state, model, context, options);
+}
+
+// Builds ephemeral default-config state for a bare/direct caller (exported
+// test seam for the deep-clone invariant below; also the sole implementation
+// behind streamSimpleKimi). Every field is freshly constructed per call —
+// including uploadCache/schemaCache — so two bare callers never share a
+// cache with each other (WS-F isolation) or with the module-global default.
+// config uses structuredClone rather than a shallow `{ ...DEFAULT_KIMI_CODE_CONFIG }`
+// spread: a shallow spread shares nested objects (uploads/provider/image/model)
+// with the non-frozen module global, so an in-place nested write by a caller
+// (e.g. state.config.uploads.thresholdBytes = x) would corrupt the process-wide
+// default for every other caller. DEFAULT_KIMI_CODE_CONFIG is plain data, so
+// structuredClone is cheap and exact — consistent with production's
+// loadKimiCodeConfig deep-clone path (config.ts).
+export function buildBareCallerKimiState(model: Model<Api>): KimiRuntimeState {
+  return {
+    cwd: process.cwd(),
+    config: structuredClone(DEFAULT_KIMI_CODE_CONFIG),
+    resolvedModel: {
+      contextWindow: model.contextWindow,
+      maxTokens: model.maxTokens,
+      input: ["text"],
+      reasoning: model.reasoning,
+      reasoningMap: {},
+      thinkingKeep: null,
+      generation: {},
+    },
+    modelExtras: {},
+    projectTrusted: false,
+    uploadCache: new Map(),
+    schemaCache: createToolSchemaCache(),
+    registersProvider: false,
+  };
+}
+
+// Stateless convenience: builds ephemeral default-config state per call. This
+// is NOT a module-global (each invocation is fully isolated) — production
+// always uses createKimiStreamSimple(state) so per-factory config/caches apply.
+// Kept for bare/direct callers and tests that only need default-config
+// behavior; the closure overrides the per-model fields (context/maxTokens/
+// input/reasoning) from the request model, so the placeholder resolved model
+// in buildBareCallerKimiState only supplies the request-independent defaults
+// (empty reasoning map, no thinking-keep, no generation caps).
+export function streamSimpleKimi(
+  model: Model<Api>,
+  context: Context,
+  options?: SimpleStreamOptions,
+): AssistantMessageEventStream {
+  return streamKimi(buildBareCallerKimiState(model), model, context, options);
+}
+
+function streamKimi(
+  state: KimiRuntimeState,
+  model: Model<Api>,
+  context: Context,
+  options?: SimpleStreamOptions,
+): AssistantMessageEventStream {
+  const filtered = createAssistantMessageEventStream();
+  // API-key user: Pi resolved a real options.apiKey. OAuth user: Pi left
+  // options.apiKey empty and handed the bearer in options.headers.Authorization
+  // instead (§4.3) — isBearerMode pins which shape stays authoritative for the
+  // whole call, including retries after a forced refresh (native OAuth must
+  // keep going out as `Authorization: Bearer`, never get rewritten into
+  // apiKey, DoD line 646).
+  const initialApiKey = resolveKimiApiKey(options?.apiKey);
+  const isBearerMode = !initialApiKey;
+  const initialKey = initialApiKey || stripBearer(options?.headers?.Authorization) || "";
+
+  // No auto-injection of prompt_cache_key by default (§4.4 cache row; C3.2):
+  // only an explicit options.prompt_cache_key override seeds it. sessionId no
+  // longer feeds the cache key — Pi's native cache-control stays authoritative.
+  const cacheKeyOverride = (
+    options as (SimpleStreamOptions & { prompt_cache_key?: unknown }) | undefined
+  )?.prompt_cache_key;
+  const cacheKey =
+    typeof cacheKeyOverride === "string" && cacheKeyOverride.length > 0
+      ? cacheKeyOverride
       : undefined;
-    // Only forward apiKey if we actually have one — never override the
-    // caller's credential (e.g. Claude Code OAuth token) with an empty string.
-    const apiKeyOverride = apiKey ? { apiKey } : {};
+  const cacheRetention = resolveCacheRetention(options?.cacheRetention);
+  const modelConfig = buildKimiRequestModelConfig(state.resolvedModel, model);
+  // Dispatch keys off the model's own canonical `api` — never a module-global
+  // protocol flag, never a custom "kimi-*" id (WS-A item 1). Native Kimi
+  // models are always "anthropic-messages"; kimi-override models are always
+  // "openai-completions" (the single override transport). Anthropic is the
+  // else branch, matching the native default.
+  const apiProtocol: "anthropic-messages" | "openai-completions" =
+    model.api === OVERRIDE_KIMI_API ? OVERRIDE_KIMI_API : NATIVE_KIMI_API;
+  const originalOnPayload = options?.onPayload;
+  const originalOnResponse = options?.onResponse;
+  // The pi-side model id ("kimi-for-coding") is what users select via /model
+  // and what gets persisted into sessions. A discovered wire model id (e.g. a
+  // versioned alias the server exposes) may ride on the model object
+  // (models.ts applies catalog extras onto it at registration time) and gets
+  // rewritten into the request payload here so /v1/chat/completions and
+  // /v1/messages see the real wire id.
+  const wireModelId = (model as Model<Api> & { wireModelId?: unknown }).wireModelId;
+  const boundRefreshAccessToken = (token: string) =>
+    forceRefreshKimiAuth(state.modelRegistry, token, { signal: options?.signal });
+  // Shared by both the in-stream "error" event branch and the thrown-error
+  // catch block below: attempt exactly one forced refresh and log the
+  // WS-D item 3 outcome. Returns the new token on success, or null when the
+  // refresh didn't rotate the credential — meaning /login itself is dead,
+  // not just the in-memory token — so the caller should surface
+  // KIMI_LOGIN_REQUIRED_MESSAGE instead of the raw upstream error.
+  const tryForcedRefresh = async (key: string): Promise<string | null> => {
+    const refreshed = await boundRefreshAccessToken(key);
+    if (refreshed && refreshed !== key) return refreshed;
+    console.error(
+      "[kimi-coding] refresh did not yield a new token, surfacing /login kimi-coding error",
+    );
+    return null;
+  };
+  const buildPatchedOptions = (token: string): SimpleStreamOptions => {
+    const upload: Uploader | undefined = token
+      ? (mimeType, data) =>
+          uploadKimiFile(token, mimeType, data, state.config.uploads.thresholdBytes, {
+            refreshAccessToken: boundRefreshAccessToken,
+            signal: options?.signal,
+            identityHeaders: state.config.provider.identityHeaders,
+          })
+      : undefined;
+    // Only forward apiKey if this call is actually apiKey-mode — never
+    // override the caller's OAuth bearer (carried in headers) with an
+    // apiKey field, and never override an empty caller credential.
+    const apiKeyOverride = !isBearerMode && token ? { apiKey: token } : {};
+    // Bearer-mode retries after a forced refresh must carry the NEW token —
+    // the caller's original headers are otherwise stale on every retry.
+    const headerOverride: HeaderMap =
+      isBearerMode && token ? { Authorization: `Bearer ${token}` } : {};
     return {
       ...options,
       ...apiKeyOverride,
       // Cast to whatever headers shape the installed pi-ai declares:
       // Record<string, string> on pi <=0.79, ProviderHeaders on >=0.80.8.
-      headers: mergeKimiRequestHeaders(options?.headers) as SimpleStreamOptions["headers"],
+      headers: mergeKimiRequestHeaders(state.config.provider.identityHeaders, {
+        ...(options?.headers as HeaderMap | undefined),
+        ...headerOverride,
+      }) as SimpleStreamOptions["headers"],
       onPayload: async (payload, modelData) => {
         let nextPayload: unknown = payload;
-
-        if (isRecord(nextPayload)) {
-          await applyKimiPayloadMutations(nextPayload, {
-            api: apiProtocol,
-            upload,
-            uploadCacheScope: apiKey ? `${getBaseUrl(wireProtocol)}:${apiKey}` : undefined,
-            cacheKey,
-            cacheRetention,
-            reasoning: options?.reasoning,
-            modelConfig,
-          });
-          if (
-            typeof wireModelId === "string" &&
-            wireModelId &&
-            nextPayload.model === "kimi-for-coding"
-          ) {
-            nextPayload.model = wireModelId;
+        const payloadCtx: KimiPayloadContext = {
+          api: apiProtocol,
+          upload,
+          uploadCacheScope: token ? `${model.baseUrl}:${token}` : undefined,
+          uploadCache: state.uploadCache,
+          schemaCache: state.schemaCache,
+          cacheKey,
+          cacheRetention,
+          reasoning: options?.reasoning,
+          reasoningKey: state.reasoningKey,
+          modelConfig,
+          imageMaxEdgePx: state.config.image.max_edge_px,
+          signal: options?.signal,
+        };
+        const rewriteWireModelId = (p: JsonRecord): void => {
+          if (typeof wireModelId === "string" && wireModelId && p.model === "kimi-for-coding") {
+            p.model = wireModelId;
           }
-        }
+        };
+        // Shared by both passes below: run the full mutation pipeline (gate +
+        // upload/compress + normalize) then rewrite the wire model id. Both
+        // call sites need the identical pair, in the same order, against
+        // whatever payload is current at that point.
+        const runMutationPass = async (p: unknown): Promise<void> => {
+          if (!isRecord(p)) return;
+          await applyKimiPayloadMutations(p, payloadCtx);
+          rewriteWireModelId(p);
+        };
+
+        // First pass: upload (step 2) + normalize, so originalOnPayload (the
+        // fork's before_provider_request dispatch) receives an already-Kimi
+        // wire payload — the contract onPayload callers rely on.
+        await runMutationPass(nextPayload);
 
         if (originalOnPayload) {
           const res = await originalOnPayload(nextPayload, modelData);
           if (res !== undefined) nextPayload = res;
         }
 
+        // Second, fail-closed pass: the overlay has the final word on the wire.
+        // A downstream before_provider_request hook (ours re-run with a
+        // reasoning-less ctx, or a third party's) can leave the Kimi wire not
+        // just un-normalized but carrying a RAW image it injected AFTER pass-1 —
+        // an unsupported-format image that would bypass the magic-byte gate, or
+        // an oversized supported image that would bypass compression/upload. So
+        // pass-2 re-runs the FULL mutation pipeline (gate + upload/compress +
+        // normalize), not just normalize, making the overlay the fail-closed
+        // wire owner for post-hook mutations too. It is idempotent for
+        // already-processed parts: canonical images gate to themselves, ms://
+        // handles are skipped, the content-addressed upload cache prevents
+        // re-upload, and an in-budget image hits the compressor's pre-decode
+        // passthrough. The re-run is not free for an inline, below-threshold
+        // image (the common case): pass-1 writes no cache entry when upload()
+        // returns null, so pass-2 re-does parse + cache-key hash + a full base64
+        // decode/sniff before the compressor's passthrough short-circuits — still
+        // byte-stable, still milliseconds. Always re-running is deliberate: a
+        // third-party hook's in-place mutation cannot be cheaply detected, and
+        // guessing wrong would fail open, so we re-assert unconditionally.
+        await runMutationPass(nextPayload);
+
         return nextPayload;
       },
+      onResponse: async (response, modelData) => {
+        // Capture the server troubleshooting id off the real streaming path
+        // (R3). headersToRecord lowercases keys (fetch Headers.entries()), but a
+        // case-insensitive read costs nothing and survives an SDK that preserves
+        // casing. Capture first, then chain so a throwing caller handler cannot
+        // drop the id.
+        const traceId = readHeaderCaseInsensitive(response.headers, "x-trace-id");
+        if (traceId) state.lastTraceId = traceId;
+        if (originalOnResponse) await originalOnResponse(response, modelData);
+      },
     };
+  };
+
+  // R2 inbound observation: echo back the reasoning-key dialect the peer speaks.
+  // Pi's openai-completions parser records the winning wire reasoning field name
+  // verbatim in each thinking block's `thinkingSignature`
+  // (openai-completions.ts:499-506); it reaches us here on the streamed event's
+  // `partial` message. Persisting it on factory state lets the next turn's
+  // preserved-thinking back-fill (payload.ts) echo the same key. Gated to
+  // openai-completions: on anthropic-messages `thinkingSignature` carries an
+  // opaque encrypted payload, not a field name (pi-ai types.ts:343-347), and one
+  // factory serves both protocols, so an unguarded write would cross-contaminate
+  // the dialect (review I6). Only the known reasoning keys are accepted; anything
+  // else (Pi's "reasoning_text", an encrypted blob) falls through to the default.
+  const observeReasoningKey = (event: AssistantMessageEvent): void => {
+    if (apiProtocol !== OVERRIDE_KIMI_API) return;
+    const content = (event as { partial?: { content?: unknown } }).partial?.content;
+    if (!Array.isArray(content)) return;
+    for (const block of content) {
+      if (
+        isRecord(block) &&
+        block.type === "thinking" &&
+        typeof block.thinkingSignature === "string" &&
+        (KNOWN_REASONING_KEYS as readonly string[]).includes(block.thinkingSignature)
+      ) {
+        state.reasoningKey = block.thinkingSignature;
+        return;
+      }
+    }
   };
 
   void (async () => {
@@ -330,40 +515,20 @@ export function streamSimpleKimi(
 
     while (true) {
       const patchedOptions = buildPatchedOptions(currentKey);
-      // Route by the module-level protocol flag, not model.api, since we
-      // register with a custom api type (kimi-openai-completions /
-      // kimi-anthropic-messages) to avoid overriding the built-in
-      // Anthropic/OpenAI stream handlers.
-      const runtimeModel = {
-        ...model,
-        api: apiProtocol,
-        baseUrl: getBaseUrl(wireProtocol),
-        // Kimi's anthropic-protocol endpoint speaks adaptive thinking and
-        // rejects/ignores the interleaved-thinking beta header; pi-ai >=0.82
-        // keys both behaviors off these compat flags (its own built-in
-        // kimi-coding models carry them in generated metadata).
-        ...(wireProtocol === "anthropic"
-          ? {
-              compat: {
-                ...(model as { compat?: Record<string, unknown> }).compat,
-                forceAdaptiveThinking: true,
-                allowEmptySignature: true,
-              },
-            }
-          : {}),
-      } as Model<Api>;
+      // model.baseUrl/compat/headers ride along unchanged: native models
+      // carry Pi's own values (including the forceAdaptiveThinking /
+      // allowEmptySignature compat flags and https://api.kimi.com/coding),
+      // and kimi-override models already carry the /coding/v1 base URL and
+      // merged compat set at registration time (src/models.ts). Neither mode
+      // needs a per-request override here.
       const upstream =
-        wireProtocol === "openai"
+        apiProtocol === "openai-completions"
           ? streamSimpleOpenAICompletions(
-              runtimeModel as Model<"openai-completions">,
+              model as Model<"openai-completions">,
               context,
               patchedOptions,
             )
-          : streamSimpleAnthropic(
-              runtimeModel as Model<"anthropic-messages">,
-              context,
-              patchedOptions,
-            );
+          : streamSimpleAnthropic(model as Model<"anthropic-messages">, context, patchedOptions);
 
       let shouldRetry = false;
       let prefixBuffer: AssistantMessageEvent[] = [];
@@ -383,9 +548,13 @@ export function streamSimpleKimi(
             continue;
           }
 
+          // R2: learn the reasoning-key dialect from the response as it streams.
+          observeReasoningKey(event);
+
           // Speculative OAuth refresh on the first auth error. We retry once
           // so short-lived Kimi tokens invalidated before the local expires
           // timestamp lapses don't surface as raw 401s to the user.
+          let eventToPush: AssistantMessageEvent = event;
           if (
             attempt === 0 &&
             event.type === "error" &&
@@ -394,23 +563,24 @@ export function streamSimpleKimi(
             console.error(
               `[kimi-coding] upstream error on first event, attempting refresh: ${event.error?.errorMessage?.slice(0, 200)}`,
             );
-            const refreshed = await refreshKimiAuthToken(currentKey);
-            if (refreshed && refreshed !== currentKey) {
+            const refreshed = await tryForcedRefresh(currentKey);
+            if (refreshed) {
               console.error("[kimi-coding] retrying stream with refreshed token");
               currentKey = refreshed;
               shouldRetry = true;
               break; // discard prefixBuffer — don't leak the stale start
             }
-            console.error(
-              "[kimi-coding] refresh did not yield a new token, forwarding original error",
-            );
+            eventToPush = {
+              ...event,
+              error: { ...event.error, errorMessage: KIMI_LOGIN_REQUIRED_MESSAGE },
+            };
           }
 
           // First non-start, non-retry event: flush buffered prefix, then
           // stream normally.
           for (const e of prefixBuffer) filtered.push(e);
           prefixBuffer = [];
-          filtered.push(event);
+          filtered.push(eventToPush);
         }
 
         // Stream ended normally: flush any remaining buffered starts.
@@ -426,12 +596,15 @@ export function streamSimpleKimi(
         // started, and flushing the buffered `start` would resurrect the
         // phantom empty assistant message this PR set out to fix.
         console.error("[kimi-coding] stream error:", err);
+        let authRefreshFailed = false;
         if (attempt === 0 && isKimiAuthErrorMessage(err instanceof Error ? err.message : err)) {
-          const refreshed = await refreshKimiAuthToken(currentKey);
-          if (refreshed && refreshed !== currentKey) {
+          const refreshed = await tryForcedRefresh(currentKey);
+          if (refreshed) {
             console.error("[kimi-coding] retrying stream after thrown error with refreshed token");
             currentKey = refreshed;
             shouldRetry = true;
+          } else {
+            authRefreshFailed = true;
           }
         }
         if (!shouldRetry) {
@@ -445,7 +618,11 @@ export function streamSimpleKimi(
               model: model.id,
               content: [],
               stopReason: "error",
-              errorMessage: err instanceof Error ? err.message : String(err),
+              errorMessage: authRefreshFailed
+                ? KIMI_LOGIN_REQUIRED_MESSAGE
+                : err instanceof Error
+                  ? err.message
+                  : String(err),
               usage: {
                 input: 0,
                 output: 0,

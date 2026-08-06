@@ -1,0 +1,259 @@
+// Image format policy — the single source of truth for which inline images may
+// reach the Kimi wire. Ported and trimmed from kimi-code v2
+// `agent/media/{file-type,image-format-policy}.ts` (pin 7c919f0376). Model
+// providers accept only PNG, JPEG, GIF, and WebP; any other MIME (AVIF, HEIC,
+// BMP, TIFF, ICO, …) is rejected by the API, and because prompts and tool
+// results persist in session history, one unsupported part poisons every
+// subsequent request. Every ingestion point therefore refuses unsupported
+// formats instead of forwarding the bytes.
+//
+// Deviation from upstream (I6 hardening): upstream `resolveEffectiveImageMime`
+// falls back to the DECLARED MIME when magic-byte sniffing returns null, which
+// would let a non-image (e.g. `%PDF`) mislabeled `image/png` through. The gate
+// here decides on the SNIFFED bytes alone via {@link sniffImageMime}: a MIME
+// that cannot be recognized as one of the accepted image formats is refused.
+// Declared MIME is never trusted for the accept/reject decision.
+
+export const MODEL_ACCEPTED_IMAGE_MIMES: ReadonlySet<string> = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+]);
+
+const ACCEPTED_FORMATS_TEXT = "PNG, JPEG, GIF, and WebP";
+
+// Number of leading base64 characters decoded for magic-byte sniffing. 48 chars
+// = 36 bytes, enough for every accepted format's signature (PNG 8, JPEG 3, GIF
+// 6, RIFF/WEBP 12).
+const BASE64_SNIFF_CHARS = 48;
+
+export function normalizeImageMime(mimeType: string): string {
+  const lower = mimeType.trim().toLowerCase();
+  const semi = lower.indexOf(";");
+  const base = (semi === -1 ? lower : lower.slice(0, semi)).trim();
+  return base === "image/jpg" ? "image/jpeg" : base;
+}
+
+export function isModelAcceptedImageMime(mimeType: string): boolean {
+  return MODEL_ACCEPTED_IMAGE_MIMES.has(normalizeImageMime(mimeType));
+}
+
+export function decodeBase64Prefix(base64: string): Buffer {
+  return Buffer.from(base64.slice(0, BASE64_SNIFF_CHARS), "base64");
+}
+
+export function parseImageDataUrl(url: string): { mimeType: string; base64: string } | null {
+  const match = /^data:([^;,]+)(?:;[^;,]+)*?;base64,(.*)$/is.exec(url);
+  if (match === null) return null;
+  return { mimeType: match[1]!, base64: match[2]! };
+}
+
+export function isDataUrl(url: string): boolean {
+  return url.toLowerCase().startsWith("data:");
+}
+
+export interface SniffedMedia {
+  readonly kind: "image" | "video";
+  readonly mimeType: string;
+}
+
+function toBuffer(data: Buffer | Uint8Array): Buffer {
+  return Buffer.isBuffer(data) ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+}
+
+function startsWith(buf: Buffer, prefix: Buffer | readonly number[]): boolean {
+  const needle = Buffer.isBuffer(prefix) ? prefix : Buffer.from(prefix);
+  if (buf.length < needle.length) return false;
+  for (let i = 0; i < needle.length; i += 1) {
+    if (buf[i] !== needle[i]) return false;
+  }
+  return true;
+}
+
+// Magic-byte sniffing for the image formats that matter to the gate: the four
+// accepted formats (so a mislabeled-but-valid image is canonicalized) plus the
+// common unsupported raster formats (so they are refused by their true type
+// rather than a declared lie). Non-image bytes return null. Ported from
+// upstream `sniffMediaFromMagic`, image branches only.
+export function sniffMediaFromMagic(data: Buffer | Uint8Array): SniffedMedia | null {
+  const buf = toBuffer(data);
+
+  if (startsWith(buf, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) {
+    return { kind: "image", mimeType: "image/png" };
+  }
+  if (startsWith(buf, [0xff, 0xd8, 0xff])) {
+    return { kind: "image", mimeType: "image/jpeg" };
+  }
+  if (startsWith(buf, Buffer.from("GIF87a")) || startsWith(buf, Buffer.from("GIF89a"))) {
+    return { kind: "image", mimeType: "image/gif" };
+  }
+  if (startsWith(buf, Buffer.from("BM"))) {
+    return { kind: "image", mimeType: "image/bmp" };
+  }
+  if (startsWith(buf, [0x49, 0x49, 0x2a, 0x00]) || startsWith(buf, [0x4d, 0x4d, 0x00, 0x2a])) {
+    return { kind: "image", mimeType: "image/tiff" };
+  }
+  if (startsWith(buf, [0x00, 0x00, 0x01, 0x00])) {
+    return { kind: "image", mimeType: "image/x-icon" };
+  }
+  if (startsWith(buf, Buffer.from("RIFF")) && buf.length >= 12) {
+    const chunk = buf.subarray(8, 12).toString("latin1");
+    if (chunk === "WEBP") return { kind: "image", mimeType: "image/webp" };
+  }
+  const brand = sniffFtypBrand(buf);
+  if (brand !== null) {
+    if (brand === "avif" || brand === "avis") return { kind: "image", mimeType: "image/avif" };
+    if (brand === "heic" || brand === "hevc") return { kind: "image", mimeType: "image/heic" };
+    if (brand === "heif" || brand === "heix" || brand === "mif1" || brand === "msf1") {
+      return { kind: "image", mimeType: "image/heif" };
+    }
+  }
+  return null;
+}
+
+function sniffFtypBrand(header: Buffer): string | null {
+  if (header.length < 12) return null;
+  if (header.subarray(4, 8).toString("latin1") !== "ftyp") return null;
+  return (
+    header
+      .subarray(8, 12)
+      .toString("latin1")
+      .toLowerCase()
+      /* oxlint-disable-next-line no-control-regex */
+      .replaceAll(/[\s\x00]+$/g, "")
+  );
+}
+
+// The gate primitive: return the accepted canonical MIME for the given image
+// bytes, or null if the bytes are not one of the four accepted formats. Callers
+// refuse on null. `header` may be a short prefix (see decodeBase64Prefix).
+export function sniffImageMime(header: Buffer | Uint8Array): string | null {
+  const sniffed = sniffMediaFromMagic(header);
+  if (sniffed === null || sniffed.kind !== "image") return null;
+  return MODEL_ACCEPTED_IMAGE_MIMES.has(sniffed.mimeType) ? sniffed.mimeType : null;
+}
+
+export interface ImageDimensions {
+  readonly width: number;
+  readonly height: number;
+  readonly transposed?: boolean;
+}
+
+// Header-only dimension sniffing for PNG/GIF/BMP/WebP/JPEG. Ported from upstream
+// `sniffImageDimensions`. Returns null when the dimensions cannot be read from
+// the header.
+export function sniffImageDimensions(data: Buffer | Uint8Array): ImageDimensions | null {
+  const buf = toBuffer(data);
+
+  if (startsWith(buf, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) && buf.length >= 24) {
+    return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  }
+  if (
+    (startsWith(buf, Buffer.from("GIF87a")) || startsWith(buf, Buffer.from("GIF89a"))) &&
+    buf.length >= 10
+  ) {
+    return { width: buf.readUInt16LE(6), height: buf.readUInt16LE(8) };
+  }
+  if (startsWith(buf, Buffer.from("BM")) && buf.length >= 26) {
+    return { width: buf.readInt32LE(18), height: Math.abs(buf.readInt32LE(22)) };
+  }
+  if (startsWith(buf, Buffer.from("RIFF")) && buf.length >= 30) {
+    const fourCc = buf.subarray(12, 16).toString("latin1");
+    if (fourCc === "VP8 ") {
+      return { width: buf.readUInt16LE(26) & 0x3fff, height: buf.readUInt16LE(28) & 0x3fff };
+    }
+    if (fourCc === "VP8L" && buf.length >= 25) {
+      const bits = buf.readUInt32LE(21);
+      return { width: (bits & 0x3fff) + 1, height: ((bits >> 14) & 0x3fff) + 1 };
+    }
+    if (fourCc === "VP8X") {
+      const width = 1 + (buf[24]! | (buf[25]! << 8) | (buf[26]! << 16));
+      const height = 1 + (buf[27]! | (buf[28]! << 8) | (buf[29]! << 16));
+      return { width, height };
+    }
+  }
+  if (startsWith(buf, [0xff, 0xd8])) {
+    let orientation: number | null = null;
+    let offset = 2;
+    while (offset + 9 < buf.length) {
+      if (buf[offset] !== 0xff) {
+        offset += 1;
+        continue;
+      }
+      const marker = buf[offset + 1]!;
+      if (
+        marker >= 0xc0 &&
+        marker <= 0xcf &&
+        marker !== 0xc4 &&
+        marker !== 0xc8 &&
+        marker !== 0xcc
+      ) {
+        const height = buf.readUInt16BE(offset + 5);
+        const width = buf.readUInt16BE(offset + 7);
+        return orientation !== null && orientation >= 5
+          ? { width: height, height: width, transposed: true }
+          : { width, height };
+      }
+      if (marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7)) {
+        offset += 2;
+        continue;
+      }
+      const segmentLength = buf.readUInt16BE(offset + 2);
+      if (segmentLength < 2) break;
+      if (marker === 0xe1 && orientation === null) {
+        orientation = readExifOrientation(buf, offset + 4, offset + 2 + segmentLength);
+      }
+      offset += 2 + segmentLength;
+    }
+  }
+  return null;
+}
+
+function readExifOrientation(buf: Buffer, start: number, end: number): number | null {
+  const boundedEnd = Math.min(end, buf.length);
+  if (start + 6 > boundedEnd || buf.toString("latin1", start, start + 6) !== "Exif\0\0") {
+    return null;
+  }
+  const tiff = start + 6;
+  if (tiff + 8 > boundedEnd) return null;
+  const byteOrder = buf.toString("latin1", tiff, tiff + 2);
+  const le = byteOrder === "II";
+  if (!le && byteOrder !== "MM") return null;
+  const u16 = (offset: number): number =>
+    le ? buf.readUInt16LE(offset) : buf.readUInt16BE(offset);
+  const u32 = (offset: number): number =>
+    le ? buf.readUInt32LE(offset) : buf.readUInt32BE(offset);
+  if (u16(tiff + 2) !== 42) return null;
+  const ifd = tiff + u32(tiff + 4);
+  if (ifd + 2 > boundedEnd) return null;
+  const entryCount = u16(ifd);
+  for (let i = 0; i < entryCount; i += 1) {
+    const entry = ifd + 2 + i * 12;
+    if (entry + 12 > boundedEnd) return null;
+    if (u16(entry) === 0x0112) {
+      const value = u16(entry + 8);
+      return value >= 1 && value <= 8 ? value : null;
+    }
+  }
+  return null;
+}
+
+export function buildUnsupportedImageNotice(mimeType: string, name?: string): string {
+  const what =
+    name === undefined || name.length === 0
+      ? `unsupported image format ${mimeType}`
+      : `"${name}" uses unsupported image format ${mimeType}`;
+  return (
+    `[Image omitted: ${what}. Model providers accept only ${ACCEPTED_FORMATS_TEXT} — ` +
+    "convert it to PNG or JPEG and try again.]"
+  );
+}
+
+export function buildMalformedImageNotice(url: string): string {
+  const shown = url.length > 80 ? `${url.slice(0, 80)}…` : url;
+  return (
+    `[Image omitted: "${shown}" is not a valid data URL (its header or payload ` +
+    "could not be parsed). Re-encode the image as PNG or JPEG and try again.]"
+  );
+}

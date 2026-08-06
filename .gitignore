@@ -6,3 +6,6 @@ storage/
 .doc-review/
 pi-session-*.html
 .pi
+
+# Oracle bundle build artifact (rebuilt from the kimi-code checkout; not committed)
+scripts/oracle/.build/

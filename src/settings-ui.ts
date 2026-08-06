@@ -6,13 +6,16 @@ import type { SettingsListTheme } from "@earendil-works/pi-tui";
 import {
   type KimiCodeConfig,
   type KimiCodeConfigSources,
+  type KimiCodeProviderMode,
   KIMI_TOOL_NAMES,
   type KimiToolName,
   getGlobalKimiCodeConfigPath,
   getProjectKimiCodeConfigPath,
 } from "./config.ts";
 import { PROVIDER_VERSION } from "./constants.ts";
+import type { IdentityMode } from "./identity-modes.ts";
 import type { KimiOAuthExtras } from "./models.ts";
+import { KIMI_PROMPT_ADDENDA, type PromptAddendum } from "./prompt-addenda.ts";
 
 export type KimiConfigScope = "project" | "home";
 
@@ -51,15 +54,51 @@ export function toggleCollapsed(config: KimiCodeConfig, toolName: KimiToolName):
   };
 }
 
-export function setProtocol(
-  config: KimiCodeConfig,
-  protocol: KimiCodeConfig["protocol"],
-): KimiCodeConfig {
-  return { ...config, protocol };
-}
-
 export function setUploadThreshold(config: KimiCodeConfig, thresholdBytes: number): KimiCodeConfig {
   return { ...config, uploads: { ...config.uploads, thresholdBytes } };
+}
+
+// Computed from config alone (R5, WS-L / plan PR 6): no provider or
+// before_agent_start handler is consulted, so /kimi-settings renders this
+// identically under KimiCode() and KimiTools() (the latter never registers
+// registerKimiPromptAddenda).
+export function formatActiveAddenda(
+  config: KimiCodeConfig,
+  catalog: readonly PromptAddendum[] = KIMI_PROMPT_ADDENDA,
+): string {
+  const lines = catalog
+    .filter((addendum) => config.prompts[addendum.id]?.enabled === true)
+    .map((addendum) => `- ${addendum.id} v${addendum.version} (enabled)`);
+  return lines.length > 0 ? lines.join("\n") : "none";
+}
+
+// WS-G item 4 (plan PR 7): the transport dispatch value, verbatim — the same
+// string provider.mode accepts/stores. Superseded `protocol` entirely
+// (removed, plan PR 7 Slice A); no Protocol: line remains anywhere in this
+// module.
+export function formatProviderMode(config: KimiCodeConfig): KimiCodeProviderMode {
+  return config.provider.mode;
+}
+
+// WS-G item 4: the D5 identity-header mode, verbatim.
+export function formatIdentityMode(config: KimiCodeConfig): IdentityMode {
+  return config.provider.identityHeaders;
+}
+
+// WS-G item 4 / WS-C (plan PR 8): computed from state alone — no provider
+// call, so it renders identically under KimiTools() (R5, mirroring
+// formatActiveAddenda's precedent). Native mode never runs the override
+// catalog path (§6), so it always reports "native" regardless of
+// catalogSource; kimi-override reports whatever createKimiRefreshModels
+// (src/catalog.ts) last set on state.catalogSource — "live" for a refresh
+// that actually fetched, "cached" for a restored/TTL-fresh catalog, "native"
+// for the pure baseline clone before any catalog has ever been fetched.
+export function describeCatalogSource(state: {
+  mode: KimiCodeProviderMode;
+  catalogSource?: "native" | "live" | "cached";
+}): "native" | "live" | "cached" {
+  if (state.mode === "native") return "native";
+  return state.catalogSource ?? "native";
 }
 
 export function buildKimiMainTitle(
@@ -72,7 +111,8 @@ export function buildKimiMainTitle(
     `Kimi settings (provider v${PROVIDER_VERSION})`,
     "",
     `Model: ${modelName}`,
-    `Protocol: ${config.protocol} (${sources.protocol})`,
+    `Mode: ${formatProviderMode(config)} (${sources.provider.mode})`,
+    `Identity: ${formatIdentityMode(config)} (${sources.provider.identityHeaders})`,
     `Upload threshold: ${formatByteSize(config.uploads.thresholdBytes)} (${sources.uploads.thresholdBytes})`,
     "",
     "Effective tools:",
@@ -92,7 +132,6 @@ export function buildConfigScopeTitle(
     `Edit ${scope} config`,
     `File: ${filePath}`,
     "",
-    formatProtocolStatus(config),
     formatUploadThresholdStatus(config),
     "",
     moonshotStatus(config),
@@ -136,10 +175,6 @@ export function homeRelative(filePath: string, home = os.homedir()): string {
 
 export function toolMenuItem(config: KimiCodeConfig, toolName: KimiToolName): string {
   return `${toolName} -> ${formatToolStatus(config, toolName)}`;
-}
-
-export function protocolMenuItem(config: KimiCodeConfig): string {
-  return `Protocol -> ${config.protocol}`;
 }
 
 export function uploadThresholdMenuItem(config: KimiCodeConfig): string {
@@ -186,10 +221,6 @@ export function parseByteSizeInput(input: string): number | undefined {
   if (!multiplier) return undefined;
   const bytes = Math.round(value * multiplier);
   return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : undefined;
-}
-
-export function formatProtocolStatus(config: KimiCodeConfig): string {
-  return `protocol: ${config.protocol}`;
 }
 
 export function formatUploadThresholdStatus(config: KimiCodeConfig): string {

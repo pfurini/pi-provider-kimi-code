@@ -1,402 +1,309 @@
 # Architecture: pi-provider-kimi-code
 
-A pi custom provider extension that integrates [Kimi Code](https://kimi.com) models
-into the Pi coding agent via OAuth device-code flow. Supports both Kimi's Anthropic
-Messages and OpenAI Chat Completions wire-compatible endpoints.
+A Pi extension that adds a **companion** middleware layer around Pi's built-in `kimi-coding`
+provider, plus an explicit opt-in transport (`kimi-override`) that matches the official
+`kimi-code` CLI's own wire shape. Fork-only (design decision D1): the package requires the Pi
+fork build carrying the full WS-P/WS-Q `piForkCapabilities` marker set; see the README
+[Fork requirement](../README.md#fork-requirement) section and `src/fork-capabilities.ts`.
 
 ## Overview
 
-This extension registers a provider named `kimi-coding` that exposes Kimi's coding
-models. It supports two authentication modes:
+Pi's built-in `kimi-coding` provider owns models, OAuth login, the API key, and the base URL. This
+package never replaces that. `KimiCode()` registers one of two mutually-exclusive overlays,
+selected by `provider.mode` (never inferred from anything else — design decision D3):
 
-1. **OAuth device-code flow** — interactive browser-based login (`/login kimi-coding`)
-2. **Static API key** — set the `KIMI_API_KEY` environment variable
+- **`native` (default).** `registerNativeKimiOverlay` (`src/companion.ts:37-42`) registers only
+  `{api: NATIVE_KIMI_API, streamSimple}` — no `models`, `oauth`, `apiKey`, or `baseUrl`. Pi's
+  composer overlays this on the native provider's own registration field-for-field; every model,
+  header, and base URL native Pi already had stays exactly as-is (§4.2). This is the parity
+  baseline: uninstalling the package returns the session to Pi's own native behavior with nothing
+  left behind.
+- **`kimi-override` (explicit opt-in, D2/D3).** `registerKimiOverrideProvider`
+  (`src/provider-override.ts:21-38`) snapshots the native model list once per session (R6, before
+  the first override registration — reading it again afterward would clone the override's own
+  clones), then clones every native model onto the single `openai-completions` transport at
+  `/coding/v1` with `compat.deferredToolsMode: "kimi"` (`src/models.ts` `cloneModelForOverride`).
+  Native OAuth/API-key auth is reused unchanged — the override registers no `oauth`/`apiKey`
+  either (§4.2 "E1").
 
-The Kimi Code API is wire-compatible with both the Anthropic Messages and OpenAI Chat
-Completions formats. The extension picks which wire protocol to use via the
-`KIMI_CODE_PROTOCOL` environment variable. Supported values are `openai` (default)
-and `anthropic`. A `streamSimpleKimi()` wrapper sits on top of Pi's built-in
-streaming to:
+Both overlays route every request through the same factory-owned stream closure
+(`createKimiStreamSimple(state)`, `src/stream.ts`), dispatching on the **request model's own
+canonical `api`** (`anthropic-messages` for native, `openai-completions` for override) — never a
+module-global protocol flag, never a custom `kimi-*` api id (WS-A item 1). That closure:
 
-- upload large inline base64 images to Kimi's `/v1/files` endpoint as `ms://` references
-- inject Kimi's proprietary `prompt_cache_key` alongside Anthropic `cache_control`
-- apply env-level hyperparameter overrides (`max_completion_tokens`; `temperature` and `top_p` are stripped for K2.7 Code which only accepts fixed values)
-- map Pi's `reasoning` level to top-level `thinking`, including only server-advertised effort values
-- suppress Kimi's `(Empty response: ...)` placeholder text blocks from the response stream
+- gates unsupported inline image formats and uploads oversized ones to Kimi's `/v1/files` endpoint
+  as `ms://` references (`src/payload.ts`, `src/image-*.ts`)
+- normalizes the wire payload (`normalizeKimiPayload`, see [Fail-closed overlay
+  ownership](#fail-closed-overlay-ownership-b4) below) — role mapping, tool-call-id capping, tool
+  schema normalization, thinking/effort mapping, generation overrides
+- applies the resolved identity mode's headers (`resolveKimiIdentityHeaders`, see
+  [Headers](#headers) below)
+- captures the response `x-trace-id` for troubleshooting (`state.lastTraceId`; not yet surfaced in
+  any UI or log — see the README Troubleshooting section)
+- retries exactly once on a 401 via a forced OAuth refresh (`src/auth.ts`)
+- suppresses Kimi's synthetic `(Empty response: ...)` text blocks from the stream
 
 ## File Structure
 
 ```
 pi-provider-kimi-code/
-├── .gitignore          # Excludes node_modules/, docs/, etc. from npm
-├── package.json        # Extension manifest (pi.extensions field)
-├── index.ts            # OAuth + provider registration + stream wrapper
+├── package.json               # Extension manifest (pi.extensions field)
+├── index.ts                   # Facade: config load/save, /kimi-settings, wiring
+├── src/
+│   ├── constants.ts           # CLIENT_ID, endpoints, PROVIDER_VERSION, canonical api ids
+│   ├── runtime-state.ts       # KimiRuntimeState: one instance per KimiCode() factory (WS-F)
+│   ├── config.ts              # KimiCodeConfig schema, layered load, migration notices
+│   ├── companion.ts           # native overlay registration + before_provider_* hooks (B3)
+│   ├── provider-override.ts   # kimi-override registration + native-snapshot/assert lifecycle
+│   ├── catalog.ts             # store-backed refreshModels (WS-C): GET /v1/models, persist
+│   ├── models.ts              # model building + snapshot/override-merge helpers
+│   ├── auth.ts                # purpose-based auth resolution, forced 401 refresh, error class
+│   ├── device.ts               # device id + the D5 mode-gated identity resolver
+│   ├── identity-modes.ts      # D5 identity truth table (mode × request class)
+│   ├── payload.ts             # normalizeKimiPayload + file upload/compression transforms
+│   ├── stream.ts               # factory-owned createKimiStreamSimple(state) + response filter
+│   ├── image-ingest.ts        # early input/context image sanitization (D7)
+│   ├── image-policy.ts        # supported-format gate
+│   ├── image-compress.ts      # compression ladder
+│   ├── kimi-cli-credentials.ts # read-only upstream kimi-code CLI credential parsing (unused today)
+│   ├── prompt-addenda.ts      # WS-L K3 prompt addendum catalog
+│   ├── prompt-ab.ts           # offline A/B runner harness for addenda
+│   ├── project-trust.ts       # synchronous ctx.isProjectTrusted() gate for sensitive config
+│   ├── settings-ui.ts         # /kimi-settings rendering helpers
+│   ├── tool-schema.ts         # $ref/$defs dedup post-pass (15 KB Moonshot limit)
+│   ├── tool-call-id.ts        # 64-char tool-call-id cap adapter
+│   ├── usage.ts               # quota/Extra Usage snapshot rendering
+│   ├── fork-capabilities.ts   # WS-Q activation-gate assertion
+│   ├── tools/                 # moonshot_search / moonshot_fetch
+│   └── vendor/kimi-code/      # byte-verbatim upstream modules (WS-K); see vendor-drift.test.ts
 ├── docs/
-│   ├── architecture.md # This document
-│   ├── ENV.md          # Environment variable reference
-│   └── TESTING.md      # E2E test runbook
+│   ├── architecture.md        # this document
+│   ├── ENV.md                 # environment variable reference
+│   ├── identity-truth-table.md # D5 human-readable mirror of src/identity-modes.ts
+│   ├── programmatic-usage.md  # KimiCode() / KimiTools() API
+│   ├── caching.md             # measured cache behavior
+│   └── TESTING.md             # local + live E2E test runbook
 └── scripts/
-    ├── test_e2e.sh     # End-to-end test runner
-    └── next-version.sh # Release version bump helper
+    ├── generate-privacy-table.ts # README privacy-table generator (I12)
+    ├── sync-upstream.mjs      # vendor/manifest.json sync + drift check
+    ├── test_e2e.sh            # end-to-end test runner
+    └── e2e/*.sh                # focused live-suite scripts
 ```
 
-The package is intentionally a single-file extension. Pi loads `index.ts` directly
-via jiti (TypeScript-in-JS runtime), so no build step is required. The virtual modules
-`@earendil-works/pi-ai` and `@earendil-works/pi-coding-agent` are provided by
-the Pi runtime; no npm dependencies are needed.
+Pi loads `index.ts` directly (no build step); the virtual modules `@earendil-works/pi-ai` and
+`@earendil-works/pi-coding-agent` are supplied by the Pi runtime.
 
 ## Provider Registration
 
-The default export is a function that receives `ExtensionAPI` and calls
-`pi.registerProvider()`:
+Native (default):
 
 ```
-Provider ID:    kimi-coding
-Base URL:       https://api.kimi.com/coding/v1    (openai-completions, default)
-                https://api.kimi.com/coding       (anthropic-messages)
-API type:       anthropic-messages | openai-completions  (via KIMI_CODE_PROTOCOL=openai|anthropic)
-Env var key:    KIMI_API_KEY
+Provider ID:  kimi-coding  (registerNativeKimiOverlay, src/companion.ts:37-42)
+api:          anthropic-messages   (NATIVE_KIMI_API, src/constants.ts)
+models:       (none — Pi's own native models pass through untouched)
+oauth/apiKey: (none — native auth reused untouched, §4.2 "E1")
+streamSimple: createKimiStreamSimple(state)
 ```
 
-The base URL can also be overridden with `KIMI_CODE_BASE_URL`. See
-[ENV.md](./ENV.md) for the full list of supported environment variables.
-
-### Common Headers
-
-Every OAuth request and model API request includes Kimi Code-style headers:
-
-| Header               | Value                               |
-| -------------------- | ----------------------------------- |
-| `User-Agent`         | `kimi-code-cli/0.28.0`              |
-| `X-Msh-Platform`     | `kimi_code_cli`                     |
-| `X-Msh-Version`      | `0.28.0`                            |
-| `X-Msh-Device-Name`  | Hostname                            |
-| `X-Msh-Device-Model` | OS + kernel release + architecture  |
-| `X-Msh-Os-Version`   | `os.release()`                      |
-| `X-Msh-Device-Id`    | Stable random hex persisted on disk |
-
-Header values are ASCII-sanitized and trimmed before sending, matching the upstream
-fix for Linux / non-ASCII hostnames.
-
-### Models
-
-The official catalog determines the models this provider publishes. These default IDs are used when catalog discovery is unavailable:
-
-| ID                          | Default Name             | Default Context | Max Output |
-| --------------------------- | ------------------------ | --------------- | ---------- |
-| `kimi-for-coding`           | Kimi K2.7 Code           | 256K            | 32K        |
-| `kimi-for-coding-highspeed` | Kimi K2.7 Code HighSpeed | 256K            | 32K        |
-| `k3`                        | Kimi K3                  | 256K            | 32K        |
-
-The official catalog at `https://api.kimi.com/coding/v1/models` is authoritative for model availability and context windows. It also refreshes model reasoning and input modalities. If discovery is unavailable, the extension uses the default IDs and fallback metadata above.
-
-## OAuth Device-Code Flow
-
-The login flow follows [RFC 8628](https://datatracker.ietf.org/doc/html/rfc8628)
-(OAuth 2.0 Device Authorization Grant).
-
-### Endpoints
-
-| Purpose              | URL                                                    |
-| -------------------- | ------------------------------------------------------ |
-| Device authorization | `https://auth.kimi.com/api/oauth/device_authorization` |
-| Token exchange       | `https://auth.kimi.com/api/oauth/token`                |
-
-The OAuth host can be overridden with `KIMI_CODE_OAUTH_HOST` or `KIMI_OAUTH_HOST`.
-
-### Sequence
+`kimi-override` (explicit opt-in):
 
 ```
-  User            pi CLI            auth.kimi.com
-   │                │                     │
-   │  /login        │                     │
-   │───────────────>│                     │
-   │                │  POST /device_auth  │
-   │                │────────────────────>│
-   │                │  {device_code,      │
-   │                │   user_code, url}   │
-   │                │<────────────────────│
-   │  Open browser  │                     │
-   │<───────────────│                     │
-   │  Authorize     │                     │
-   │───────────────────────────────────-->│
-   │                │  POST /token (poll) │
-   │                │────────────────────>│
-   │                │  {access_token,     │
-   │                │   refresh_token}    │
-   │                │<────────────────────│
-   │  Logged in     │                     │
-   │<───────────────│                     │
+Provider ID:  kimi-coding  (registerKimiOverrideProvider, src/provider-override.ts:21-38)
+api:          openai-completions  (OVERRIDE_KIMI_API, src/constants.ts)
+baseUrl:      https://api.kimi.com/coding/v1  (getDefaultBaseUrl)
+models:       buildOverrideModels(nativeSnapshot, extras, reasoningMap)  (src/models.ts)
+refreshModels: createKimiRefreshModels(state)  (WS-C, src/catalog.ts)
+streamSimple: createKimiStreamSimple(state)
 ```
 
-1. `requestDeviceAuthorization()` POSTs to the device authorization endpoint with
-   `client_id`. It returns a `user_code`, `device_code`, and
-   `verification_uri_complete`.
-2. Pi opens the verification URL in the user's browser and displays the user code.
-3. `requestDeviceToken()` polls the token endpoint at the server-specified interval
-   (default 5 s) until the user completes authorization or the device code expires.
-4. On `expired_token`, the outer loop in `loginKimiCode()` automatically restarts the
-   entire flow with a fresh device code.
-5. On success, credentials (`access_token`, `refresh_token`, `expires`) are persisted
-   by Pi's credential store.
+Both call `pi.registerProvider("kimi-coding", ...)` on every mode transition — a config reload
+that changes `provider.mode` unregisters and re-registers from scratch (I3) so a stale overlay
+from the previous mode never lingers.
 
-### Token Refresh
+### Headers
 
-`refreshKimiCodeToken()` sends a `grant_type=refresh_token` request. If the refresh
-token itself has expired (401/403), Pi will prompt the user to re-login.
+Which identity headers go out is **mode-gated**, not fixed. `provider.identityHeaders`
+(`native` default | `minimal` | `kimi-code-compatible`) selects a row in the D5 identity truth
+table (`src/identity-modes.ts`); `resolveKimiIdentityHeaders(mode, requestClass)`
+(`src/device.ts`) resolves the actual header set for a given mode and request class (`chat`,
+`catalog`, `uploads`, `usage`, `search`, `fetch`). Only `kimi-code-compatible` sends the full
+upstream `User-Agent` + six `X-Msh-*` headers and touches the device-id file; `native`/`minimal`
+never do. See [docs/identity-truth-table.md](identity-truth-table.md) for the full per-header,
+per-class breakdown and the README's generated [privacy
+table](../README.md#privacy--identity-headers) for the summary.
+
+`KIMI_CODE_CUSTOM_HEADERS` (`Name: Value` per line) applies in every mode at the lowest
+precedence, reserved-filtered (`isReservedProviderHeader`) — it can never override auth,
+content-negotiation, or any `X-Msh-*` header.
+
+### Request-model propagation (B3)
+
+`registerKimiProviderHooks` (`src/companion.ts:71-95`) registers `before_provider_request` and
+`before_provider_headers` handlers scoped on **`event.model.provider === "kimi-coding"`** — the
+*request's* model, never `ctx.model` (the owning session's selected model). This matters for two
+cross-provider bare-Agent directions the fork's WS-P composed default makes possible:
+
+1. A session whose selected model is a *different* provider streams a Kimi model through a
+   subagent or tool call — the hooks must still fire for that one request even though
+   `ctx.model.provider !== "kimi-coding"`.
+2. A Kimi session streams a *different* provider's model through the same path — the hooks must
+   stay inert, not apply Kimi-specific mutations to a non-Kimi payload.
+
+Scoping on the request event, not the session context, is what makes both directions correct
+(WS-Q item 2). The early image-ingestion hooks (`registerKimiImageIngestion`,
+`src/companion.ts:115-140`) are the deliberate exception: `input`/`context` events carry no
+request model, so they scope on `ctx.model.provider` instead — session-scoped is the only option
+there, and it is not a B3 violation because those events never fire on a per-request basis.
+
+### Fail-closed overlay ownership (B4)
+
+`normalizeKimiPayload` (`src/payload.ts`) is the single, pure, idempotent transform for every
+Kimi wire mutation except file upload — role mapping, tool-call-id capping, tool schema
+normalization, `prompt_cache_key` pass-through, thinking/effort mapping, and generation overrides.
+Running it twice on an already-normalized payload is a no-op (every step is delete/rename/map/
+merge, stable under repetition).
+
+The overlay's stream closure (`buildPatchedOptions` in `src/stream.ts`) is the fail-closed
+**owner** of this transform — it applies unconditionally on every request path, including
+compaction, branch-summary generation, and a direct caller with no hooks registered at all:
+
+1. `applyKimiPayloadMutations` (upload + `normalizeKimiPayload`) runs on the payload the SDK
+   produced, before any hook sees it.
+2. The caller's original `onPayload` runs next — in a live session, this is the fork's
+   `before_provider_request` dispatch, so `registerKimiProviderHooks`'s handler (above) sees an
+   already-normalized payload and returns a fresh normalized copy (WS-E "return a new payload,
+   never mutate").
+3. `normalizeKimiPayload` runs **again**, fail-closed, using the overlay's own context (which
+   knows the request's `reasoning` and cache key). This second pass means a downstream hook that
+   re-normalized with a reasoning-less context — clobbering an "only"-thinking model's effort — or
+   a third-party extension's hook, cannot leave the wire un-normalized. Upload is idempotent here
+   too: `ms://` blocks are already rewritten, so re-running upload logic is a no-op by
+   construction (it only ever touches raw base64).
+
+So `registerKimiProviderHooks`'s `before_provider_request` handler is early-application and
+observability for other extensions' hooks — the overlay's second pass is what actually guarantees
+the wire is normalized, with or without any hook running at all.
 
 ## Device Identity
 
-The extension keeps a stable device identifier in:
+The device id lives at:
 
 ```text
-~/.pi/providers/kimi-coding/device_id
+$KIMI_CODE_HOME/device_id     (KIMI_CODE_HOME unset → ~/.kimi-code/device_id)
 ```
 
-This mirrors `kimi-code` behavior more closely than the earlier per-process random ID,
-while keeping storage isolated to Pi.
+(`DEVICE_ID_PATH`, `src/constants.ts`; resolved via `getKimiCodeHome()`). It is created lazily —
+only the first time `kimi-code-compatible` identity mode resolves a header that needs it
+(`getStableDeviceId`, `src/device.ts`) — and only in that mode; `native`/`minimal` never read or
+create it. The parent directory is created with `mkdirSync(..., {recursive:true})` (no explicit
+mode); the file itself is `chmodSync`'d to `0o600` after every write, best-effort (chmod failures
+on filesystems that don't support it are silently ignored — never fatal).
 
-## Credential Mapping
+## Models
 
-The `oauth.getApiKey` callback extracts the `access` field from stored credentials and
-uses it as the `Authorization: Bearer <token>` value for API requests.
+Native mode publishes no model list of its own — every model id, context window, cost, and
+reasoning capability a user sees comes from Pi's own `kimi-coding` provider untouched. In
+`kimi-override` mode, `buildOverrideModels` (`src/models.ts`) clones that same native snapshot
+onto the override transport, overlaying only fields the live catalog positively advertises
+(display name, context length, thinking/effort support) — native always wins for anything the
+catalog is silent about (compat flags, cost, output limits; §6). `createKimiRefreshModels`
+(`src/catalog.ts`, WS-C) — registered only in `kimi-override` mode
+(`src/provider-override.ts:36`); native mode never runs this path and always reports catalog
+source `"native"` (`describeCatalogSource`) — implements the fork's `RefreshModelsContext`
+contract: it reads
+`GET {base}/v1/models`, persists **native-shaped** models only into Pi's shared model store
+(`isCompatibleStoredModel` rejects any `openai-completions`-api or override-`baseUrl` entry), and
+returns the override-shaped list for the in-memory catalog. This is the mechanism behind the
+rollback-safety guarantee: the shared store never carries override-transport data, so a
+downgraded 0.6.x reads clean native-shaped models regardless of which mode 0.7.0 was running in.
 
-```typescript
-getApiKey: (cred) => cred.access;
-```
+## Auth
 
-## Internals
+Every credential read goes through Pi's own `ModelRegistry.getProviderAuth` (`src/auth.ts`),
+purpose-scoped:
 
-The sections above describe the public contract. This one is for contributors:
-how `index.ts` is layered internally, and where to thread new features so the
-tests still cover them.
+| Purpose             | Used by                    | Requirement                                                        |
+| -------------------- | --------------------------- | -------------------------------------------------------------------- |
+| `chat-upload`       | file uploads                | bearer or API key                                                  |
+| `usage`             | quota/Extra Usage snapshot | whatever the endpoint supports (bearer or API key)                 |
+| `subscription-tool` | Moonshot search/fetch tools | bearer required — a stored API-key-only credential throws an actionable "sign in" error, since the server rejects a plain key for these endpoints |
 
-### Module layout
+`resolveKimiAuth` reads only the **nested** `AuthResult` shape
+(`auth.headers?.Authorization`, `auth.apiKey`) — never a flat `.access`/`.apiKey` field (§4.3).
+This package never reads or writes `auth.json`, never locks a credential file, and never
+coordinates refresh concurrency itself: Pi's `CredentialStore` owns the read-refresh-write
+transaction and its cross-process lock.
 
-`index.ts` is organized into layered sections. Each section is marked with a
-`// ===` banner comment and has a clearly bounded responsibility.
+On a 401, `forceRefreshKimiAuth` calls `getProviderAuth(provider, {forceOAuthRefresh: true,
+rejectedAccessToken})` — refreshing **exactly once** under Pi's lock; concurrent 401s collapse
+into one refresh (whichever caller's `rejectedAccessToken` still matches the stored token
+refreshes, the rest short-circuit onto the already-rotated credential). `classifyKimiResponseError`
+(`src/auth.ts`) classifies HTTP responses: 401 is `auth-refresh` (retry once); 402/403 are
+`auth-no-refresh` (auth-class, but never refreshed — a plain key rejection or subscription gate,
+not an expired token); a 429 is `quota-exhausted` (never retried) only when the vendored
+`classifyKimiQuotaError` recognizes the Moonshot quota shape, otherwise `retryable`.
 
-```
-index.ts
-├── Constants                       # CLIENT_ID, endpoints, version, paths
-├── Device identification           # X-Msh-* header construction, stable device_id
-├── OAuth Implementation            # device_authorization / token / refresh fetches
-├── OAuth login / refresh wrappers  # loginKimiCode + refreshKimiCodeToken
-├── Payload / stream helpers        # types + pure utilities
-├── File upload                     # uploadKimiFile (I/O edge)
-├── Payload file transformers       # transformOpenAI / transformAnthropic
-├── Payload mutation pipeline       # applyKimiPayloadMutations
-├── Event stream filter             # filterEmptyResponseStream
-├── Stream wrapper                  # streamSimpleKimi (orchestrator)
-└── Extension Entry Point           # pi.registerProvider
-```
+Upstream `kimi-code` CLI credential reuse (`src/kimi-cli-credentials.ts`) is implemented but
+**not currently wired into this flow** — it is strictly read-only, holds no lock, and exists only
+so a future fork-side "import an existing `kimi-code` login" command can read what the CLI already
+stored.
 
 ### Purity boundary
 
-Every function belongs to one of four layers. Higher layers can depend on lower
-ones; lower layers never reach upward.
+| Layer                                       | Contract                                                                 | Examples                                                                                 |
+| -------------------------------------------- | -------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| Pure                                        | No side effects, deterministic                                          | `normalizeKimiPayload`, `computeDeviceModel`, `parseDataUrl`, `isCompatibleStoredModel`     |
+| Pure given injected dependencies            | Mutates input, calls an injected async fn (never `fetch`/`fs` directly) | `transformOpenAIPayloadFiles(payload, upload)`, `applyKimiPayloadMutations(payload, ctx)`  |
+| Pure stream transformation                  | Async generator, no closure dependencies                                | `filterEmptyResponseStream(upstream)`                                                     |
+| I/O edges                                   | `process.env`, `fs`, `fetch`, `execSync`                                | `getBaseUrl`, `uploadKimiFile`, `createKimiRefreshModels`, `resolveKimiAuth`, device-id I/O |
 
-```
-Layer 1 — Pure                             (no side effects, deterministic)
-    isRecord, mapThinkingLevel, parseInlineUploadThreshold, deriveFilesBaseUrl,
-    parseDataUrl, getUploadFilename, asciiHeaderValue
-
-Layer 2 — Pure given dependencies           (mutates input, calls injected Uploader)
-    transformOpenAIPayloadFiles(payload, upload)
-    transformAnthropicPayloadFiles(payload, upload)
-    applyKimiPayloadMutations(payload, ctx)
-
-Layer 3 — Pure stream transformation        (async generator, no external closure dependencies)
-    filterEmptyResponseStream(upstream)
-
-Layer 4 — I/O edges                         (process.env, fs, network, execSync)
-    getOAuthHost / getBaseUrl, readEnvOverrides,
-    readPersistedDeviceId / persistDeviceId / ensurePrivateFile,
-    getMacOSVersion / getDeviceModel / getStableDeviceId, getCommonHeaders,
-    uploadKimiFile,
-    requestDeviceAuthorization / requestDeviceToken / refreshAccessToken,
-    loginKimiCode / refreshKimiCodeToken,
-    streamSimpleKimi  (orchestrator — reads env + options, wires layers 2/3)
-```
-
-The key rule: **Layers 1–3 must never touch `process.env`, `fs`, or `fetch`
-directly.** Environment values are read at the orchestrator boundary
-(`streamSimpleKimi`) and passed down as plain data in `KimiPayloadContext`, so
-the middle layers are unit-testable without mocking modules.
-
-### Data flow: streamSimpleKimi
-
-```
-                                    streamSimpleKimi(model, context, options)
-                                                │
-            ┌───────────────────────────────────┤  read boundary:
-            │                                   │    apiKey, cacheKey, envOverrides,
-            │                                   │    upload = apiKey
-            │                                   │      ? (mime, data) => uploadKimiFile(apiKey, mime, data)
-            │                                   │      : undefined
-            │                                   │
-            ▼                                   ▼
-   patchedOptions.onPayload                upstream = streamSimpleOpenAICompletions(...)
-            │                                       or streamSimpleAnthropic(...)
-            │                                   │
-            ▼                                   ▼
-   applyKimiPayloadMutations(payload, ctx)  filterEmptyResponseStream(upstream)
-     1. developer → system role map              │
-     2. transform*PayloadFiles(payload, upload)  │  buffer text_start/text_delta,
-        (OpenAI or Anthropic)                    │  drop block on "(Empty response:" marker,
-           └─> upload(mimeType, data)            │  replace done.message.content with filtered copy
-     3. prompt_cache_key injection               │
-     4. env overrides                            ▼
-     5. thinking type/effort mapping     filtered.push(event)
-            │
-            ▼
-   originalOnPayload chain
-            │
-            ▼
-   nextPayload → SDK
-```
-
-`streamSimpleKimi` wraps `options.onPayload` with its own callback. The order
-inside that callback is:
-
-1. Apply Kimi mutations (`applyKimiPayloadMutations`) on the payload produced by
-   the SDK.
-2. Delegate to the caller's original `onPayload` (if any) so user hooks see the
-   already-mutated payload — not an intermediate form.
-
-This ordering matters: if user hooks ran first, any subsequent upload /
-cache_key / env-override step could silently overwrite their changes.
-
-### Empty-response suppression state machine
-
-`filterEmptyResponseStream` is a stateful async generator with three variables:
-
-- `bufferingIndex: number | null` — the `contentIndex` of the text block
-  currently being buffered, or `null` when no block is active.
-- `textBuffer: AssistantMessageEvent[]` — events seen since `text_start` for the
-  active block.
-- `suppressedIndices: Set<number>` — content indices that were identified as
-  `(Empty response: ...)` blocks and should be dropped from the stream
-  end-to-end.
-
-Transitions:
-
-```
-text_start(i)                          → bufferingIndex := i; textBuffer := [event]
-text_delta(i == buffering)             → textBuffer.push(event)
-text_end(i == buffering)
-  ├─ starts with "(Empty response:":    suppressedIndices.add(i); discard buffer
-  └─ otherwise:                         flush buffer + yield end event
-event with contentIndex ∈ suppressed   → drop
-done(suppressed.size > 0)              → replace message.content with a filtered
-                                         copy (drop suppressed text blocks)
-```
-
-`message.content` is a shared reference into session state, so mutating it
-mid-stream would shift the `contentIndex` of later blocks and corrupt events
-still in flight. The generator keeps an internal `suppressedIndices` Set instead,
-and only reassigns `message.content` on the terminal `done` event — `.filter()`
-returns a new array, so the original session-state array stays untouched.
-
-### Testable units
-
-Every unit below can be tested without touching the network, the filesystem, or
-`process.env`.
-
-#### Layer 1 — pure inputs/outputs
-
-| Function                          | Contract                                                                                  | Fixture strategy                                       |
-| --------------------------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------ |
-| `isRecord(value)`                 | Type guard for plain objects                                                              | Boolean assertions over `null`, `[]`, `{}`, primitives |
-| `mapThinkingLevel(level)`         | `ThinkingLevel` → `{effort, enabled}`                                                     | Table test, all 7 levels + `undefined`                 |
-| `parseInlineUploadThreshold(raw)` | `string \| undefined` → bytes                                                             | Valid int, empty, `undefined`, negative, non-numeric   |
-| `deriveFilesBaseUrl(baseUrl)`     | Ensure the base URL ends with `/v1` (the `/files` suffix is appended by `uploadKimiFile`) | `/coding` vs `/coding/v1` vs trailing slash            |
-| `parseDataUrl(url)`               | Data URL regex → `{mimeType, data} \| null`                                               | Valid, missing `;base64,`, non-data URL                |
-| `getUploadFilename(mimeType)`     | MIME → filename                                                                           | Known image MIMEs and unknown                          |
-
-#### Layer 2 — pure given injected dependencies
-
-| Function                                          | Contract                                                                                           | Fixture strategy                                                                                                                                                                                                                    |
-| ------------------------------------------------- | -------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `transformOpenAIPayloadFiles(payload, upload)`    | Replace inline base64 `image_url` fields with `ms://` refs                                         | Build payload fixture, pass fake `upload = async () => "ms://fake"`, assert mutated payload. Cover: plain data URL, already `ms://`, mime that fails `parseDataUrl`, cache dedup for repeated URLs                                  |
-| `transformAnthropicPayloadFiles(payload, upload)` | Replace base64 `image` blocks (including inside `tool_result`) with `{source: {type: "url", url}}` | Fixture with nested `tool_result.content`, assert recursive replacement + `cache_control` preservation                                                                                                                              |
-| `applyKimiPayloadMutations(payload, ctx)`         | Apply all payload steps in order                                                                   | Table test per step: (a) developer→system, (b) upload dispatch by `ctx.api`, (c) cache_key precedence (existing > ctx.cacheKey > nothing), (d) env overrides only when set, (e) thinking effort only when the catalog advertises it |
-
-#### Layer 3 — pure stream transformation
-
-| Function                              | Contract                                                                              | Fixture strategy                                                                                                                                                                                                                               |
-| ------------------------------------- | ------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `filterEmptyResponseStream(upstream)` | Async generator that drops `(Empty response: ...)` text blocks and the related events | Build synthetic `AssistantMessageEvent[]`, wrap as `async function*`, collect output. Cover: legitimate text passes through, empty-response block fully suppressed, mixed stream (one real + one empty), final `done` cleans `message.content` |
-
-#### Layer 4 — integration
-
-The I/O functions are tested end-to-end via `scripts/test_e2e.sh` (see
-[TESTING.md](./TESTING.md)). No unit-level tests cover `fetch` wrappers or
-OAuth polling loops; the E2E test script exercises them by hitting the real upstream.
-
-### Extension points
-
-These are the knobs the extension reads; a contributor adding a new feature should
-thread it through the same boundary — read at the edge in `streamSimpleKimi` or
-`uploadKimiFile`, carry the value into pure layers via explicit parameters.
-
-| Env var                                                                            | Read site                                           | Layer        |
-| ---------------------------------------------------------------------------------- | --------------------------------------------------- | ------------ |
-| `KIMI_API_KEY`                                                                     | `streamSimpleKimi` (also Pi core)                   | Orchestrator |
-| `KIMI_CODE_PROTOCOL`                                                               | `PROTOCOL` constant                                 | Module load  |
-| `KIMI_CODE_BASE_URL`                                                               | `getBaseUrl` + `uploadKimiFile`                     | I/O edge     |
-| `KIMI_CODE_OAUTH_HOST` / `KIMI_OAUTH_HOST`                                         | `getOAuthHost`                                      | I/O edge     |
-| `KIMI_CODE_UPLOAD_THRESHOLD_BYTES`                                                 | `uploadKimiFile` (via `parseInlineUploadThreshold`) | I/O edge     |
-| `KIMI_CODE_DEBUG`                                                                  | `uploadKimiFile`                                    | I/O edge     |
-| `KIMI_MODEL_TEMPERATURE` / `KIMI_MODEL_TOP_P` / `KIMI_MODEL_MAX_COMPLETION_TOKENS` | `readEnvOverrides` → `streamSimpleKimi`             | Orchestrator |
-
-OAuth behavior is extended via the `oauth` field in `pi.registerProvider`.
-Payload mutation is extended by adding a new step to `applyKimiPayloadMutations`
-and (if the step needs new inputs) a new field on `KimiPayloadContext`.
+The rule is unchanged from earlier revisions of this document: pure and pure-given-dependencies
+layers never touch `process.env`/`fs`/`fetch` directly. Environment values are read once at an I/O
+edge and threaded down as plain data (`KimiPayloadContext`, `KimiRuntimeState`), so the middle
+layers stay unit-testable without mocking modules. Integration-only paths (the raw `fetch` calls
+inside `createKimiRefreshModels`, `uploadKimiFile`, `resolveKimiAuth`) are covered by mocked-fetch
+unit tests (`tests/catalog-refresh.test.ts`) rather than a live E2E script — see
+[TESTING.md](TESTING.md) for what still requires `KIMI_API_KEY` and a live server.
 
 ## Design Decisions
 
-### Why support both Anthropic and OpenAI wire protocols?
+### D2/D3 — native default, kimi-override as explicit official-client-parity transport
 
-Kimi Code's backend speaks both formats. Different Pi users and downstream tools
-prefer different protocols — some want strict Anthropic compatibility for
-`cache_control` + thinking blocks, while others need the OpenAI-compatible transport.
-Selecting via `KIMI_CODE_PROTOCOL` at module load lets a
-single extension cover both audiences without duplication, and the protocol-
-specific payload transform lives in its own function
-(`transformOpenAIPayloadFiles` / `transformAnthropicPayloadFiles`) behind a
-shared `Uploader` interface.
+Earlier revisions of this extension picked a wire protocol via an env var
+(`KIMI_CODE_PROTOCOL`) at module load and registered its own model list unconditionally. That
+duplicated Pi's own model ownership and made the extension's protocol choice invisible to Pi's
+composer. The current design inverts this: **native is the default and the parity baseline**
+(D2) — Pi's own provider stays authoritative for everything unless a user explicitly asks for
+`kimi-override` (D3), which exists specifically for people who need the official `kimi-code`
+CLI's exact wire shape (mid-conversation deferred tool declarations, the `reasoning_content`/
+`reasoning` dialect echo) rather than Pi's own anthropic-messages semantics. Never inferred from
+any other setting — an explicit `provider.mode` write is required either way.
 
 ### Why keep a custom `streamSimple` wrapper?
 
-Three reasons:
+Three reasons, unchanged in spirit from the original design:
 
-1. **File upload** — Kimi's `/v1/files` endpoint is not standard Anthropic or
-   OpenAI; inline base64 blocks above the upload threshold must be replaced with
-   `ms://` references before the SDK sends them.
-2. **`prompt_cache_key` injection** — Kimi's Anthropic compatibility endpoint
-   requires this proprietary field alongside `cache_control` to actually hit the
-   cache.
-3. **Empty-response suppression** — Kimi sometimes returns a text block that
-   wraps thinking-only output as `(Empty response: ...)`. The wrapper drops
-   those blocks so they do not leak internal state to the user.
+1. **File upload** — Kimi's `/v1/files` endpoint needs inline base64 blocks above the upload
+   threshold replaced with `ms://` references before the SDK sends them, plus a compression
+   ladder for oversized images and a format gate for unsupported ones (D7).
+2. **Wire normalization** — `normalizeKimiPayload` owns every Kimi-specific mutation (role
+   mapping, tool-call-id capping, tool schema dedup, thinking/effort mapping) as the fail-closed
+   final step before the request goes out, regardless of which hooks ran.
+3. **Empty-response suppression** — Kimi sometimes wraps thinking-only output in a text block like
+   `(Empty response: ...)`. The wrapper drops those blocks so they never leak into the session or
+   the TUI.
 
 ### Why no build step?
 
-Pi loads extensions via jiti, which transpiles TypeScript on-the-fly. A
-zero-build setup reduces friction for both development and distribution.
-
-### Why no dependencies?
-
-`@earendil-works/pi-ai` (for types and SDK streaming) and
-`@earendil-works/pi-coding-agent` (for `ExtensionAPI` type) are virtual modules
-injected by the Pi runtime. The only Node.js APIs used are built-ins. You don't need to install anything.
+Pi loads extensions via jiti (TypeScript-in-JS runtime), so a zero-build setup reduces friction
+for both development and distribution.
 
 ### Why a standalone package instead of a core patch?
 
-Keeping provider integrations as extensions avoids coupling third-party OAuth
-flows to the core `packages/ai` library. Extensions can be versioned, installed,
-and uninstalled independently via `pi install` / `pi uninstall`.
+Keeping provider integrations as extensions avoids coupling third-party middleware to the core
+`packages/ai` library. Extensions version, install, and uninstall independently via `pi install` /
+`pi uninstall` — and the native-mode overlay is designed so uninstalling it returns a session to
+Pi's own unmodified native behavior.
 
 ## Usage
 

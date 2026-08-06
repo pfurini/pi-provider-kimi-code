@@ -8,9 +8,20 @@ import type { CacheRetention, ThinkingLevel } from "@earendil-works/pi-ai";
 import type { KimiResolvedModelConfig, ModelReasoningEntry } from "./config.ts";
 
 import { getBaseUrl } from "./constants.ts";
-import { getKimiProviderHeaders } from "./device.ts";
-import { refreshKimiAuthToken } from "./oauth.ts";
-import { optimizeToolSchemas } from "./schema-dedup.ts";
+import { resolveKimiIdentityHeaders } from "./device.ts";
+import { DEFAULT_IDENTITY_MODE, type IdentityMode } from "./identity-modes.ts";
+import { compressBase64ForModel, MAX_IMAGE_EDGE_PX } from "./image-compress.ts";
+import {
+  buildMalformedImageNotice,
+  buildUnsupportedImageNotice,
+  decodeBase64Prefix,
+  isDataUrl,
+  parseImageDataUrl,
+  sniffImageMime,
+} from "./image-policy.ts";
+import { type ToolSchemaCache, optimizeToolSchemas } from "./tool-schema.ts";
+import { normalizeKimiToolCallIds } from "./tool-call-id.ts";
+import { DEFAULT_REASONING_KEY } from "./runtime-state.ts";
 
 // =============================================================================
 // Shared types + small utilities
@@ -30,14 +41,42 @@ export function resolveCacheRetention(value?: CacheRetention): CacheRetention {
   return "short";
 }
 
-export interface KimiPayloadContext {
+// Context for normalizeKimiPayload — every Kimi wire transform EXCEPT file
+// upload. This is the pure, idempotent unit the before_provider_request hook
+// delegates to (WS-E hook split). It reads no image blocks, so it commutes with
+// the upload step below.
+export interface NormalizeKimiPayloadContext {
   api: "anthropic-messages" | "openai-completions";
-  upload?: Uploader;
-  uploadCacheScope?: string;
+  // Factory-owned tool-schema memo (WS-F). Omitted → a fresh per-call cache.
+  schemaCache?: ToolSchemaCache;
   cacheKey?: string;
   cacheRetention: CacheRetention;
   reasoning?: ThinkingLevel;
+  // Outbound reasoning/thinking wire key echoed back to preserved-thinking Kimi
+  // endpoints (R2). Per-factory, threaded from KimiRuntimeState.reasoningKey.
+  // Omitted → "reasoning_content" (the vendored DEFAULT_REASONING_KEY at pin
+  // 7c919f0376; src/vendor/kimi-code/kosong/provider/bases/openai/reasoning-key.ts).
+  // True inbound observation (flipping this to "reasoning") is deferred to the
+  // §8 `post` response-stream middleware; today it is always the default.
+  reasoningKey?: string;
   modelConfig: KimiResolvedModelConfig;
+}
+
+export interface KimiPayloadContext extends NormalizeKimiPayloadContext {
+  upload?: Uploader;
+  uploadCacheScope?: string;
+  // Factory-owned upload cache (WS-F): the content-addressed ms:// map, passed
+  // in by the caller rather than held in a module global, so two factories
+  // never share upload results. Omitted → a fresh request-scoped Map (no
+  // cross-request memoization).
+  uploadCache?: Map<string, string>;
+  // Longest-edge ceiling (px) for the compression ladder, threaded from
+  // config.image.max_edge_px. Omitted → MAX_IMAGE_EDGE_PX default. Folded into
+  // the upload cache key so a config change busts stale ms:// handles.
+  imageMaxEdgePx?: number;
+  // Aborts the CPU-bound image decode/encode stage. Threaded from the caller's
+  // stream options.
+  signal?: AbortSignal;
 }
 
 export function isRecord(value: unknown): value is JsonRecord {
@@ -104,7 +143,19 @@ function getUploadFilename(mimeType: string): string {
 
 export interface UploadKimiFileDeps {
   fetch?: typeof fetch;
+  // No package-internal default: this module has no registry of its own to
+  // force a refresh through. The stream overlay (src/stream.ts) always binds
+  // this to forceRefreshKimiAuth(streamConfig.modelRegistry, ...); omitting
+  // it here degrades to "no refresh available" rather than reaching for a
+  // global.
   refreshAccessToken?: (currentToken: string) => Promise<string | null>;
+  signal?: AbortSignal;
+  // D5 uploads-class identity mode. Omitted → kimi-code-compatible.
+  identityHeaders?: IdentityMode;
+}
+
+async function noRefreshAvailable(): Promise<string | null> {
+  return null;
 }
 
 export async function uploadKimiFile(
@@ -114,8 +165,14 @@ export async function uploadKimiFile(
   thresholdBytes?: number,
   deps?: UploadKimiFileDeps,
 ): Promise<string | null> {
+  // An already-aborted (or mid-flight-aborted) upload must never reach the
+  // network, and must propagate out of this function rather than being
+  // swallowed by the catch-all below: the caller (applyKimiPayloadMutations,
+  // then streamSimpleKimi's onPayload) needs the rejection to stop the chat
+  // request from going out with an un-uploaded payload (plan §10 abort case).
+  deps?.signal?.throwIfAborted();
   const fetchImpl = deps?.fetch ?? fetch;
-  const refreshAccessToken = deps?.refreshAccessToken ?? refreshKimiAuthToken;
+  const refreshAccessToken = deps?.refreshAccessToken ?? noRefreshAvailable;
   const buffer = Buffer.from(data, "base64");
   const isVideo = mimeType.startsWith("video/");
   if (!mimeType.startsWith("image/") && !isVideo) return null;
@@ -139,11 +196,16 @@ export async function uploadKimiFile(
     );
   }
 
+  const uploadIdentity = resolveKimiIdentityHeaders(
+    deps?.identityHeaders ?? DEFAULT_IDENTITY_MODE,
+    "uploads",
+  );
   const postUpload = (token: string) =>
     fetchImpl(uploadUrl, {
       method: "POST",
-      headers: { ...getKimiProviderHeaders(), Authorization: `Bearer ${token}` },
+      headers: { ...uploadIdentity, Authorization: `Bearer ${token}` },
       body: formData,
+      ...(deps?.signal ? { signal: deps.signal } : {}),
     });
 
   try {
@@ -170,8 +232,15 @@ export async function uploadKimiFile(
     if (debug) console.log(`[kimi-coding] Upload success: ${fileUrl}`);
     return fileUrl;
   } catch (err) {
+    // Genuine upload failure of an above-threshold payload: surface the provider
+    // error unmodified (plan §10). null is reserved for the below-threshold /
+    // non-media short-circuits above, which never reach the network — so the
+    // caller can tell "fits inline" (null) from "doesn't fit and could not
+    // upload" (throw) and never sends a partial/oversized wire payload. This
+    // also propagates a mid-flight abort (throwIfAborted above only guards the
+    // already-aborted case), matching this function's header contract.
     console.error("[kimi-coding] Upload failed:", err);
-    return null;
+    throw err;
   }
 }
 
@@ -183,22 +252,36 @@ export async function uploadKimiFile(
 // take an Uploader rather than an apiKey so they can be unit-tested with a
 // fake uploader; all network I/O stays behind that boundary.
 //
-// Successful uploads are remembered in a module-level cache shared across
-// requests: payloads are rebuilt from session context every request, so
-// without it a conversation's images would re-upload on every turn. Keys are
-// content hashes rather than the data URLs themselves so the cache does not
-// retain every image's base64 payload in memory. Failures are not cached and
-// retry on the next request.
+// Successful uploads are remembered in the caller-supplied cache (WS-F:
+// ctx.uploadCache, owned by the factory's KimiRuntimeState) so a conversation's
+// images do not re-upload on every turn — payloads are rebuilt from session
+// context each request. Keys are content hashes rather than the data URLs
+// themselves so the cache does not retain every image's base64 payload in
+// memory. The uploader's three outcomes drive the transform: an ms:// URL is
+// substituted for the inline block; null means the (compressed) bytes fit inline
+// and are kept as-is (never cached); a throw is a genuine upload failure that
+// propagates out unmodified so the request fails rather than sending a partial
+// or oversized payload (plan §10).
 // =============================================================================
 
 const MAX_UPLOADED_FILE_CACHE_ENTRIES = 512;
-const uploadedFileCache = new Map<string, string>();
 
-function uploadedFileCacheKey(cacheScope: string, mimeType: string, data: string): string {
+// Keyed on the PRE-compression bytes plus max_edge_px so a cache hit skips both
+// the (expensive) recompression and the upload, while a max_edge_px change busts
+// the key deterministically (it is IN the key, not merely reflected by different
+// output bytes).
+function uploadedFileCacheKey(
+  cacheScope: string,
+  mimeType: string,
+  data: string,
+  maxEdgePx: number,
+): string {
   return createHash("sha256")
     .update(cacheScope)
     .update("\0")
     .update(mimeType)
+    .update("\0")
+    .update(String(maxEdgePx))
     .update("\0")
     .update(data)
     .digest("hex");
@@ -209,19 +292,110 @@ function rememberUploadedFile(
   cacheKey: string,
   url: string,
 ): void {
-  if (
-    uploadCache === uploadedFileCache &&
-    !uploadCache.has(cacheKey) &&
-    uploadCache.size >= MAX_UPLOADED_FILE_CACHE_ENTRIES
-  ) {
+  // Unconditional LRU cap on whatever Map the caller owns (the identity gate on
+  // the former module-global is gone — every per-factory cache is bounded).
+  if (!uploadCache.has(cacheKey) && uploadCache.size >= MAX_UPLOADED_FILE_CACHE_ENTRIES) {
     const oldest = uploadCache.keys().next().value;
     if (oldest !== undefined) uploadCache.delete(oldest);
   }
   uploadCache.set(cacheKey, url);
 }
 
-export function clearKimiUploadedFileCache(): void {
-  uploadedFileCache.clear();
+// =============================================================================
+// Image format gate (fail-closed, runs before upload on every wire path)
+//
+// The provider accepts only PNG/JPEG/GIF/WebP. An unsupported inline image
+// poisons the whole session (it persists in history and fails every subsequent
+// request), so the overlay replaces it with a text notice before it can reach
+// the wire — including via compaction and bare-Agent direct callers, which both
+// route through applyKimiPayloadMutations. The decision is made on the SNIFFED
+// bytes (I6): a declared MIME is never trusted. Supported-but-mislabeled images
+// are relabeled to their canonical MIME (strict provider whitelists reject the
+// alias). Remote (non-data) URLs carry no bytes and pass through unchanged.
+//
+// The gate does NOT compress or upload — that stays inside the per-protocol
+// transformers, which run only when an uploader is present. The gate runs
+// unconditionally so a payload with no uploader is still protected.
+// =============================================================================
+
+function gateOpenAIImageBlocks(payload: JsonRecord): void {
+  if (!Array.isArray(payload.messages)) return;
+  for (const message of payload.messages) {
+    if (!isRecord(message) || !Array.isArray(message.content)) continue;
+    for (let i = 0; i < message.content.length; i++) {
+      message.content[i] = gateOpenAIImageBlock(message.content[i]);
+    }
+  }
+}
+
+function gateOpenAIImageBlock(block: unknown): unknown {
+  if (!isRecord(block) || block.type !== "image_url") return block;
+  const field = block.image_url;
+  const url =
+    typeof field === "string"
+      ? field
+      : isRecord(field) && typeof field.url === "string"
+        ? field.url
+        : null;
+  if (url === null || url.startsWith("ms://") || !isDataUrl(url)) return block;
+
+  const parsed = parseImageDataUrl(url);
+  if (parsed === null) return { type: "text", text: buildMalformedImageNotice(url) };
+
+  const canonical = sniffImageMime(decodeBase64Prefix(parsed.base64));
+  if (canonical === null) {
+    return { type: "text", text: buildUnsupportedImageNotice(parsed.mimeType) };
+  }
+  const canonicalUrl = `data:${canonical};base64,${parsed.base64}`;
+  if (canonicalUrl === url) return block;
+  return typeof field === "string"
+    ? { ...block, image_url: canonicalUrl }
+    : { ...block, image_url: { ...(field as JsonRecord), url: canonicalUrl } };
+}
+
+function gateAnthropicImageBlocks(payload: JsonRecord): void {
+  if (!Array.isArray(payload.messages)) return;
+  for (const message of payload.messages) {
+    if (!isRecord(message) || !Array.isArray(message.content)) continue;
+    for (let i = 0; i < message.content.length; i++) {
+      const block = message.content[i];
+      if (isRecord(block) && block.type === "tool_result" && Array.isArray(block.content)) {
+        for (let j = 0; j < block.content.length; j++) {
+          block.content[j] = gateAnthropicImageBlock(block.content[j]);
+        }
+        continue;
+      }
+      message.content[i] = gateAnthropicImageBlock(block);
+    }
+  }
+}
+
+function gateAnthropicImageBlock(block: unknown): unknown {
+  if (!isRecord(block) || block.type !== "image") return block;
+  const source = block.source;
+  if (!isRecord(source) || source.type !== "base64") return block;
+  const data = source.data;
+  if (typeof data !== "string" || typeof source.media_type !== "string") return block;
+
+  const canonical = sniffImageMime(decodeBase64Prefix(data));
+  if (canonical === null) {
+    return { type: "text", text: buildUnsupportedImageNotice(source.media_type as string) };
+  }
+  if (source.media_type === canonical) return block;
+  return { ...block, source: { ...source, media_type: canonical } };
+}
+
+// Compress an inline image's bytes to fit the pixel/byte budget, returning the
+// possibly-recoded { mimeType, base64 } to upload. A best-effort passthrough
+// (decode failure, already-small) returns the input unchanged.
+async function compressInlineImage(
+  mimeType: string,
+  base64: string,
+  maxEdgePx: number,
+  signal?: AbortSignal,
+): Promise<{ mimeType: string; base64: string }> {
+  const result = await compressBase64ForModel(base64, mimeType, { maxEdge: maxEdgePx, signal });
+  return { mimeType: result.mimeType, base64: result.base64 };
 }
 
 async function transformOpenAIPayloadFiles(
@@ -229,6 +403,8 @@ async function transformOpenAIPayloadFiles(
   upload: Uploader,
   uploadCache: Map<string, string>,
   uploadCacheScope: string,
+  maxEdgePx: number,
+  signal?: AbortSignal,
 ): Promise<void> {
   if (!Array.isArray(payload.messages)) return;
 
@@ -253,18 +429,52 @@ async function transformOpenAIPayloadFiles(
       const parsed = parseDataUrl(urlValue);
       if (!parsed) continue;
 
-      const cacheKey = uploadedFileCacheKey(uploadCacheScope, parsed.mimeType, parsed.data);
-      const uploaded = uploadCache.get(cacheKey) ?? (await upload(parsed.mimeType, parsed.data));
-      if (!uploaded) continue;
-      rememberUploadedFile(uploadCache, cacheKey, uploaded);
+      // Key on the pre-compression bytes + max_edge_px, then compress only on a
+      // cache miss so a repeat image skips both the CPU cost and the upload.
+      const cacheKey = uploadedFileCacheKey(
+        uploadCacheScope,
+        parsed.mimeType,
+        parsed.data,
+        maxEdgePx,
+      );
+      const writeUrl = (url: string): void => {
+        block[key] = typeof field === "string" ? url : { ...(field as JsonRecord), url };
+      };
 
-      block[key] =
-        typeof field === "string" ? uploaded : { ...(field as JsonRecord), url: uploaded };
+      const cached = uploadCache.get(cacheKey);
+      if (cached !== undefined) {
+        writeUrl(cached);
+        continue;
+      }
+
+      const isImage =
+        key === "image_url" && sniffImageMime(decodeBase64Prefix(parsed.data)) !== null;
+      const payloadData = isImage
+        ? await compressInlineImage(parsed.mimeType, parsed.data, maxEdgePx, signal)
+        : { mimeType: parsed.mimeType, base64: parsed.data };
+      const result = await upload(payloadData.mimeType, payloadData.base64);
+      if (result) {
+        rememberUploadedFile(uploadCache, cacheKey, result);
+        writeUrl(result);
+        continue;
+      }
+      // upload() returned null -> below the inline threshold. Keep the COMPRESSED
+      // bytes on the wire, never the original: threshold applies after
+      // compression. Rewrite only when compression actually changed the bytes so
+      // an unchanged image stays byte-identical (idempotent).
+      if (isImage && payloadData.base64 !== parsed.data) {
+        writeUrl(`data:${payloadData.mimeType};base64,${payloadData.base64}`);
+      }
     }
   }
 }
 
 function isEffectivelyEmptyOpenAIContent(content: unknown): boolean {
+  // pi-ai serializes an assistant tool-call message with no text as
+  // `content: null`; upstream's kimi trait deletes the key outright
+  // (kimi.contrib.ts convertMessage). Treat null/undefined as empty so the
+  // omission matches the oracle, not just the empty-string/empty-array shapes.
+  if (content === null || content === undefined) return true;
   if (typeof content === "string") return content.trim() === "";
   if (!Array.isArray(content)) return false;
   for (const part of content) {
@@ -272,6 +482,31 @@ function isEffectivelyEmptyOpenAIContent(content: unknown): boolean {
     if (typeof part.text === "string" && part.text.trim()) return false;
   }
   return true;
+}
+
+// $-prefixed tool name -> builtin_function declaration (no params); every other
+// tool is left for the schema adapter. Mirrors upstream convertKimiTool.
+function toKimiBuiltinIfPrefixed(tool: unknown): unknown {
+  if (!isRecord(tool)) return tool;
+  const fn = isRecord(tool.function) ? tool.function : undefined;
+  const name =
+    fn && typeof fn.name === "string"
+      ? fn.name
+      : typeof tool.name === "string"
+        ? tool.name
+        : undefined;
+  if (name !== undefined && name.startsWith("$")) {
+    return { type: "builtin_function", function: { name } };
+  }
+  return tool;
+}
+
+// Normalize a tools array for the kimi override transport: convert $-builtins,
+// then run the remaining OpenAI-shaped tools through the schema adapter.
+// Idempotent (a builtin stays a builtin; a normalized schema re-normalizes to
+// itself).
+function normalizeKimiTools(tools: unknown[], cache?: ToolSchemaCache): unknown[] {
+  return optimizeToolSchemas(tools.map(toKimiBuiltinIfPrefixed), cache);
 }
 
 function normalizeOpenAIAssistantToolCalls(payload: JsonRecord): void {
@@ -285,143 +520,13 @@ function normalizeOpenAIAssistantToolCalls(payload: JsonRecord): void {
   }
 }
 
-// -----------------------------------------------------------------------------
-// JSON Schema property-type normalizer (mirrors kosong's ensure_property_types).
-// Moonshot's tool schema validator rejects property schemas that omit `type`;
-// this walks the schema and back-fills a type from `enum` / `const` / nested
-// structure hints, defaulting to "string" when nothing else applies.
-// -----------------------------------------------------------------------------
-
-const JSON_SCHEMA_COMBINATOR_KEYS = new Set([
-  "anyOf",
-  "oneOf",
-  "allOf",
-  "not",
-  "if",
-  "then",
-  "else",
-  "$ref",
-]);
-
-const JSON_SCHEMA_OBJECT_KEYS = new Set([
-  "properties",
-  "additionalProperties",
-  "patternProperties",
-  "propertyNames",
-  "required",
-  "minProperties",
-  "maxProperties",
-]);
-const JSON_SCHEMA_ARRAY_KEYS = new Set([
-  "items",
-  "prefixItems",
-  "minItems",
-  "maxItems",
-  "uniqueItems",
-  "contains",
-]);
-const JSON_SCHEMA_STRING_KEYS = new Set(["minLength", "maxLength", "pattern", "format"]);
-const JSON_SCHEMA_NUMERIC_KEYS = new Set([
-  "minimum",
-  "maximum",
-  "multipleOf",
-  "exclusiveMinimum",
-  "exclusiveMaximum",
-]);
-
-function hasAnyKey(record: JsonRecord, keys: Set<string>): boolean {
-  return Object.keys(record).some((key) => keys.has(key));
-}
-
-function inferJsonSchemaTypeFromValues(values: unknown[]): string {
-  const inferred = new Set<string>();
-  for (const value of values) {
-    if (typeof value === "boolean") inferred.add("boolean");
-    else if (typeof value === "number")
-      inferred.add(Number.isInteger(value) ? "integer" : "number");
-    else if (typeof value === "string") inferred.add("string");
-    else if (value === null) inferred.add("null");
-    else if (Array.isArray(value)) inferred.add("array");
-    else if (isRecord(value)) inferred.add("object");
-    else return "string";
-  }
-  if (inferred.size === 1) return [...inferred][0] ?? "string";
-  if (inferred.size === 2 && inferred.has("integer") && inferred.has("number")) return "number";
-  return "string";
-}
-
-function inferJsonSchemaTypeFromStructure(node: JsonRecord): string {
-  if (hasAnyKey(node, JSON_SCHEMA_OBJECT_KEYS)) return "object";
-  if (hasAnyKey(node, JSON_SCHEMA_ARRAY_KEYS)) return "array";
-  if (hasAnyKey(node, JSON_SCHEMA_STRING_KEYS)) return "string";
-  if (hasAnyKey(node, JSON_SCHEMA_NUMERIC_KEYS)) return "number";
-  return "string";
-}
-
-function normalizeJsonSchemaPropertyTypes(node: unknown): void {
-  if (!isRecord(node)) return;
-
-  if (
-    node.type === undefined &&
-    !Object.keys(node).some((key) => JSON_SCHEMA_COMBINATOR_KEYS.has(key))
-  ) {
-    if (Array.isArray(node.enum) && node.enum.length > 0) {
-      node.type = inferJsonSchemaTypeFromValues(node.enum);
-    } else if ("const" in node) {
-      node.type = inferJsonSchemaTypeFromValues([node.const]);
-    } else {
-      node.type = inferJsonSchemaTypeFromStructure(node);
-    }
-  }
-
-  recurseJsonSchemaPropertyTypes(node);
-}
-
-function recurseJsonSchemaPropertyTypes(node: unknown): void {
-  if (!isRecord(node)) return;
-
-  if (isRecord(node.properties)) {
-    for (const value of Object.values(node.properties)) {
-      normalizeJsonSchemaPropertyTypes(value);
-    }
-  }
-
-  if (isRecord(node.items)) {
-    normalizeJsonSchemaPropertyTypes(node.items);
-  } else if (Array.isArray(node.items)) {
-    for (const value of node.items) {
-      normalizeJsonSchemaPropertyTypes(value);
-    }
-  }
-
-  if (isRecord(node.additionalProperties)) {
-    normalizeJsonSchemaPropertyTypes(node.additionalProperties);
-  }
-
-  for (const key of ["anyOf", "oneOf", "allOf"]) {
-    const branches = node[key];
-    if (!Array.isArray(branches)) continue;
-    for (const value of branches) {
-      normalizeJsonSchemaPropertyTypes(value);
-    }
-  }
-}
-
-function normalizeOpenAIToolSchemas(payload: JsonRecord): void {
-  if (!Array.isArray(payload.tools)) return;
-  for (const tool of payload.tools) {
-    if (!isRecord(tool) || !isRecord(tool.function)) continue;
-    const parameters = tool.function.parameters;
-    if (!isRecord(parameters)) continue;
-    recurseJsonSchemaPropertyTypes(parameters);
-  }
-}
-
 async function transformAnthropicPayloadFiles(
   payload: JsonRecord,
   upload: Uploader,
   uploadCache: Map<string, string>,
   uploadCacheScope: string,
+  maxEdgePx: number,
+  signal?: AbortSignal,
 ): Promise<void> {
   if (!Array.isArray(payload.messages)) return;
 
@@ -433,14 +538,32 @@ async function transformAnthropicPayloadFiles(
     const data = source.data;
     if (typeof mediaType !== "string" || typeof data !== "string") return block;
 
-    const cacheKey = uploadedFileCacheKey(uploadCacheScope, mediaType, data);
-    const uploaded = uploadCache.get(cacheKey) ?? (await upload(mediaType, data));
-    if (!uploaded) return block;
-    rememberUploadedFile(uploadCache, cacheKey, uploaded);
+    const withCacheControl = (next: JsonRecord): JsonRecord => {
+      if (block.cache_control !== undefined) next.cache_control = block.cache_control;
+      return next;
+    };
 
-    const next: JsonRecord = { type: "image", source: { type: "url", url: uploaded } };
-    if (block.cache_control !== undefined) next.cache_control = block.cache_control;
-    return next;
+    const cacheKey = uploadedFileCacheKey(uploadCacheScope, mediaType, data, maxEdgePx);
+    const cached = uploadCache.get(cacheKey);
+    if (cached !== undefined) {
+      return withCacheControl({ type: "image", source: { type: "url", url: cached } });
+    }
+
+    const compressed = await compressInlineImage(mediaType, data, maxEdgePx, signal);
+    const result = await upload(compressed.mimeType, compressed.base64);
+    if (result) {
+      rememberUploadedFile(uploadCache, cacheKey, result);
+      return withCacheControl({ type: "image", source: { type: "url", url: result } });
+    }
+    // upload() returned null -> below the inline threshold. Keep the COMPRESSED
+    // bytes inline, never the original. Leave an unchanged image byte-identical.
+    if (compressed.base64 !== data) {
+      return withCacheControl({
+        type: "image",
+        source: { type: "base64", media_type: compressed.mimeType, data: compressed.base64 },
+      });
+    }
+    return block;
   };
 
   for (const message of payload.messages) {
@@ -468,10 +591,69 @@ async function transformAnthropicPayloadFiles(
 // steps below testable with fixture payloads.
 // =============================================================================
 
+// Overlay orchestrator: runs file upload (step 2) then normalizeKimiPayload.
+//
+// Load-bearing commute invariant (WS-E / advisor #6): upload dispatch rewrites
+// ONLY image blocks (image_url/image → ms://); no step inside normalizeKimiPayload
+// reads or writes image blocks. So upload and normalizeKimiPayload commute —
+// running upload first then normalize (here) is identical to normalize alone
+// (the before_provider_request hook), which is exactly what makes the overlay's
+// fail-closed double application safe: the overlay normalizes, then the fork's
+// onProviderPayload fires the hook which normalizes again, idempotently.
+//
+// Step 1 (developer→system) now lives inside normalizeKimiPayload and therefore
+// runs AFTER upload. That is safe: its `{ ...msg, role: "system" }` shallow
+// clone shares the same `content` array reference upload mutated in place, so
+// upload's ms:// rewrites survive the role remap.
 export async function applyKimiPayloadMutations(
   payload: JsonRecord,
   ctx: KimiPayloadContext,
 ): Promise<void> {
+  // 1. Image format gate (fail-closed): drops unsupported inline images before
+  // upload on EVERY wire path, including a payload with no uploader. Runs before
+  // the upload block so it sees raw base64, not ms:// handles.
+  if (ctx.api === "openai-completions") {
+    gateOpenAIImageBlocks(payload);
+  } else if (ctx.api === "anthropic-messages") {
+    gateAnthropicImageBlocks(payload);
+  }
+
+  // 2. File upload + compression dispatch (protocol-specific).
+  if (ctx.upload) {
+    const uploadCache = ctx.uploadCache ?? new Map<string, string>();
+    const uploadCacheScope = ctx.uploadCacheScope ?? "request";
+    const maxEdgePx = ctx.imageMaxEdgePx ?? MAX_IMAGE_EDGE_PX;
+    if (ctx.api === "openai-completions") {
+      await transformOpenAIPayloadFiles(
+        payload,
+        ctx.upload,
+        uploadCache,
+        uploadCacheScope,
+        maxEdgePx,
+        ctx.signal,
+      );
+    } else if (ctx.api === "anthropic-messages") {
+      await transformAnthropicPayloadFiles(
+        payload,
+        ctx.upload,
+        uploadCache,
+        uploadCacheScope,
+        maxEdgePx,
+        ctx.signal,
+      );
+    }
+  }
+  normalizeKimiPayload(payload, ctx);
+}
+
+// Every Kimi wire transform except file upload. Pure and idempotent: running it
+// twice is a no-op on the second pass (all steps are delete/rename/map/merge
+// stable under repetition). Returns the payload it normalized so the
+// before_provider_request hook can `return normalizeKimiPayload(payload, ctx)`.
+export function normalizeKimiPayload(
+  payload: JsonRecord,
+  ctx: NormalizeKimiPayloadContext,
+): JsonRecord {
   // 1. Map unsupported roles: Kimi does not recognize "developer" (OpenAI-specific).
   if (Array.isArray(payload.messages)) {
     payload.messages = payload.messages.map((msg) =>
@@ -479,22 +661,30 @@ export async function applyKimiPayloadMutations(
     );
   }
 
-  // 2. File upload dispatch (protocol-specific).
-  if (ctx.upload) {
-    const uploadCache = ctx.uploadCacheScope ? uploadedFileCache : new Map<string, string>();
-    const uploadCacheScope = ctx.uploadCacheScope ?? "request";
-    if (ctx.api === "openai-completions") {
-      await transformOpenAIPayloadFiles(payload, ctx.upload, uploadCache, uploadCacheScope);
-    } else if (ctx.api === "anthropic-messages") {
-      await transformAnthropicPayloadFiles(payload, ctx.upload, uploadCache, uploadCacheScope);
-    }
-  }
   if (ctx.api === "openai-completions") {
     normalizeOpenAIAssistantToolCalls(payload);
-    normalizeOpenAIToolSchemas(payload);
-  }
-  if (Array.isArray(payload.tools)) {
-    payload.tools = optimizeToolSchemas(payload.tools);
+    // 64-char tool-call-id cap (§4.4; R4) — history-wide, consistent across the
+    // assistant tool_calls[].id and the tool result tool_call_id.
+    normalizeKimiToolCallIds(payload);
+    // $-prefixed builtins -> builtin_function (no params), then schema-normalize
+    // the rest — mirrors upstream convertKimiTool (kimi.contrib.ts:127-142).
+    // Applies to top-level tools and mid-conversation message.tools (kimi
+    // deferredToolsMode; kimi.contrib.ts:256-258).
+    if (Array.isArray(payload.tools)) {
+      payload.tools = normalizeKimiTools(payload.tools, ctx.schemaCache);
+    }
+    if (Array.isArray(payload.messages)) {
+      for (const message of payload.messages) {
+        if (isRecord(message) && Array.isArray(message.tools)) {
+          message.tools = normalizeKimiTools(message.tools);
+        }
+      }
+    }
+  } else if (Array.isArray(payload.tools)) {
+    // Native anthropic tools carry `input_schema`, not `function.parameters`;
+    // the adapter's per-tool guard makes this a no-op there, but keep the pass
+    // so any OpenAI-shaped tool is still schema-normalized.
+    payload.tools = optimizeToolSchemas(payload.tools, ctx.schemaCache);
   }
 
   // 3. prompt_cache_key injection. Respect any key already on the payload,
@@ -608,9 +798,13 @@ export async function applyKimiPayloadMutations(
   }
 
   // Preserved-thinking Kimi endpoints require every replayed assistant turn to
-  // carry reasoning_content, including turns whose reasoning delta was empty.
+  // carry the reasoning field, including turns whose reasoning delta was empty.
   // pi-ai drops empty thinking blocks while building Chat Completions history,
   // so restore the explicit empty field after the final thinking mode is known.
+  // The wire key is the per-factory dialect (R2): the overlay observes the
+  // inbound key and threads it via ctx.reasoningKey; an absent field falls back
+  // to DEFAULT_REASONING_KEY ("reasoning_content", the key Moonshot Kimi speaks
+  // today) so it can never change behavior (B4 fail-closed).
   if (
     ctx.api === "openai-completions" &&
     isRecord(payload.thinking) &&
@@ -618,13 +812,14 @@ export async function applyKimiPayloadMutations(
     payload.thinking.keep === "all" &&
     Array.isArray(payload.messages)
   ) {
+    const reasoningKey = ctx.reasoningKey ?? DEFAULT_REASONING_KEY;
     for (const message of payload.messages) {
       if (
         isRecord(message) &&
         message.role === "assistant" &&
-        message.reasoning_content === undefined
+        message[reasoningKey] === undefined
       ) {
-        message.reasoning_content = "";
+        message[reasoningKey] = "";
       }
     }
   }
@@ -643,4 +838,6 @@ export async function applyKimiPayloadMutations(
       payload.tool_choice = isRecord(tc) ? { type: "auto" } : "auto";
     }
   }
+
+  return payload;
 }

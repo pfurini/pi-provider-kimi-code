@@ -1,10 +1,10 @@
 import { beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { Api, Model, ThinkingLevel } from "@earendil-works/pi-ai";
+import { KIMI_LOGIN_REQUIRED_MESSAGE } from "../src/auth.ts";
 import { DEFAULT_KIMI_CODE_CONFIG, type KimiResolvedModelConfig } from "../src/config.ts";
 import {
   applyKimiPayloadMutations,
-  clearKimiUploadedFileCache,
   type JsonRecord,
   type KimiPayloadContext,
   resolveCacheRetention,
@@ -12,18 +12,35 @@ import {
   uploadKimiFile,
 } from "../src/payload.ts";
 import {
+  createKimiStreamSimple,
   filterEmptyResponseStream,
   mergeKimiRequestHeaders,
   resolveKimiApiKey,
-  setStoreResolvedKimiConfig,
-  streamSimpleKimi,
 } from "../src/stream.ts";
+import { createToolSchemaCache } from "../src/tool-schema.ts";
+import type { KimiRuntimeState } from "../src/runtime-state.ts";
+import { makeImage, toDataUrl } from "./image-fixtures.ts";
 
 const defaultModelConfig: KimiResolvedModelConfig = { ...DEFAULT_KIMI_CODE_CONFIG.model };
+
+// WS-F: the upload cache is now caller-owned. Share one Map across baseCtx()
+// calls in a test (reset per test) so the former module-global caching-across-
+// turns behavior still holds.
+const sharedUploadCache = new Map<string, string>();
+
+// Real 2x2 images: the image gate (C4b) refuses inputs whose magic bytes are not
+// a recognized accepted format, so upload tests must use genuine image bytes.
+// These are well under the compression budget/edge, so they pass through
+// uncompressed and the uploader receives the original base64 unchanged.
+const PNG_B64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAE0lEQVR4AWM0TjvznwEImBigAAAj3wJoZVlOTgAAAABJRU5ErkJggg==";
+const JPEG_B64 =
+  "/9j/4AAQSkZJRgABAQAAAQABAAD/2wCEAAoHBwgHBgoICAgLCgoLDhgQDg0NDh0VFhEYIx8lJCIfIiEmKzcvJik0KSEiMEExNDk7Pj4+JS5ESUM8SDc9PjsBCgsLDg0OHBAQHDsoIig7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7O//AABEIAAIAAgMBEQACEQEDEQH/xAGiAAABBQEBAQEBAQAAAAAAAAAAAQIDBAUGBwgJCgsQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+gEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoLEQACAQIEBAMEBwUEBAABAncAAQIDEQQFITEGEkFRB2FxEyIygQgUQpGhscEJIzNS8BVictEKFiQ04SXxFxgZGiYnKCkqNTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqCg4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2dri4+Tl5ufo6ery8/T19vf4+fr/2gAMAwEAAhEDEQA/AMevsDxD/9k=";
 
 const baseCtx = (overrides: Partial<KimiPayloadContext> = {}): KimiPayloadContext => ({
   api: "anthropic-messages",
   uploadCacheScope: "test-account",
+  uploadCache: sharedUploadCache,
   cacheRetention: "short",
   modelConfig: defaultModelConfig,
   ...overrides,
@@ -31,7 +48,7 @@ const baseCtx = (overrides: Partial<KimiPayloadContext> = {}): KimiPayloadContex
 
 describe("applyKimiPayloadMutations", () => {
   beforeEach(() => {
-    clearKimiUploadedFileCache();
+    sharedUploadCache.clear();
   });
 
   it('rewrites role: "developer" to "system" so Kimi accepts the message', async () => {
@@ -102,7 +119,7 @@ describe("applyKimiPayloadMutations", () => {
           content: [
             {
               type: "image_url",
-              image_url: { url: "data:image/png;base64,AAAA" },
+              image_url: { url: `data:image/png;base64,${PNG_B64}` },
             },
           ],
         },
@@ -112,12 +129,33 @@ describe("applyKimiPayloadMutations", () => {
     await applyKimiPayloadMutations(payload, baseCtx({ api: "openai-completions", upload }));
     assert.equal(calls.length, 1);
     assert.equal(calls[0]?.mimeType, "image/png");
-    assert.equal(calls[0]?.data, "AAAA");
+    assert.equal(calls[0]?.data, PNG_B64);
     const messages = payload.messages as JsonRecord[];
     const content = messages[0]?.content as JsonRecord[];
     const block = content[0] as JsonRecord;
     const imageUrl = block.image_url as JsonRecord;
     assert.equal(imageUrl.url, "ms://abc123");
+  });
+
+  it("is idempotent on an already-compressed inline image (pass-2 backstop safety)", async () => {
+    // The fail-closed overlay's pass-2 now re-runs the full pipeline as a backstop
+    // for downstream-injected images. Its safety rests on a second application
+    // being byte-stable: pass-1 output has edge <= max_edge_px and bytes <=
+    // byteBudget, so pass-2 hits the compressor's pre-decode passthrough and the
+    // gate's canonical no-op. Verify that directly rather than by inspection.
+    const bigPng = await makeImage(2400, 8, "image/png");
+    const dataUrl = toDataUrl("image/png", bigPng);
+    const payload: JsonRecord = {
+      messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: dataUrl } }] }],
+    };
+    // Below the inline threshold -> the compressed bytes stay inline (no upload).
+    const upload = async () => null;
+    const ctx = baseCtx({ api: "openai-completions", upload });
+
+    await applyKimiPayloadMutations(payload, ctx);
+    const afterFirst = structuredClone(payload);
+    await applyKimiPayloadMutations(payload, ctx);
+    assert.deepEqual(payload, afterFirst, "a second full pass must be byte-stable");
   });
 
   it("uploads inline base64 videos in openai payloads and replaces the URL with the uploader's id", async () => {
@@ -203,6 +241,28 @@ describe("applyKimiPayloadMutations", () => {
     assert.equal(messages[0]?.content, undefined);
   });
 
+  it("drops null assistant content when OpenAI tool calls are present (pi-ai shape; oracle-verified)", async () => {
+    // pi-ai's openai-completions serializer emits `content: null` (not an empty
+    // string/array) for an assistant tool-call message with no text. Upstream's
+    // kimi trait deletes the key; the overlay must match (WS-E I8 caught this).
+    const payload: JsonRecord = {
+      messages: [
+        {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            { id: "call-1", type: "function", function: { name: "x", arguments: "{}" } },
+          ],
+        },
+      ],
+    };
+
+    await applyKimiPayloadMutations(payload, baseCtx({ api: "openai-completions" }));
+
+    const messages = payload.messages as JsonRecord[];
+    assert.equal("content" in messages[0]!, false, "null content key is deleted, not left as null");
+  });
+
   it("fills missing OpenAI tool parameter schema types", async () => {
     const payload: JsonRecord = {
       messages: [{ role: "user", content: "hi" }],
@@ -246,6 +306,82 @@ describe("applyKimiPayloadMutations", () => {
     assert.equal(properties.choice.type, undefined);
   });
 
+  it("converts $-prefixed tools to builtin_function and drops their params (openai)", async () => {
+    const payload: JsonRecord = {
+      messages: [{ role: "user", content: "hi" }],
+      tools: [
+        {
+          type: "function",
+          function: { name: "$web_search", parameters: { type: "object", properties: {} } },
+        },
+        {
+          type: "function",
+          function: { name: "read", parameters: { type: "object", properties: { p: {} } } },
+        },
+      ],
+    };
+
+    await applyKimiPayloadMutations(payload, baseCtx({ api: "openai-completions" }));
+
+    const tools = payload.tools as JsonRecord[];
+    assert.deepEqual(tools[0], { type: "builtin_function", function: { name: "$web_search" } });
+    // The non-$ tool is still schema-normalized (missing type back-filled).
+    const readFn = tools[1].function as JsonRecord;
+    const props = (readFn.parameters as JsonRecord).properties as Record<string, JsonRecord>;
+    assert.equal(props.p.type, "string");
+  });
+
+  it("normalizes mid-conversation message.tools the same way (openai)", async () => {
+    const payload: JsonRecord = {
+      messages: [
+        {
+          role: "user",
+          content: "hi",
+          tools: [
+            { type: "function", function: { name: "$rag", parameters: { type: "object" } } },
+            { type: "function", function: { name: "grep", parameters: { properties: { q: {} } } } },
+          ],
+        },
+      ],
+    };
+
+    await applyKimiPayloadMutations(payload, baseCtx({ api: "openai-completions" }));
+
+    const msgTools = (payload.messages as JsonRecord[])[0].tools as JsonRecord[];
+    assert.deepEqual(msgTools[0], { type: "builtin_function", function: { name: "$rag" } });
+    // The non-$ tool is schema-normalized (missing property type back-filled).
+    const grepParams = (msgTools[1].function as JsonRecord).parameters as JsonRecord;
+    const grepProps = grepParams.properties as Record<string, JsonRecord>;
+    assert.equal(grepProps.q.type, "string");
+  });
+
+  it("is idempotent for $-builtin conversion", async () => {
+    const payload: JsonRecord = {
+      messages: [{ role: "user", content: "hi" }],
+      tools: [
+        {
+          type: "function",
+          function: { name: "$web_search", parameters: { type: "object" } },
+        },
+      ],
+    };
+    await applyKimiPayloadMutations(payload, baseCtx({ api: "openai-completions" }));
+    const once = structuredClone(payload);
+    await applyKimiPayloadMutations(payload, baseCtx({ api: "openai-completions" }));
+    assert.deepEqual(payload, once);
+  });
+
+  it("does not convert $-named tools on the native anthropic path", async () => {
+    const payload: JsonRecord = {
+      messages: [{ role: "user", content: "hi" }],
+      tools: [{ name: "$literal", input_schema: { type: "object" } }],
+    };
+    await applyKimiPayloadMutations(payload, baseCtx({ api: "anthropic-messages" }));
+    const tools = payload.tools as JsonRecord[];
+    assert.equal(tools[0].type, undefined);
+    assert.equal(tools[0].name, "$literal");
+  });
+
   it("uploads inline base64 images in anthropic payloads and rewrites source type to 'url'", async () => {
     const upload = async () => "ms://anthropic-id";
     const payload: JsonRecord = {
@@ -255,7 +391,7 @@ describe("applyKimiPayloadMutations", () => {
           content: [
             {
               type: "image",
-              source: { type: "base64", media_type: "image/jpeg", data: "BBBB" },
+              source: { type: "base64", media_type: "image/jpeg", data: JPEG_B64 },
             },
           ],
         },
@@ -281,7 +417,7 @@ describe("applyKimiPayloadMutations", () => {
       messages: [
         {
           role: "user",
-          content: [{ type: "image_url", image_url: { url: "data:image/png;base64,REUSE" } }],
+          content: [{ type: "image_url", image_url: { url: `data:image/png;base64,${PNG_B64}` } }],
         },
       ],
     });
@@ -308,7 +444,7 @@ describe("applyKimiPayloadMutations", () => {
         {
           role: "user",
           content: [
-            { type: "image", source: { type: "base64", media_type: "image/jpeg", data: "CCCC" } },
+            { type: "image", source: { type: "base64", media_type: "image/jpeg", data: JPEG_B64 } },
           ],
         },
       ],
@@ -333,7 +469,7 @@ describe("applyKimiPayloadMutations", () => {
       messages: [
         {
           role: "user",
-          content: [{ type: "image_url", image_url: { url: "data:image/png;base64,SCOPED" } }],
+          content: [{ type: "image_url", image_url: { url: `data:image/png;base64,${PNG_B64}` } }],
         },
       ],
     });
@@ -366,8 +502,8 @@ describe("applyKimiPayloadMutations", () => {
         {
           role: "user",
           content: [
-            { type: "image_url", image_url: { url: "data:image/png;base64,SAME" } },
-            { type: "image_url", image_url: { url: "data:image/png;base64,SAME" } },
+            { type: "image_url", image_url: { url: `data:image/png;base64,${PNG_B64}` } },
+            { type: "image_url", image_url: { url: `data:image/png;base64,${PNG_B64}` } },
           ],
         },
       ],
@@ -605,6 +741,38 @@ describe("applyKimiPayloadMutations", () => {
     assert.equal(messages[0]?.reasoning_content, "");
   });
 
+  it("echoes the ctx reasoning key when back-filling preserved-thinking history (R2)", async () => {
+    const payload: JsonRecord = {
+      messages: [
+        {
+          role: "assistant",
+          tool_calls: [
+            { id: "call-1", type: "function", function: { name: "read", arguments: "{}" } },
+          ],
+        },
+        { role: "tool", tool_call_id: "call-1", content: "ok" },
+      ],
+    };
+
+    const ctx = baseCtx({
+      api: "openai-completions",
+      reasoning: "high",
+      reasoningKey: "reasoning",
+      modelConfig: { ...defaultModelConfig, thinkingKeep: "all" },
+    });
+    await applyKimiPayloadMutations(payload, ctx);
+
+    const messages = payload.messages as JsonRecord[];
+    // The dialect key is echoed; the default literal is never written.
+    assert.equal(messages[0]?.reasoning, "");
+    assert.equal(messages[0]?.reasoning_content, undefined);
+
+    // Idempotent: the overlay's fail-closed second pass is a no-op.
+    await applyKimiPayloadMutations(payload, ctx);
+    assert.equal((payload.messages as JsonRecord[])[0]?.reasoning, "");
+    assert.equal((payload.messages as JsonRecord[])[0]?.reasoning_content, undefined);
+  });
+
   it("renames deprecated max_tokens to max_completion_tokens on OpenAI path", async () => {
     const payload: JsonRecord = {
       messages: [{ role: "user", content: "hi" }],
@@ -840,35 +1008,38 @@ describe("uploadKimiFile", () => {
     assert.equal(staleResponse.bodyUsed, true);
   });
 
-  it("returns null without retrying when refresh does not yield a new token", async () => {
+  it("throws (surfacing the provider error) without retrying when refresh yields no new token", async () => {
     let fetchCalls = 0;
     const fakeFetch: typeof fetch = async () => {
       fetchCalls++;
       return unauthorizedResponse();
     };
 
-    const result = await uploadKimiFile("old-token", "image/png", PNG_BASE64, 0, {
-      fetch: fakeFetch,
-      refreshAccessToken: async () => null,
-    });
-
-    assert.equal(result, null);
+    // An above-threshold image (threshold 0) that cannot be uploaded surfaces the
+    // provider error unmodified — null is reserved for the below-threshold path
+    // (plan §10). Never returns null on a genuine failure.
+    await assert.rejects(() =>
+      uploadKimiFile("old-token", "image/png", PNG_BASE64, 0, {
+        fetch: fakeFetch,
+        refreshAccessToken: async () => null,
+      }),
+    );
     assert.equal(fetchCalls, 1);
   });
 
-  it("returns null without retrying when refresh returns the current token", async () => {
+  it("throws without retrying when refresh returns the current token", async () => {
     let fetchCalls = 0;
     const fakeFetch: typeof fetch = async () => {
       fetchCalls++;
       return unauthorizedResponse();
     };
 
-    const result = await uploadKimiFile("old-token", "image/png", PNG_BASE64, 0, {
-      fetch: fakeFetch,
-      refreshAccessToken: async () => "old-token",
-    });
-
-    assert.equal(result, null);
+    await assert.rejects(() =>
+      uploadKimiFile("old-token", "image/png", PNG_BASE64, 0, {
+        fetch: fakeFetch,
+        refreshAccessToken: async () => "old-token",
+      }),
+    );
     assert.equal(fetchCalls, 1);
   });
 
@@ -906,19 +1077,19 @@ describe("uploadKimiFile", () => {
     assert.equal(fetchCalls, 0);
   });
 
-  it("does not attempt refresh on non-401 failures", async () => {
+  it("does not attempt refresh on non-401 failures, and surfaces the error", async () => {
     let refreshCalls = 0;
     const fakeFetch: typeof fetch = async () => new Response("server error", { status: 500 });
 
-    const result = await uploadKimiFile("token", "image/png", PNG_BASE64, 0, {
-      fetch: fakeFetch,
-      refreshAccessToken: async () => {
-        refreshCalls++;
-        return "unused";
-      },
-    });
-
-    assert.equal(result, null);
+    await assert.rejects(() =>
+      uploadKimiFile("token", "image/png", PNG_BASE64, 0, {
+        fetch: fakeFetch,
+        refreshAccessToken: async () => {
+          refreshCalls++;
+          return "unused";
+        },
+      }),
+    );
     assert.equal(refreshCalls, 0);
   });
 });
@@ -969,11 +1140,22 @@ describe("resolveKimiApiKey", () => {
 });
 
 describe("mergeKimiRequestHeaders", () => {
-  it("adds Kimi identity headers while preserving caller overrides", () => {
-    const headers = mergeKimiRequestHeaders({ "User-Agent": "custom-agent", "X-Custom": "yes" });
+  it("adds the kimi-code-compatible chat identity while preserving caller overrides", () => {
+    const headers = mergeKimiRequestHeaders("kimi-code-compatible", {
+      "User-Agent": "custom-agent",
+      "X-Custom": "yes",
+    });
 
     assert.equal(headers["User-Agent"], "custom-agent");
     assert.equal(headers["X-Msh-Platform"], "kimi_code_cli");
+    assert.equal(headers["X-Custom"], "yes");
+  });
+
+  it("injects no X-Msh-* and no kimi UA in native mode (defers to model/provider)", () => {
+    const headers = mergeKimiRequestHeaders("native", { "X-Custom": "yes" });
+
+    assert.equal(headers["X-Msh-Platform"], undefined);
+    assert.equal(headers["User-Agent"], undefined);
     assert.equal(headers["X-Custom"], "yes");
   });
 });
@@ -984,7 +1166,7 @@ async function collectAsyncIterable<T>(iterable: AsyncIterable<T>): Promise<T[]>
   return out;
 }
 
-describe("streamSimpleKimi", () => {
+describe("createKimiStreamSimple", () => {
   const streamModel = (overrides: Partial<Model<Api>> = {}): Model<Api> =>
     ({
       id: "kimi-for-coding-highspeed",
@@ -1000,9 +1182,31 @@ describe("streamSimpleKimi", () => {
       ...overrides,
     }) as Model<Api>;
 
-  const capturePayload = async (model: Model<Api>): Promise<JsonRecord> => {
+  // WS-F: request behavior is read live off a factory-owned KimiRuntimeState,
+  // not a module-global store. Each test builds its own state and stream fn.
+  const makeStreamState = (
+    partial: {
+      model?: KimiResolvedModelConfig;
+      modelRegistry?: KimiRuntimeState["modelRegistry"];
+    } = {},
+  ): KimiRuntimeState => ({
+    cwd: "/tmp/kimi-test",
+    config: { ...DEFAULT_KIMI_CODE_CONFIG },
+    resolvedModel: partial.model ?? defaultModelConfig,
+    modelExtras: {},
+    projectTrusted: false,
+    modelRegistry: partial.modelRegistry,
+    uploadCache: new Map(),
+    schemaCache: createToolSchemaCache(),
+    registersProvider: false,
+  });
+
+  const capturePayload = async (
+    state: KimiRuntimeState,
+    model: Model<Api>,
+  ): Promise<JsonRecord> => {
     let captured: JsonRecord | undefined;
-    const stream = streamSimpleKimi(
+    const stream = createKimiStreamSimple(state)(
       model,
       { messages: [] },
       {
@@ -1020,32 +1224,128 @@ describe("streamSimpleKimi", () => {
   };
 
   it("uses the selected model's disabled reasoning capability at request time", async () => {
-    setStoreResolvedKimiConfig({
+    const state = makeStreamState({
       model: { ...defaultModelConfig, reasoning: true, supportsThinkingType: "only" },
-      protocol: "anthropic",
-      uploads: DEFAULT_KIMI_CODE_CONFIG.uploads,
     });
 
-    const payload = await capturePayload(streamModel({ reasoning: false }));
+    const payload = await capturePayload(state, streamModel({ reasoning: false }));
 
     assert.equal(payload.thinking, undefined);
   });
 
   it("uses the selected model's thinking capability instead of the standard model's", async () => {
-    setStoreResolvedKimiConfig({
+    const state = makeStreamState({
       model: { ...defaultModelConfig, reasoning: false, supportsThinkingType: "no" },
-      protocol: "anthropic",
-      uploads: DEFAULT_KIMI_CODE_CONFIG.uploads,
     });
-    const model = streamModel() as Model<Api> & { supportsThinkingType?: "only" };
+    // compat.forceAdaptiveThinking rides on the model itself post-WS-A: native
+    // Kimi models carry it from Pi's own registry (models/data/kimi-coding.json);
+    // the stream closure no longer injects it from a protocol flag.
+    const model = streamModel({ compat: { forceAdaptiveThinking: true } }) as Model<Api> & {
+      supportsThinkingType?: "only";
+    };
     model.supportsThinkingType = "only";
 
-    const payload = await capturePayload(model);
+    const payload = await capturePayload(state, model);
 
-    // pi-ai >=0.82 + the compat.forceAdaptiveThinking flag streamSimpleKimi
-    // sets on the anthropic runtime model: enabled thinking arrives (and is
-    // kept) in the adaptive shape rather than {type:"enabled", keep}.
+    // pi-ai >=0.82 builds adaptive thinking for models carrying
+    // compat.forceAdaptiveThinking: enabled thinking arrives (and is kept) in
+    // the adaptive shape rather than {type:"enabled", keep}.
     assert.equal((payload.thinking as JsonRecord).type, "adaptive");
+  });
+
+  it("bearer-mode 401 recovery retries with the refreshed bearer, never rewrites apiKey (plan PR 3, DoD line 646)", async () => {
+    const registry = {
+      async getProviderAuth(
+        _provider: string,
+        options?: { forceOAuthRefresh?: boolean; rejectedAccessToken?: string },
+      ) {
+        const token =
+          options?.forceOAuthRefresh && options.rejectedAccessToken === "stale-bearer"
+            ? "fresh-bearer"
+            : "stale-bearer";
+        return { auth: { headers: { Authorization: `Bearer ${token}` } }, source: "OAuth" };
+      },
+    };
+    const state = makeStreamState({
+      modelRegistry: registry as unknown as KimiRuntimeState["modelRegistry"],
+    });
+
+    const requests: Array<{ authorization: string | null; hasApiKeyHeader: boolean }> = [];
+    const fakeFetch: typeof fetch = async (_input, init) => {
+      const headers = new Headers(init?.headers as HeadersInit | undefined);
+      requests.push({
+        authorization: headers.get("authorization"),
+        hasApiKeyHeader: headers.has("x-api-key"),
+      });
+      return new Response(
+        JSON.stringify({
+          error: { type: "invalid_authentication_error", message: "unauthorized" },
+        }),
+        { status: 401, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const stream = createKimiStreamSimple(state)(
+      streamModel(),
+      { messages: [] },
+      {
+        headers: { Authorization: "Bearer stale-bearer" },
+        fetch: fakeFetch,
+      },
+    );
+    await collectAsyncIterable(stream);
+
+    assert.equal(requests.length, 2, "expected the initial request plus exactly one retry");
+    assert.equal(requests[0]?.authorization, "Bearer stale-bearer");
+    assert.equal(requests[1]?.authorization, "Bearer fresh-bearer");
+    assert.equal(
+      requests[0]?.hasApiKeyHeader,
+      false,
+      "OAuth bearer must never ride as an apiKey/x-api-key header",
+    );
+    assert.equal(requests[1]?.hasApiKeyHeader, false);
+  });
+
+  it("bearer-mode 401 with a refresh that doesn't rotate the credential surfaces the actionable /login kimi-coding error (plan PR 3, WS-D item 3)", async () => {
+    const registry = {
+      async getProviderAuth() {
+        // Forced refresh keeps returning the same (already-rejected) bearer
+        // — models a dead OAuth grant that cannot be rotated.
+        return { auth: { headers: { Authorization: "Bearer stale-bearer" } }, source: "OAuth" };
+      },
+    };
+    const state = makeStreamState({
+      modelRegistry: registry as unknown as KimiRuntimeState["modelRegistry"],
+    });
+
+    const fakeFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          error: { type: "invalid_authentication_error", message: "unauthorized" },
+        }),
+        { status: 401, headers: { "content-type": "application/json" } },
+      );
+
+    const stream = createKimiStreamSimple(state)(
+      streamModel(),
+      { messages: [] },
+      {
+        headers: { Authorization: "Bearer stale-bearer" },
+        fetch: fakeFetch,
+      },
+    );
+    const events = await collectAsyncIterable(stream);
+
+    const errorEvent = events.find((e) => (e as { type: string }).type === "error") as
+      | { error?: { errorMessage?: string } }
+      | undefined;
+    assert.ok(errorEvent, "expected a terminal error event");
+    assert.equal(
+      errorEvent.error?.errorMessage,
+      KIMI_LOGIN_REQUIRED_MESSAGE,
+      "a refresh that doesn't rotate the credential must surface the actionable login message, " +
+        "not the raw upstream 401 text",
+    );
   });
 });
 

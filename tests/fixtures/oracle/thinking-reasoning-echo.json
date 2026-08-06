@@ -1,0 +1,67 @@
+{
+  "max_completion_tokens": 32768,
+  "messages": [
+    {
+      "content": "You are a coding agent.",
+      "role": "system"
+    },
+    {
+      "content": "Show me package.json.",
+      "role": "user"
+    },
+    {
+      "reasoning_content": "",
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "function": {
+            "arguments": "{\"path\":\"package.json\"}",
+            "name": "read_file"
+          },
+          "id": "call_read_1",
+          "type": "function"
+        }
+      ]
+    },
+    {
+      "content": "{\"name\":\"demo\",\"version\":\"1.0.0\"}",
+      "role": "tool",
+      "tool_call_id": "call_read_1"
+    },
+    {
+      "content": "Thanks.",
+      "role": "user"
+    }
+  ],
+  "model": "kimi-for-coding",
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  },
+  "thinking": {
+    "keep": "all",
+    "type": "enabled"
+  },
+  "tools": [
+    {
+      "function": {
+        "description": "Read a file from disk.",
+        "name": "read_file",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "description": "Path to read",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    }
+  ]
+}

@@ -1,0 +1,46 @@
+{
+  "upstream": "kimi-code",
+  "repository": "https://github.com/MoonshotAI/kimi-code",
+  "license": "MIT",
+  "pin": "7c919f0376c0331d0d057ef3643c7adcc2c55802",
+  "version": "0.33.0",
+  "note": "all six vendored files byte-identical to 53c832dfd; §4.4 line-number citations remain valid",
+  "files": [
+    {
+      "upstreamPath": "packages/agent-core-v2/src/kosong/provider/providers/kimi/kimi-schema.ts",
+      "vendoredPath": "src/vendor/kimi-code/kosong/provider/providers/kimi/kimi-schema.ts",
+      "sha256": "307170528b51ccfaff361a6115ef6360b7ee8d1f0149b5433a982e2a8a1bbb55",
+      "stripSafe": true
+    },
+    {
+      "upstreamPath": "packages/agent-core-v2/src/kosong/provider/providers/kimi/kimi-errors.ts",
+      "vendoredPath": "src/vendor/kimi-code/kosong/provider/providers/kimi/kimi-errors.ts",
+      "sha256": "ffbc6adfa3fe592523a743e5f80f3aba19615ae1d6631c2aea3a273ff0cf5a50",
+      "stripSafe": true
+    },
+    {
+      "upstreamPath": "packages/agent-core-v2/src/kosong/provider/bases/openai/reasoning-key.ts",
+      "vendoredPath": "src/vendor/kimi-code/kosong/provider/bases/openai/reasoning-key.ts",
+      "sha256": "3d0bc99fcf680dc94123cb9463826358ab2593abbedd84c16c9a9a41e0809522",
+      "stripSafe": false
+    },
+    {
+      "upstreamPath": "packages/agent-core-v2/src/kosong/provider/bases/tool-call-id.ts",
+      "vendoredPath": "src/vendor/kimi-code/kosong/provider/bases/tool-call-id.ts",
+      "sha256": "4f46ad5f7b5ee98a173c3d3b158c54698fcd1bd2208004d474162bd7f15cb849",
+      "stripSafe": true
+    },
+    {
+      "upstreamPath": "packages/oauth/src/identity.ts",
+      "vendoredPath": "src/vendor/kimi-code/oauth/identity.ts",
+      "sha256": "fc2233e3140d3966c0afb32ef4592c5997dd65054ed5f3acf7bfcd6e31d9fcd7",
+      "stripSafe": true
+    },
+    {
+      "upstreamPath": "packages/oauth/src/constants.ts",
+      "vendoredPath": "src/vendor/kimi-code/oauth/constants.ts",
+      "sha256": "7f1aaa9d538732c0ef2fafc02c197388150a475674145e7fb736f1b47dca805e",
+      "stripSafe": true
+    }
+  ]
+}

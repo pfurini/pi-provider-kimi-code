@@ -1,6 +1,12 @@
-import { PROVIDER_ID, getBaseUrl } from "./constants.ts";
-import { getKimiProviderHeaders } from "./device.ts";
-import { readStoredOAuthCredential, refreshKimiAuthToken } from "./oauth.ts";
+import {
+  type KimiAuthRegistry,
+  drainResponseBody,
+  forceRefreshKimiAuth,
+  resolveKimiAuth,
+} from "./auth.ts";
+import { getBaseUrl } from "./constants.ts";
+import { resolveKimiIdentityHeaders } from "./device.ts";
+import { DEFAULT_IDENTITY_MODE, type IdentityMode } from "./identity-modes.ts";
 
 const RESET_TIME_KEYS = [
   "resetTime",
@@ -39,11 +45,12 @@ interface BoosterWalletInfo {
 
 const FIXED_POINT_CENTS = 1_000_000n;
 
-export function getKimiUsageToken(): string | null {
-  const credential = readStoredOAuthCredential(PROVIDER_ID);
-  if (credential?.access) return credential.access;
-  const apiKey = process.env.KIMI_API_KEY?.trim();
-  return apiKey || null;
+export async function getKimiUsageToken(
+  registry: KimiAuthRegistry | undefined,
+  opts: { signal?: AbortSignal } = {},
+): Promise<string | null> {
+  const resolved = await resolveKimiAuth(registry, "usage", opts);
+  return resolved?.token ?? null;
 }
 
 function toNumber(value: unknown): number | null {
@@ -304,16 +311,16 @@ function partialBlock(value: number): string {
   return "▉";
 }
 
-export function buildKimiUsageUrl(baseUrl = getBaseUrl("openai")): string {
+export function buildKimiUsageUrl(baseUrl = getBaseUrl()): string {
   const normalized = baseUrl.replace(/\/+$/, "");
   return normalized.endsWith("/v1") ? `${normalized}/usages` : `${normalized}/v1/usages`;
 }
 
-function fetchKimiUsage(token: string, signal: AbortSignal): Promise<Response> {
+function fetchKimiUsage(token: string, signal: AbortSignal, mode: IdentityMode): Promise<Response> {
   return fetch(buildKimiUsageUrl(), {
     method: "GET",
     headers: {
-      ...getKimiProviderHeaders(),
+      ...resolveKimiIdentityHeaders(mode, "usage"),
       Authorization: `Bearer ${token}`,
     },
     signal,
@@ -321,20 +328,36 @@ function fetchKimiUsage(token: string, signal: AbortSignal): Promise<Response> {
 }
 
 export async function fetchKimiUsageSnapshot(
-  options: { timeoutMs?: number; token?: string; refreshOnUnauthorized?: boolean } = {},
+  options: {
+    timeoutMs?: number;
+    token?: string;
+    registry?: KimiAuthRegistry;
+    refreshOnUnauthorized?: boolean;
+    // D5 usage-class identity mode. Omitted → kimi-code-compatible.
+    identityHeaders?: IdentityMode;
+  } = {},
 ): Promise<KimiUsageSnapshot> {
-  const token = options.token ?? getKimiUsageToken();
+  const token = options.token ?? (await getKimiUsageToken(options.registry));
   if (!token) {
     return { summary: "Usage: missing credentials. Run /login kimi-coding." };
   }
+  const mode = options.identityHeaders ?? DEFAULT_IDENTITY_MODE;
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? 15_000);
   try {
-    let response = await fetchKimiUsage(token, controller.signal);
-    if (response.status === 401 && options.refreshOnUnauthorized !== false) {
-      const refreshed = await refreshKimiAuthToken(token, { signal: controller.signal });
-      if (refreshed) response = await fetchKimiUsage(refreshed, controller.signal);
+    let response = await fetchKimiUsage(token, controller.signal, mode);
+    if (response.status === 401) {
+      // Drain before the forced refresh + retry (or before falling through
+      // to `!response.ok`) — the 401 body must never be left dangling,
+      // whether or not a refresh is even attempted (WS-D item 3).
+      await drainResponseBody(response);
+      if (options.refreshOnUnauthorized !== false) {
+        const refreshed = await forceRefreshKimiAuth(options.registry, token, {
+          signal: controller.signal,
+        });
+        if (refreshed) response = await fetchKimiUsage(refreshed, controller.signal, mode);
+      }
     }
     if (!response.ok) {
       return { summary: `Usage: fetch failed (${response.status})` };
@@ -349,6 +372,6 @@ export async function fetchKimiUsageSnapshot(
   }
 }
 
-export async function fetchKimiUsageSummary(): Promise<string> {
-  return (await fetchKimiUsageSnapshot()).summary;
+export async function fetchKimiUsageSummary(registry?: KimiAuthRegistry): Promise<string> {
+  return (await fetchKimiUsageSnapshot({ registry })).summary;
 }

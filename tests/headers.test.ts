@@ -2,15 +2,16 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import os from "node:os";
-import { KIMI_UPSTREAM_VERSION } from "../src/constants.ts";
+import { KIMI_CODE_USER_AGENT, KIMI_UPSTREAM_VERSION, PROVIDER_VERSION } from "../src/constants.ts";
 import {
   asciiHeaderValue,
   computeDeviceModel,
   getCommonHeaders,
   getKimiProviderHeaders,
   getOsVersion,
+  resolveKimiIdentityHeaders,
 } from "../src/device.ts";
-import { buildModelsUrl } from "../src/models.ts";
+import { buildModelsUrl } from "../src/catalog.ts";
 
 // The device model has to keep matching what the retired `sw_vers` call
 // produced: it is part of the identity Kimi Code sends upstream.
@@ -19,9 +20,9 @@ function expectedDarwinDeviceModel(): string {
     encoding: "utf-8",
   }).trim();
   return computeDeviceModel({
-    platform: "darwin",
+    osType: "Darwin",
     release: os.release(),
-    arch: os.machine() || process.arch,
+    arch: os.arch(),
     macVersion: productVersion,
   });
 }
@@ -53,7 +54,7 @@ describe("asciiHeaderValue", () => {
 
 describe("getCommonHeaders", () => {
   it("identifies requests as the synced Kimi Code release", () => {
-    assert.equal(KIMI_UPSTREAM_VERSION, "0.29.1");
+    assert.equal(KIMI_UPSTREAM_VERSION, "0.33.0");
   });
 
   it("uses Kimi Code-compatible identity headers", () => {
@@ -133,6 +134,50 @@ describe("getKimiProviderHeaders", () => {
     assert.equal(headers["X-Gateway"], "hllo");
     assert.equal(headers["X-Region"], "unknown");
     assert.doesNotThrow(() => new Headers(headers));
+  });
+});
+
+describe("resolveKimiIdentityHeaders (D5 modes)", () => {
+  const PI_UA = `pi-provider-kimi-code/${PROVIDER_VERSION}`;
+
+  it("kimi-code-compatible/chat carries the full upstream identity incl. device id", () => {
+    const headers = resolveKimiIdentityHeaders("kimi-code-compatible", "chat", {});
+    assert.equal(headers["User-Agent"], KIMI_CODE_USER_AGENT);
+    assert.equal(headers["X-Msh-Platform"], "kimi_code_cli");
+    assert.ok(headers["X-Msh-Device-Id"], "expected a device id in kimi-code-compatible mode");
+  });
+
+  it("native/chat sends no UA, no X-Msh-*, and never reads the device id", () => {
+    const headers = resolveKimiIdentityHeaders("native", "chat", {});
+    assert.equal(headers["User-Agent"], undefined);
+    assert.equal(headers["X-Msh-Platform"], undefined);
+    // X-Msh-Device-Id absent proves getStableDeviceId (the only reader/creator
+    // of ~/.kimi-code/device_id) was never called in native mode.
+    assert.equal(headers["X-Msh-Device-Id"], undefined);
+  });
+
+  it("minimal/chat sends the Pi-specific UA and no X-Msh-*", () => {
+    const headers = resolveKimiIdentityHeaders("minimal", "chat", {});
+    assert.equal(headers["User-Agent"], PI_UA);
+    assert.equal(headers["X-Msh-Platform"], undefined);
+    assert.equal(headers["X-Msh-Device-Id"], undefined);
+  });
+
+  it("native ≡ minimal for a non-chat class (catalog): Pi-specific UA, no X-Msh-*", () => {
+    const native = resolveKimiIdentityHeaders("native", "catalog", {});
+    const minimal = resolveKimiIdentityHeaders("minimal", "catalog", {});
+    assert.deepEqual(native, minimal);
+    assert.equal(native["User-Agent"], PI_UA);
+    assert.equal(native["X-Msh-Device-Id"], undefined);
+  });
+
+  it("applies reserved-filtered custom headers in every mode", () => {
+    const env = { KIMI_CODE_CUSTOM_HEADERS: "X-Gateway: internal\nauthorization: leaked" };
+    for (const mode of ["native", "minimal", "kimi-code-compatible"] as const) {
+      const headers = resolveKimiIdentityHeaders(mode, "chat", env);
+      assert.equal(headers["X-Gateway"], "internal", `${mode} keeps custom headers`);
+      assert.equal(headers.authorization, undefined, `${mode} drops reserved custom headers`);
+    }
   });
 });
 

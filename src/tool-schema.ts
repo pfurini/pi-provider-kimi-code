@@ -1,10 +1,18 @@
-// Tool schema deduplication: extract repeated sub-schemas into $defs/$ref
-// to stay under Moonshot's ~15 KB per-tool function.parameters limit.
+// Tool-schema adapter (plan PR 5, WS-K/WS-E). The faithful upstream transform
+// `normalizeKimiToolSchema` (deref local $refs + complete missing types) runs
+// first on every OpenAI-shaped tool; then, because dereferencing can enlarge a
+// schema past Moonshot's ~15 KB per-tool `function.parameters` limit, an
+// existing $defs/$ref deduplication post-pass runs ONLY when the normalized
+// schema still exceeds the safe threshold (R1). Fingerprint-cache safety lives
+// here (WS-F): one instance-owned ToolSchemaCache per KimiRuntimeState.
 
 import { createHash } from "node:crypto";
 
+import { normalizeKimiToolSchema } from "./vendor/kimi-code/kosong/provider/providers/kimi/kimi-schema.ts";
 import type { JsonRecord } from "./payload.ts";
 
+// Safe per-tool byte budget: headroom below Moonshot's measured ~15 KB limit,
+// used as the trigger for the dedup size-safety post-pass.
 const TOOL_SCHEMA_SIZE_THRESHOLD = 14_000;
 const MIN_FRAGMENT_SIZE = 50;
 const MAX_DEDUP_PASSES = 5;
@@ -75,7 +83,7 @@ function nextDefKey(existing: Set<string>, index: number): string {
 }
 
 // ---------------------------------------------------------------------------
-// Core dedup
+// Core dedup (size-safety post-pass)
 // ---------------------------------------------------------------------------
 
 function deduplicateSchema(schema: JsonRecord): JsonRecord {
@@ -132,8 +140,20 @@ function deduplicateSchema(schema: JsonRecord): JsonRecord {
 // Public API with caching
 // ---------------------------------------------------------------------------
 
-let cachedFingerprint: string | null = null;
-let cachedTools: unknown[] | null = null;
+// Instance-owned memoized-result cache (WS-F). One per KimiRuntimeState so two
+// factories never serve each other a stale optimization. The content-hash
+// accumulator below (objectIds/symbolIds/nextOpaqueId) intentionally stays
+// module-global: it is a deterministic, content-addressed identity map, not
+// request state, so sharing it across factories only ever produces the same
+// hash for the same input — no cross-talk.
+export interface ToolSchemaCache {
+  fingerprint: string | null;
+  tools: unknown[] | null;
+}
+
+export function createToolSchemaCache(): ToolSchemaCache {
+  return { fingerprint: null, tools: null };
+}
 
 const objectIds = new WeakMap<object, number>();
 const symbolIds = new Map<symbol, number>();
@@ -226,9 +246,12 @@ function toolsFingerprint(tools: unknown[]): string {
   return hash.digest("hex");
 }
 
-export function optimizeToolSchemas(tools: unknown[]): unknown[] {
+export function optimizeToolSchemas(
+  tools: unknown[],
+  cache: ToolSchemaCache = createToolSchemaCache(),
+): unknown[] {
   const fp = toolsFingerprint(tools);
-  if (fp === cachedFingerprint && cachedTools) return cachedTools;
+  if (fp === cache.fingerprint && cache.tools) return cache.tools;
 
   let changed = false;
   const result = tools.map((tool) => {
@@ -237,20 +260,28 @@ export function optimizeToolSchemas(tools: unknown[]): unknown[] {
     const params = fn.parameters;
     if (!isRecord(params)) return tool;
 
-    const size = jsonSize(params);
-    if (size <= TOOL_SCHEMA_SIZE_THRESHOLD) return tool;
+    // Faithful upstream dialect: deref local $refs + complete missing types.
+    // Defensive fallback to the original params if the vendored normalizer
+    // rejects the schema (the retired local path never threw).
+    let normalized: JsonRecord;
+    try {
+      normalized = normalizeKimiToolSchema(params) as JsonRecord;
+    } catch {
+      normalized = params;
+    }
 
-    const optimized = deduplicateSchema(params);
+    // Size-safety post-pass (R1): only when still over the safe threshold.
+    const finalParams =
+      jsonSize(normalized) > TOOL_SCHEMA_SIZE_THRESHOLD
+        ? deduplicateSchema(normalized)
+        : normalized;
+
+    if (finalParams === params) return tool;
     changed = true;
-    return { ...tool, function: { ...fn, parameters: optimized } };
+    return { ...tool, function: { ...fn, parameters: finalParams } };
   });
 
-  cachedFingerprint = fp;
-  cachedTools = changed ? result : tools;
-  return cachedTools;
-}
-
-export function resetToolSchemaCache(): void {
-  cachedFingerprint = null;
-  cachedTools = null;
+  cache.fingerprint = fp;
+  cache.tools = changed ? result : tools;
+  return cache.tools;
 }

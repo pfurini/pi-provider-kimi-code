@@ -1,5 +1,14 @@
 name: Publish to npm
 
+# Gated release (plan PR 10, review B6). A raw `push: tags: v*` CANNOT reach
+# `npm publish` on its own: the publish job needs verify-tag-ci + smoke +
+# fork-leg to succeed, then stops at the `environment:` approval gate (a
+# GitHub Environment with required reviewers configured out-of-band — see
+# docs/release-checklist-0.7.0.md) and asserts the workflow_dispatch input
+# `live_e2e_run_url` is non-empty. Publishing is therefore a deliberate,
+# manually-dispatched, human-approved step, never a fully automated chain
+# from a tag push.
+
 on:
   push:
     tags:
@@ -10,17 +19,145 @@ on:
         description: "Tag to release (e.g. v1.2.3)"
         required: true
         type: string
+      live_e2e_run_url:
+        description: "URL of the approved live E2E run (KIMI_LIVE=1 tests/live-contracts.test.ts + tests/live-e2e.test.ts)"
+        required: true
+        type: string
 
-permissions:
-  id-token: write
-  contents: write
+# Permissions are scoped per job, not workflow-wide: verify-tag-ci, smoke and
+# fork-leg run `npm ci` and arbitrary repo/test code (fork-leg also clones and
+# builds a third-party git repo), so they must not hold a token that can mint an
+# npm OIDC credential or push to the repository. Only `publish` gets those.
 
 jobs:
-  publish:
+  # Resolves the tag's exact commit SHA and requires ci.yml to have a
+  # successful run on THAT commit — not merely a green branch-head run that
+  # is not the tagged commit.
+  verify-tag-ci:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
     steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          fetch-depth: 0
+
+      - name: Resolve tag's commit SHA
+        id: sha
+        run: |
+          sha=$(git rev-parse "${RELEASE_TAG}^{commit}")
+          echo "head_sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Require a successful ci.yml run on the tag's exact commit
+        uses: actions/github-script@v9
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const head_sha = '${{ steps.sha.outputs.head_sha }}';
+            // listWorkflowRuns (per-workflow route) — NOT listWorkflowRunsForRepo,
+            // whose endpoint has no workflow_id parameter: octokit would silently
+            // drop the filter and any successful run of any workflow on this
+            // commit would satisfy the gate.
+            const { data } = await github.rest.actions.listWorkflowRuns({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'ci.yml',
+              head_sha,
+            });
+            const success = data.workflow_runs.some((run) => run.conclusion === 'success');
+            if (!success) {
+              core.setFailed(`No successful ci.yml run found for commit ${head_sha}`);
+            }
+
+  # Packed-install smoke against the tagged commit.
+  smoke:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Tarball smoke
+        env:
+          SMOKE_DIR: ${{ runner.temp }}/smoke
+        run: node scripts/smoke-tarball.mjs
+
+  # The fork leg / blocking test set against the tagged commit.
+  fork-leg:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install pinned Pi fork build
+        run: node scripts/setup-pi-fork.mjs
+
+      - name: Test
+        run: node --test tests/*.test.ts
+
+  publish:
+    needs: [verify-tag-ci, smoke, fork-leg]
+    runs-on: ubuntu-latest
+    # id-token for npm OIDC provenance, contents for the GitHub Release.
+    permissions:
+      id-token: write
+      contents: write
+    # Two dispatches for the same tag can both clear the gates and race into
+    # `npm publish`. Never cancel in flight: aborting mid-publish is worse than
+    # letting a redundant run finish and be rejected as a duplicate version.
+    concurrency:
+      group: release-${{ github.repository }}
+      cancel-in-progress: false
+    # Human-approved live-E2E gate: a GitHub Environment with required
+    # reviewers, configured out-of-band (docs/release-checklist-0.7.0.md
+    # step 0). Until reviewers are configured, GitHub treats a first-use
+    # environment as unprotected — configuring it is not optional.
+    environment: release-live-e2e
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    steps:
+      - name: Assert live_e2e_run_url was provided
+        run: |
+          if [ -z "${{ inputs.live_e2e_run_url }}" ]; then
+            echo "live_e2e_run_url input is required and must be non-empty (the approved live E2E run URL)."
+            exit 1
+          fi
+          echo "Approved live E2E run: ${{ inputs.live_e2e_run_url }}"
+
       - name: Checkout
         uses: actions/checkout@v7
         with:
@@ -91,3 +228,4 @@ jobs:
           PKG_VERSION=$(node -e "console.log(require('./package.json').version)")
           echo "Published: $PKG_NAME@$PKG_VERSION"
           echo "https://www.npmjs.com/package/$PKG_NAME"
+          echo "Approved live E2E run: ${{ inputs.live_e2e_run_url }}"

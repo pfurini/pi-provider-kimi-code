@@ -9,7 +9,13 @@
     "allowSyntheticDefaultImports": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
-    "types": ["node"]
+    "types": ["node"],
+    "baseUrl": ".",
+    "paths": {
+      "#/*": ["./src/vendor/kimi-code/*.ts"],
+      "#oauth-identity": ["./src/oauth-identity.d.ts"]
+    }
   },
-  "include": ["index.ts", "src/**/*.ts", "tests/**/*.ts"]
+  "include": ["index.ts", "src/**/*.ts", "tests/**/*.ts"],
+  "exclude": ["src/vendor/**"]
 }

@@ -6,6 +6,10 @@ on:
     branches:
       - main
   workflow_dispatch:
+  schedule:
+    # Weekly, not per-PR (WS-K): vendor drift is slow-moving, and check:vendor
+    # needs no kimi-code checkout (R6) so this job is cheap to run on a cron.
+    - cron: "0 6 * * 1"
 
 permissions:
   contents: read
@@ -41,6 +45,8 @@ jobs:
       - name: Install pinned Pi fork build
         run: node scripts/setup-pi-fork.mjs ${{ steps.fork-cache.outputs.cache-hit == 'true' && '--no-build' || '' }}
 
+      # The tests/*.test.ts glob below already includes tests/agent-fallback.test.ts
+      # (review B2) — no separate invocation needed (plan PR 10, R7).
       - name: Test with coverage
         id: coverage
         shell: bash
@@ -117,6 +123,43 @@ jobs:
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Tarball smoke (plan PR 10)
+        env:
+          SMOKE_DIR: ${{ runner.temp }}/smoke
+        run: node scripts/smoke-tarball.mjs
+
+      # Hermetic-oracle determinism gate (plan WS-E I8): regenerate the fixtures
+      # twice and require the second run byte-identical. Runs LAST in this job —
+      # regeneration rewrites tests/fixtures/oracle/ in place, so running it
+      # before the test step would make oracle-parity.test.ts compare against
+      # freshly generated fixtures instead of the committed ones, silently
+      # gutting the drift detector. Blocking (no continue-on-error): a
+      # nondeterministic generator makes the oracle untrustworthy.
+      - name: Oracle determinism (double-regen byte-clean)
+        shell: bash
+        env:
+          KIMI_CODE_CHECKOUT: ${{ runner.temp }}/kimi-code
+        run: |
+          pin=$(node -e "console.log(require('./vendor/manifest.json').pin)")
+          repo=$(node -e "console.log(require('./vendor/manifest.json').repository)")
+          echo "Fetching $repo @ $pin"
+          git init -q "$KIMI_CODE_CHECKOUT"
+          git -C "$KIMI_CODE_CHECKOUT" remote add origin "$repo"
+          git -C "$KIMI_CODE_CHECKOUT" fetch -q --depth 1 --filter=blob:none origin "$pin"
+          git -C "$KIMI_CODE_CHECKOUT" checkout -q FETCH_HEAD
+
+          # esbuild is deliberately not a dependency of this package (keeps the
+          # tree free of a bundler); install it ephemerally for the bundle only.
+          # NODE_PATH points at THIS package's node_modules so `openai` is
+          # bundled in from here, never resolved from the checkout.
+          SRC="$KIMI_CODE_CHECKOUT/packages/agent-core-v2/src"
+          NODE_PATH="$(pwd)/node_modules" npx --yes esbuild@0.24.0 scripts/oracle/upstream-entry.mjs \
+            --bundle --platform=node --format=esm \
+            --alias:#kimi="$SRC" --alias:#="$SRC" --external:node:* \
+            --outfile=scripts/oracle/.build/upstream.bundle.mjs
+
+          npm run oracle:check-clean -- "$KIMI_CODE_CHECKOUT"
+
       - name: Comment coverage and package size
         if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
         uses: actions/github-script@v9
@@ -191,3 +234,26 @@ jobs:
 
       - name: Type check
         run: npm run check
+
+  # Scheduled-only: no kimi-code checkout, no network (R6) — recomputes
+  # on-disk SHA-256 against vendor/manifest.json. Gated off pull_request/push
+  # so adding `schedule:` above does not run this on every PR/push too.
+  check-vendor:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    name: check vendor drift (scheduled)
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check vendor drift
+        run: npm run check:vendor
