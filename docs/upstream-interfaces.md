@@ -1,0 +1,84 @@
+# Upstream interfaces (vendored kimi-code modules)
+
+Every upstream symbol this package depends on from the vendored kimi-code
+modules, its signature at the manifest pin
+(`7c919f0376c0331d0d057ef3643c7adcc2c55802`, kimi-code 0.33.0), and what breaks
+if it changes. When `check:vendor` or `tests/vendor-drift.test.ts` flags a
+checksum change, re-audit the affected rows here.
+
+The vendored files are byte-verbatim (`src/vendor/kimi-code/`); the resolution
+shims beside them (`_base/errors/errors.ts`, `kosong/protocol/errors.ts`,
+`kosong/contract/errors.ts`, `kosong/contract/message.ts`,
+`kosong/contract/provider.ts`, `oauth/types.ts`) are our code and satisfy the
+`#/...` and `./types` imports the vendored files carry.
+
+## `kosong/provider/providers/kimi/kimi-schema.ts`
+
+- `normalizeKimiToolSchema(schema: Record<string, unknown>): Record<string, unknown>`
+  — dereferences local `$ref`s (inlining `$defs`/`definitions`), then completes
+  missing `type` fields from enum/const/structural keys. The Kimi tool endpoint
+  dialect. **Consumer:** `src/tool-schema.ts` adapter (PR 5 commit 2) runs it
+  first, then applies size-safety dedup only if the tool still exceeds the
+  server per-tool limit.
+- `derefJsonSchema(schema): Record<string, unknown>` — the deref half, reused by
+  the oracle comparator to canonicalize both sides before diffing.
+- Imports `Error2` (`#/_base/errors/errors`) and `ProtocolErrors`
+  (`#/kosong/protocol/errors`). **Breaks if:** either shim drops
+  `codes.PROVIDER_API_ERROR` or the `Error2(code, message)` 2-arg shape.
+
+## `kosong/provider/providers/kimi/kimi-errors.ts`
+
+- `classifyKimiQuotaError(error: unknown): APIProviderQuotaExhaustedError | undefined`
+  — reads a raw SDK error structurally (`status === 429`, structured
+  `error.code`/`error.type` `exceeded_current_quota_error`, or billing-wording
+  message patterns) and returns a quota verdict, else `undefined`. **Consumer:**
+  `src/auth.ts` quota-429 branch (PR 5 commit 3). **Breaks if:** the shim's
+  `APIProviderQuotaExhaustedError` 4-arg constructor
+  `(message, requestId?, retryAfterMs?, traceId?)` changes, or `parseRetryAfterMs`
+  / `parseTraceId` stop reading a `headers.get(name)` object.
+- The bridge must read only the returned value's presence/fields, never its
+  class position (the shim flattens `APIStatusError → ChatProviderError → Error2`
+  to a plain `Error` subclass; no `instanceof APIStatusError` anywhere).
+
+## `kosong/provider/bases/tool-call-id.ts`
+
+- `sanitizeToolCallId(id: string, maxLength?: number): string` — replaces unsafe
+  chars with `_`, truncates to `maxLength`.
+- `normalizeToolCallIdsForProvider(messages: Message[], policy: ToolCallIdPolicy): Message[]`
+  — history-wide id rewrite keeping `toolCalls[].id` ↔ `toolCallId` consistent
+  and unique after truncation collisions. **Consumer:** the wire↔kosong bridge in
+  `src/payload.ts` / `src/tool-call-id.ts` (PR 5 commit 3), scoped to
+  `openai-completions`. **Breaks if:** the `Message` shim
+  (`{ toolCalls: ToolCall[]; toolCallId?: string }`) or `ToolCallIdPolicy`
+  (`{ normalize; maxLength? }`) shape changes, or `BugIndicatingError` loses its
+  1-arg constructor.
+
+## `kosong/provider/bases/openai/reasoning-key.ts`
+
+- `KNOWN_REASONING_KEYS` = `["reasoning_content", "reasoning_details", "reasoning"]`;
+  `DEFAULT_REASONING_KEY = "reasoning_content"`.
+- `extractReasoning(source, explicitKey?): { key; value } | undefined`.
+- `class ReasoningKeyDialect` — `observe(source)` learns the inbound key,
+  `outboundKey()` echoes it (explicit ?? detected ?? default). No imports.
+  **Consumer:** `src/payload.ts` replaces the hard-coded `"reasoning_content"`
+  echo literal with a per-factory `dialect.outboundKey()` held in
+  `KimiRuntimeState` (PR 5 commit 3).
+
+  **Deferral (R2):** PR 5 wires the *echo* side only. True inbound observation is
+  out of reach today — `StreamOptions.onResponse` / `after_provider_response`
+  expose `{status, headers}` but never the response body, so the overlay cannot
+  see which key the server actually sent. Behavior is identical against the real
+  Kimi server (Moonshot uses `reasoning_content`, the default). Inbound
+  observation belongs to the §8 `post` response-stream middleware that retires
+  the overlay.
+
+## `oauth/identity.ts` and `oauth/constants.ts`
+
+Vendored for provenance and future consolidation; `src/device.ts` already
+carries an independent adaptation, so nothing imports these two under the
+NodeNext main compile in PR 5 (they are typechecked under
+`tsconfig.vendor.json`). Key symbols: `createKimiDeviceHeaders`,
+`createKimiUserAgent`, `createKimiDefaultHeaders`, `parseKimiCodeCustomHeaders`,
+`KIMI_CODE_PLATFORM` (identity.ts); `KIMI_CODE_FLOW_CONFIG`,
+`DEFAULT_KIMI_CODE_OAUTH_HOST` (constants.ts). They import `./types` (our shim:
+`DeviceHeaders`, `OAuthFlowConfig`) and node builtins only.

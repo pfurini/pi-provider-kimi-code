@@ -54,7 +54,7 @@ describe("asciiHeaderValue", () => {
 
 describe("getCommonHeaders", () => {
   it("identifies requests as the synced Kimi Code release", () => {
-    assert.equal(KIMI_UPSTREAM_VERSION, "0.29.1");
+    assert.equal(KIMI_UPSTREAM_VERSION, "0.33.0");
   });
 
   it("uses Kimi Code-compatible identity headers", () => {

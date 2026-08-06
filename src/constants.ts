@@ -31,9 +31,10 @@ export const OVERRIDE_KIMI_API = "openai-completions";
 export const PROVIDER_VERSION = "0.6.9";
 
 // Upstream kimi-code CLI version — used in User-Agent and X-Msh-Version
-// headers to match the official client's identity. Update this when
-// syncing with https://github.com/MoonshotAI/kimi-code.
-export const KIMI_UPSTREAM_VERSION = "0.29.1";
+// headers to match the official client's identity. Derived from the vendored
+// checkout's apps/kimi-code/package.json by scripts/sync-upstream.mjs at the
+// manifest pin (vendor/manifest.json); do not hand-edit — run the sync script.
+export const KIMI_UPSTREAM_VERSION = "0.33.0";
 export const KIMI_CODE_USER_AGENT = `kimi-code-cli/${KIMI_UPSTREAM_VERSION}`;
 export const KIMI_PLATFORM = "kimi_code_cli";
 
