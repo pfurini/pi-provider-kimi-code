@@ -295,13 +295,15 @@ model data into Pi's shared model store — only native-shaped models are ever w
 credentials at all (that data now lives in the Pi model store, WS-C). So a downgraded 0.6.x reads
 back clean native-shaped models and unmodified credentials; nothing 0.7.0 wrote will confuse it.
 
-**This extension's own `config.json` is version-specific, and does not round-trip.** 0.6.9's
-config validator is whitelist-based (it silently drops unknown 0.7.0 keys like `provider`,
-`services`, `prompts`) but also *requires* a `protocol` key with no default — a 0.7.0-only config
-file that never had `protocol` written to it will fail to load under 0.6.9. If you need to roll
-back, **remove `~/.pi/providers/kimi-coding/config.json`** (and any project-level override) and
-let 0.6.9 regenerate its own default, or hand-restore a 0.6.9-shaped file from backup. Do not
-expect the 0.7.0 file to load as-is.
+**This extension's own `config.json` loads under 0.6.9, minus the 0.7.0-only keys.** 0.6.9's
+config loader merges the file over its own built-in defaults and validates only the keys it
+knows, so a 0.7.0 config file loads as-is: 0.7.0-only keys (`provider`, `services`, `image`,
+`prompts`) are silently dropped, and the wire transport falls back to 0.6.9's own `protocol`
+default (`"openai"`) unless the file still carries a pre-upgrade `protocol` value. Keys both
+versions share (`uploads`, `tools`, `model`) keep working. The practical consequence: a
+`provider.mode` / `provider.identityHeaders` / `services.*` setup is simply inert under 0.6.9 —
+if you had customized the old transport, re-add an explicit `protocol` key for the rollback
+rather than expecting the 0.7.0 keys to carry over.
 
 ## Notes
 
