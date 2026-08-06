@@ -5,6 +5,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { NATIVE_KIMI_API, OVERRIDE_KIMI_API, PROVIDER_ID, getDefaultBaseUrl } from "./constants.ts";
+import { createKimiRefreshModels } from "./catalog.ts";
 import { assertNativeKimiApiMatchesOverlay, buildOverrideModels } from "./models.ts";
 import type { KimiRuntimeState } from "./runtime-state.ts";
 import { createKimiStreamSimple } from "./stream.ts";
@@ -23,11 +24,16 @@ export function registerKimiOverrideProvider(pi: ExtensionAPI, state: KimiRuntim
     api: OVERRIDE_KIMI_API,
     baseUrl: getDefaultBaseUrl(),
     streamSimple: createKimiStreamSimple(state),
+    // Baseline before the first refresh; registerProvider auto-fires an
+    // offline refresh (allowNetwork:false) which restores/overrides this via
+    // refreshModels below (model-runtime.ts, plan §4.2).
     models: buildOverrideModels(
       state.nativeSnapshot,
       state.modelExtras,
       state.config.model.reasoningMap,
     ),
+    // WS-C (plan PR 8): store-backed catalog refresh — see src/catalog.ts.
+    refreshModels: createKimiRefreshModels(state),
   });
 }
 

@@ -406,6 +406,135 @@ describe("createKimiRefreshModels — online refresh (allowNetwork:true)", () =>
   });
 });
 
+// Ported from the retired discoverKimiModelMetadata test suite
+// (tests/discovery.test.ts, plan PR 8): parseKimiModelMetadata/
+// parseCatalogResponse (src/catalog.ts) are unchanged by the refactor, so
+// this pins their field-mapping fidelity against the createKimiRefreshModels
+// online path instead of the deleted function.
+describe("createKimiRefreshModels — server field-parsing fidelity", () => {
+  it("retains metadata for every model returned by the catalog, keyed on the discovered ids", async () => {
+    const state = makeState();
+    const refreshModels = createKimiRefreshModels(state);
+    mock = mockFetch(() =>
+      jsonResponse(
+        catalogBody([
+          {
+            id: "kimi-for-coding",
+            display_name: "Kimi For Coding",
+            context_length: 262144,
+            supports_reasoning: true,
+            supports_image_in: true,
+          },
+          {
+            id: "kimi-for-coding-highspeed",
+            display_name: "Kimi For Coding High Speed",
+            context_length: 524288,
+            supports_reasoning: true,
+            supports_video_in: true,
+            protocol: "anthropic",
+            think_efforts: {
+              support: true,
+              valid_efforts: ["low", "high"],
+              default_effort: "high",
+            },
+          },
+          {
+            id: "k3",
+            display_name: "k3",
+            context_length: 1048576,
+            supports_thinking_type: "only",
+            think_efforts: { support: true, valid_efforts: ["max"], default_effort: "max" },
+          },
+        ]),
+      ),
+    );
+    const { context } = fakeContext({ allowNetwork: true, force: true });
+
+    await refreshModels(context);
+
+    assert.equal(state.modelExtras.wireModelId, "kimi-for-coding");
+    assert.equal(state.modelExtras.contextLength, 262144);
+    assert.deepEqual(state.modelExtras.modelCatalog?.["kimi-for-coding-highspeed"], {
+      wireModelId: "kimi-for-coding-highspeed",
+      modelDisplay: "Kimi For Coding High Speed",
+      contextLength: 524288,
+      supportsReasoning: true,
+      supportsVideoIn: true,
+      protocol: "anthropic",
+      supportEfforts: ["low", "high"],
+      defaultEffort: "high",
+    });
+    assert.deepEqual(state.modelExtras.modelCatalog?.k3, {
+      wireModelId: "k3",
+      modelDisplay: "k3",
+      contextLength: 1048576,
+      supportsThinkingType: "only",
+      supportEfforts: ["max"],
+      defaultEffort: "max",
+    });
+  });
+
+  it("prefers supports_thinking_type over supports_reasoning when both are present", async () => {
+    const state = makeState();
+    const refreshModels = createKimiRefreshModels(state);
+    mock = mockFetch(() =>
+      jsonResponse(
+        catalogBody([
+          { id: "kimi-for-coding", supports_thinking_type: "only", supports_reasoning: false },
+        ]),
+      ),
+    );
+    const { context } = fakeContext({ allowNetwork: true, force: true });
+
+    await refreshModels(context);
+
+    assert.equal(state.modelExtras.supportsThinkingType, "only");
+    assert.equal(state.modelExtras.supportsReasoning, undefined);
+  });
+
+  it("ignores an unknown supports_thinking_type value and falls back to supports_reasoning", async () => {
+    const state = makeState();
+    const refreshModels = createKimiRefreshModels(state);
+    mock = mockFetch(() =>
+      jsonResponse(
+        catalogBody([
+          { id: "kimi-for-coding", supports_thinking_type: "maybe", supports_reasoning: true },
+        ]),
+      ),
+    );
+    const { context } = fakeContext({ allowNetwork: true, force: true });
+
+    await refreshModels(context);
+
+    assert.equal(state.modelExtras.supportsThinkingType, undefined);
+    assert.equal(state.modelExtras.supportsReasoning, true);
+  });
+
+  it("retains a catalog model outside the native static set (excluded from the override, not the parse)", async () => {
+    const state = makeState();
+    const refreshModels = createKimiRefreshModels(state);
+    mock = mockFetch(() =>
+      jsonResponse(
+        catalogBody([{ id: "k2p7-beta", display_name: "Beta K2.7", context_length: 1048576 }]),
+      ),
+    );
+    const originalWarn = console.warn;
+    console.warn = () => {};
+    const { context } = fakeContext({ allowNetwork: true, force: true });
+    try {
+      await refreshModels(context);
+    } finally {
+      console.warn = originalWarn;
+    }
+
+    assert.deepEqual(state.modelExtras.modelCatalog?.["k2p7-beta"], {
+      wireModelId: "k2p7-beta",
+      modelDisplay: "Beta K2.7",
+      contextLength: 1048576,
+    });
+  });
+});
+
 describe("createKimiRefreshModels — add/remove/protocol-conflict (Slice B)", () => {
   it("model remove: catalog silent on k3-256k keeps it native-metadata-shaped", async () => {
     const state = makeState();

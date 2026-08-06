@@ -85,24 +85,20 @@ export function formatIdentityMode(config: KimiCodeConfig): IdentityMode {
   return config.provider.identityHeaders;
 }
 
-// WS-G item 4: computed from state alone (native mode, or override +
-// modelsRefreshed/hasKimiModelMetadata already available to the caller) —
-// no provider call, so it renders identically under KimiTools() (R5,
-// mirroring formatActiveAddenda's precedent). native mode never runs
-// override catalog discovery, so it is always "native" regardless of
-// refresh/metadata state; kimi-override reports "live" when this /kimi-
-// settings open actually refreshed the catalog, "cached" when it didn't but
-// a prior catalog is still held, and falls back to "native" (the pure
-// baseline clone, §6) when override has no catalog at all yet.
+// WS-G item 4 / WS-C (plan PR 8): computed from state alone — no provider
+// call, so it renders identically under KimiTools() (R5, mirroring
+// formatActiveAddenda's precedent). Native mode never runs the override
+// catalog path (§6), so it always reports "native" regardless of
+// catalogSource; kimi-override reports whatever createKimiRefreshModels
+// (src/catalog.ts) last set on state.catalogSource — "live" for a refresh
+// that actually fetched, "cached" for a restored/TTL-fresh catalog, "native"
+// for the pure baseline clone before any catalog has ever been fetched.
 export function describeCatalogSource(state: {
   mode: KimiCodeProviderMode;
-  refreshedNow: boolean;
-  hasMetadata: boolean;
+  catalogSource?: "native" | "live" | "cached";
 }): "native" | "live" | "cached" {
   if (state.mode === "native") return "native";
-  if (state.refreshedNow) return "live";
-  if (state.hasMetadata) return "cached";
-  return "native";
+  return state.catalogSource ?? "native";
 }
 
 export function buildKimiMainTitle(

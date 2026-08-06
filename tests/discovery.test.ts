@@ -1,4 +1,4 @@
-import { describe, it, beforeEach, afterEach } from "node:test";
+import { describe, it, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { DEFAULT_KIMI_CODE_CONFIG } from "../src/config.ts";
 import { DEFAULT_KIMI_MODEL_INPUT, getBaseUrl } from "../src/constants.ts";
@@ -8,42 +8,9 @@ import {
   buildKimiThinkingLevelMap,
   resolveKimiModelConfig,
 } from "../src/models.ts";
-import { discoverKimiModelMetadata, isOfficialKimiModelsUrl } from "../src/catalog.ts";
+import { isOfficialKimiModelsUrl } from "../src/catalog.ts";
 import { isKimiAuthErrorMessage } from "../src/auth.ts";
 import type { Api, Model } from "@earendil-works/pi-ai";
-
-type FetchCall = { url: string; init?: RequestInit };
-
-function mockFetch(responder: (call: FetchCall) => Response | Promise<Response>) {
-  const original = globalThis.fetch;
-  const calls: FetchCall[] = [];
-  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = input instanceof Request ? input.url : String(input);
-    const call: FetchCall = { url, init };
-    calls.push(call);
-    return responder(call);
-  }) as typeof fetch;
-  return {
-    calls,
-    restore() {
-      globalThis.fetch = original;
-    },
-  };
-}
-
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json" },
-  });
-}
-
-let mock: ReturnType<typeof mockFetch> | undefined;
-
-afterEach(() => {
-  mock?.restore();
-  mock = undefined;
-});
 
 beforeEach(() => {
   delete process.env.KIMI_CODE_BASE_URL;
@@ -56,328 +23,29 @@ beforeEach(() => {
   delete process.env.PI_CODING_AGENT_DIR;
 });
 
-describe("discoverKimiModelMetadata", () => {
-  it("returns empty when accessToken is missing", async () => {
-    mock = mockFetch(() => jsonResponse({}));
-    const result = await discoverKimiModelMetadata("");
-    assert.deepEqual(result, {});
-    assert.equal(mock.calls.length, 0);
-  });
-
-  it("hits /v1/models on the configured base URL with Bearer auth", async () => {
-    mock = mockFetch(() =>
-      jsonResponse({
-        data: [{ id: "kimi-for-coding", display_name: "Kimi For Coding", context_length: 262144 }],
-      }),
-    );
-
-    await discoverKimiModelMetadata("tok-1");
-
-    assert.equal(mock.calls.length, 1);
-    assert.equal(mock.calls[0]?.url, "https://api.kimi.com/coding/v1/models");
-    const headers = mock.calls[0]?.init?.headers as Record<string, string>;
-    assert.equal(headers.Authorization, "Bearer tok-1");
-  });
-
-  // The refreshAccessToken option is now bound to forceRefreshKimiAuth
-  // (index.ts, plan PR 3) rather than the deleted package-owned
-  // refreshKimiAuthToken, but discoverKimiModelMetadata's own retry
-  // contract — one retry on 401, with whatever callback the caller injects
-  // — is unchanged, so it is exercised here with a plain fake callback.
-  it("retries once with a refreshed token when the models endpoint returns 401", async () => {
-    const unauthorized = jsonResponse({ error: { type: "invalid_authentication_error" } }, 401);
-    mock = mockFetch((call) => {
-      const headers = call.init?.headers as Record<string, string>;
-      return headers.Authorization === "Bearer tok-new"
-        ? jsonResponse({
-            data: [
-              { id: "kimi-for-coding", display_name: "Kimi For Coding", context_length: 262144 },
-            ],
-          })
-        : unauthorized;
-    });
-    const refreshCalls: string[] = [];
-
-    const result = await discoverKimiModelMetadata("tok-stale", {
-      refreshAccessToken: async (token) => {
-        refreshCalls.push(token);
-        return "tok-new";
-      },
-    });
-
-    assert.equal(result.wireModelId, "kimi-for-coding");
-    assert.deepEqual(refreshCalls, ["tok-stale"]);
-    assert.equal(mock.calls.length, 2);
-    const retryHeaders = mock.calls[1]?.init?.headers as Record<string, string>;
-    assert.equal(retryHeaders.Authorization, "Bearer tok-new");
-    assert.equal(
-      unauthorized.bodyUsed,
-      true,
-      "the 401 body must be drained before the refresh + retry (WS-D item 3)",
-    );
-  });
-
-  it("returns empty on 401 when no refreshAccessToken is provided", async () => {
-    const unauthorized = jsonResponse({ error: { type: "invalid_authentication_error" } }, 401);
-    mock = mockFetch(() => unauthorized);
-
-    const result = await discoverKimiModelMetadata("tok-stale");
-
-    assert.deepEqual(result, {});
-    assert.equal(mock.calls.length, 1);
-    assert.equal(
-      unauthorized.bodyUsed,
-      true,
-      "the 401 body must be drained even when there is no refresh callback to retry with",
-    );
-  });
-
-  it("does not retry when refresh yields no new token", async () => {
-    const unauthorized = jsonResponse({ error: { type: "invalid_authentication_error" } }, 401);
-    mock = mockFetch(() => unauthorized);
-
-    const result = await discoverKimiModelMetadata("tok-stale", {
-      refreshAccessToken: async () => null,
-    });
-
-    assert.deepEqual(result, {});
-    assert.equal(mock.calls.length, 1);
-    assert.equal(
-      unauthorized.bodyUsed,
-      true,
-      "the 401 body must be drained even when the refresh does not yield a new token",
-    );
-  });
-
-  it("does not retry when refresh returns the current token", async () => {
-    const unauthorized = jsonResponse({ error: { type: "invalid_authentication_error" } }, 401);
-    mock = mockFetch(() => unauthorized);
-
-    const result = await discoverKimiModelMetadata("tok-stale", {
-      refreshAccessToken: async () => "tok-stale",
-    });
-
-    assert.deepEqual(result, {});
-    assert.equal(mock.calls.length, 1);
-    assert.equal(
-      unauthorized.bodyUsed,
-      true,
-      "the 401 body must be drained even when the refresh returns the same (rejected) token",
-    );
-  });
-
-  it("uses a fresh timeout controller for the request after a slow refresh", async () => {
-    mock = mockFetch((call) => {
-      const headers = call.init?.headers as Record<string, string>;
-      if (headers.Authorization === "Bearer tok-stale") {
-        return jsonResponse({ error: { type: "invalid_authentication_error" } }, 401);
-      }
-      assert.equal(call.init?.signal?.aborted, false);
-      return jsonResponse({ data: [{ id: "kimi-for-coding" }] });
-    });
-
-    const result = await discoverKimiModelMetadata("tok-stale", {
-      timeoutMs: 1,
-      refreshAccessToken: async () => {
-        await new Promise((resolve) => setTimeout(resolve, 10));
-        return "tok-new";
-      },
-    });
-
-    assert.equal(result.wireModelId, "kimi-for-coding");
-    assert.equal(mock.calls.length, 2);
-  });
-
-  it("retains metadata for every model returned by the catalog", async () => {
-    mock = mockFetch(() =>
-      jsonResponse({
-        data: [
-          {
-            id: "kimi-for-coding",
-            display_name: "Kimi For Coding",
-            context_length: 262144,
-            supports_reasoning: true,
-            supports_image_in: true,
-          },
-          {
-            id: "kimi-for-coding-highspeed",
-            display_name: "Kimi For Coding High Speed",
-            context_length: 524288,
-            supports_reasoning: true,
-            supports_video_in: true,
-            protocol: "anthropic",
-            think_efforts: {
-              support: true,
-              valid_efforts: ["low", "high"],
-              default_effort: "high",
-            },
-          },
-          {
-            id: "k3",
-            display_name: "k3",
-            context_length: 1048576,
-            supports_reasoning: true,
-            supports_image_in: true,
-            supports_video_in: true,
-            supports_thinking_type: "only",
-            think_efforts: {
-              support: true,
-              valid_efforts: ["max"],
-              default_effort: "max",
-            },
-          },
-        ],
-      }),
-    );
-
-    const result = await discoverKimiModelMetadata("tok-1");
-    assert.equal(result.wireModelId, "kimi-for-coding");
-    assert.equal(result.modelDisplay, "Kimi For Coding");
-    assert.equal(result.contextLength, 262144);
-    assert.equal(result.supportsReasoning, true);
-    assert.equal(result.supportsImageIn, true);
-    assert.deepEqual(result.modelCatalog?.["kimi-for-coding-highspeed"], {
-      wireModelId: "kimi-for-coding-highspeed",
-      modelDisplay: "Kimi For Coding High Speed",
-      contextLength: 524288,
-      supportsReasoning: true,
-      supportsVideoIn: true,
-      protocol: "anthropic",
-      supportEfforts: ["low", "high"],
-      defaultEffort: "high",
-    });
-    assert.deepEqual(result.modelCatalog?.k3, {
-      wireModelId: "k3",
-      modelDisplay: "k3",
-      contextLength: 1048576,
-      supportsThinkingType: "only",
-      supportsImageIn: true,
-      supportsVideoIn: true,
-      supportEfforts: ["max"],
-      defaultEffort: "max",
-    });
-  });
-
-  it("retains catalog models outside the original static set", async () => {
-    mock = mockFetch(() =>
-      jsonResponse({
-        data: [{ id: "k2p7-beta", display_name: "Beta K2.7", context_length: 1048576 }],
-      }),
-    );
-
-    const result = await discoverKimiModelMetadata("tok-1");
-    assert.deepEqual(result.modelCatalog?.["k2p7-beta"], {
-      wireModelId: "k2p7-beta",
-      modelDisplay: "Beta K2.7",
-      contextLength: 1048576,
-    });
-  });
-
-  it("returns empty when the server replies non-2xx", async () => {
-    mock = mockFetch(() => new Response("nope", { status: 401 }));
-    const result = await discoverKimiModelMetadata("tok-1");
-    assert.deepEqual(result, {});
-  });
-
-  it("returns empty when model discovery times out", async () => {
-    mock = mockFetch(
-      ({ init }) =>
-        new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
-        }),
-    );
-
-    const result = await discoverKimiModelMetadata("tok-1", { timeoutMs: 1 });
-    assert.deepEqual(result, {});
-  });
-
-  it("returns empty when the response is malformed", async () => {
-    mock = mockFetch(() => new Response("not json", { status: 200 }));
-    const result = await discoverKimiModelMetadata("tok-1");
-    assert.deepEqual(result, {});
-  });
-
-  it("returns empty when data is missing or empty", async () => {
-    mock = mockFetch(() => jsonResponse({ data: [] }));
-    const result = await discoverKimiModelMetadata("tok-1");
-    assert.deepEqual(result, {});
-  });
-
-  it("parses supports_thinking_type and prefers it over supports_reasoning", async () => {
-    mock = mockFetch(() =>
-      jsonResponse({
-        data: [
-          {
-            id: "kimi-for-coding",
-            supports_thinking_type: "only",
-            supports_reasoning: false,
-          },
-        ],
-      }),
-    );
-
-    const result = await discoverKimiModelMetadata("tok-1");
-    assert.equal(result.supportsThinkingType, "only");
-    assert.equal(result.supportsReasoning, undefined);
-  });
-
-  it("falls back to supports_reasoning when supports_thinking_type is missing", async () => {
-    mock = mockFetch(() =>
-      jsonResponse({
-        data: [{ id: "kimi-for-coding", supports_reasoning: true }],
-      }),
-    );
-
-    const result = await discoverKimiModelMetadata("tok-1");
-    assert.equal(result.supportsThinkingType, undefined);
-    assert.equal(result.supportsReasoning, true);
-  });
-
-  it("ignores unknown supports_thinking_type values and falls back", async () => {
-    mock = mockFetch(() =>
-      jsonResponse({
-        data: [
-          { id: "kimi-for-coding", supports_thinking_type: "maybe", supports_reasoning: true },
-        ],
-      }),
-    );
-
-    const result = await discoverKimiModelMetadata("tok-1");
-    assert.equal(result.supportsThinkingType, undefined);
-    assert.equal(result.supportsReasoning, true);
-  });
-
-  it("marks a fresh standard-only catalog so unavailable models can be removed", async () => {
-    mock = mockFetch(() => jsonResponse({ data: [{ id: "kimi-for-coding" }] }));
-    const result = await discoverKimiModelMetadata("tok-1");
-    assert.deepEqual(result, {
-      wireModelId: "kimi-for-coding",
-      modelCatalog: {
-        "kimi-for-coding": { wireModelId: "kimi-for-coding" },
-      },
-      modelCatalogVersion: 1,
-    });
-  });
-
-  it("does not trust a custom KIMI_CODE_BASE_URL as an entitlement catalog", async () => {
-    process.env.KIMI_CODE_BASE_URL = "https://proxy.example.com/kimi";
-    mock = mockFetch(() => jsonResponse({ data: [] }));
-
-    assert.deepEqual(await discoverKimiModelMetadata("tok-1"), {});
-    assert.equal(mock.calls.length, 0);
-  });
-
-  it("does not trust a custom KIMI_BASE_URL as an entitlement catalog", async () => {
-    process.env.KIMI_BASE_URL = "https://official.example.com/kimi";
-    mock = mockFetch(() => jsonResponse({ data: [] }));
-
-    assert.deepEqual(await discoverKimiModelMetadata("tok-1"), {});
-    assert.equal(mock.calls.length, 0);
-  });
-
+// The ad-hoc discovery flow (discoverKimiModelMetadata, refreshModelExtras,
+// startModelDiscovery) is retired (plan PR 8, WS-C): the catalog is now
+// driven through Pi's models.refresh()/refreshModels contract via
+// createKimiRefreshModels (src/catalog.ts), which reuses the same
+// parseKimiModelMetadata/parseCatalogResponse parse logic exercised here —
+// see tests/catalog-refresh.test.ts for the fresh/stale/offline/force/
+// abort/timeout/malformed matrix and the field-parsing coverage that used to
+// live in this describe block. Only the URL-gate helpers survive here.
+describe("isOfficialKimiModelsUrl", () => {
   it("accepts the canonical Kimi Code catalog URL", () => {
     assert.equal(isOfficialKimiModelsUrl("https://api.kimi.com/coding/v1/models"), true);
+  });
+
+  it("rejects a path that is missing the /v1 segment", () => {
     assert.equal(isOfficialKimiModelsUrl("https://api.kimi.com/coding/models"), false);
+  });
+
+  it("rejects a custom base URL, even at the same path shape (no entitlement trust for proxies)", () => {
+    assert.equal(isOfficialKimiModelsUrl("https://proxy.example.com/coding/v1/models"), false);
+  });
+
+  it("rejects an unparsable URL", () => {
+    assert.equal(isOfficialKimiModelsUrl("not a url"), false);
   });
 });
 
@@ -403,13 +71,6 @@ describe("getBaseUrl (plan PR 7, protocol removal)", () => {
       if (originalPlain === undefined) delete process.env.KIMI_BASE_URL;
       else process.env.KIMI_BASE_URL = originalPlain;
     }
-  });
-
-  it("discoverKimiModelMetadata posts to the coding /v1/models endpoint with no protocol argument", async () => {
-    mock = mockFetch(() => jsonResponse({ data: [{ id: "kimi-for-coding" }] }));
-    await discoverKimiModelMetadata("tok-1", {});
-    assert.equal(mock.calls.length, 1);
-    assert.equal(mock.calls[0]?.url, "https://api.kimi.com/coding/v1/models");
   });
 });
 

@@ -17,7 +17,9 @@
  *                       response-error classification via Pi's ModelRegistry
  *   src/kimi-cli-credentials.ts — read-only upstream Kimi Code CLI credential
  *                       parsing (future import command)
- *   src/catalog.ts    — GET {base}/v1/models discovery (catalog I/O)
+ *   src/catalog.ts    — store-backed refreshModels catalog refresh (WS-C,
+ *                       plan PR 8): GET {base}/v1/models via Pi's
+ *                       models.refresh() contract
  *   src/models.ts     — model building + snapshot/override-merge helpers
  *   src/payload.ts    — normalizeKimiPayload + file upload + transforms
  *   src/companion.ts  — native overlay registration + the provider hooks
@@ -35,7 +37,7 @@ import {
 import { Input, SettingsList, type SettingItem, truncateToWidth } from "@earendil-works/pi-tui";
 import os from "node:os";
 
-import { forceRefreshKimiAuth, resolveKimiAuth } from "./src/auth.ts";
+import { resolveKimiAuth } from "./src/auth.ts";
 import {
   type KimiCodeConfig,
   type KimiCodeConfigPatch,
@@ -51,10 +53,8 @@ import { PROVIDER_ID, PROVIDER_VERSION } from "./src/constants.ts";
 import {
   KIMI_CODING_MODEL_ID,
   getKimiModelMetadata,
-  hasKimiModelMetadata,
   resolveKimiModelConfig,
 } from "./src/models.ts";
-import { discoverKimiModelMetadata } from "./src/catalog.ts";
 import {
   registerKimiImageIngestion,
   registerKimiProviderHooks,
@@ -80,7 +80,7 @@ import {
   parseByteSizeInput,
 } from "./src/settings-ui.ts";
 import { createToolSchemaCache } from "./src/tool-schema.ts";
-import { fetchKimiUsageSnapshot, getKimiUsageToken } from "./src/usage.ts";
+import { fetchKimiUsageSnapshot } from "./src/usage.ts";
 import { buildMoonshotFetchTool, buildMoonshotSearchTool } from "./src/tools/moonshot.ts";
 
 function buildKimiTool(toolName: KimiToolName, state: KimiRuntimeState) {
@@ -188,29 +188,6 @@ function applyEffectiveKimiRuntimeConfig(
   return config;
 }
 
-async function refreshModelExtras(state: KimiRuntimeState, token: string | null): Promise<boolean> {
-  if (!token) return false;
-  const extras = await discoverKimiModelMetadata(token, {
-    refreshAccessToken: (rejectedToken) => forceRefreshKimiAuth(state.modelRegistry, rejectedToken),
-    identityHeaders: state.config.provider.identityHeaders,
-  });
-  if (Object.keys(extras).length === 0) return false;
-  Object.assign(state.modelExtras, extras);
-  return true;
-}
-
-// A single discovery attempt per call: forced refresh (via getProviderAuth)
-// is now explicit at the point of use, so there is no more implicit
-// near-expiry rotation to race against and no "did the token change
-// underneath us" retry to run (plan PR 3, R-5 — this used to retry once when
-// the stored token changed between two getKimiUsageToken() reads). Catalog
-// discovery failure still never degrades the baseline (§6): the caller
-// always has the pure native/override clone regardless of this outcome.
-async function discoverModelExtras(state: KimiRuntimeState): Promise<boolean> {
-  const token = await getKimiUsageToken(state.modelRegistry);
-  return refreshModelExtras(state, token);
-}
-
 async function openSettingsMenu(
   pi: ExtensionAPI,
   ctx: ExtensionCommandContext,
@@ -225,18 +202,22 @@ async function openSettingsMenu(
   // available to display alongside the usage summary below.
   const resolvedAuth = await resolveKimiAuth(state.modelRegistry, "usage");
   const usageToken = resolvedAuth?.token ?? null;
-  const [usageSnapshot, modelsRefreshed] = await Promise.all([
+  // WS-C (plan PR 8): "/kimi-settings may force refresh" — force:true bypasses
+  // the freshness TTL/etag conditional (src/catalog.ts). Only when this
+  // factory owns a provider (KimiCode): KimiTools() must never
+  // register/unregister or refresh a provider it does not own (WS-G item 5).
+  // Pi's own refresh() updates the live model list and catalogSource in
+  // place (via context.publish/return) — no manual re-register needed.
+  const [usageSnapshot] = await Promise.all([
     fetchKimiUsageSnapshot({
       token: usageToken ?? undefined,
       registry: state.modelRegistry,
       identityHeaders: state.config.provider.identityHeaders,
     }),
-    refreshModelExtras(state, usageToken),
+    state.registersProvider && state.modelRegistry
+      ? state.modelRegistry.refresh({ providers: [PROVIDER_ID], allowNetwork: true, force: true })
+      : Promise.resolve(),
   ]);
-  // Only re-register when this factory owns a provider (KimiCode). KimiTools()
-  // still refreshes model metadata for the usage display but must never
-  // register/unregister a provider (WS-G item 5).
-  if (modelsRefreshed && state.registersProvider) await registerKimiProvider(pi, state);
   const usage = usageSnapshot.summary;
   const authSource = resolvedAuth?.source;
 
@@ -405,13 +386,12 @@ async function openSettingsMenu(
         const addendaLines = formatActiveAddenda(state.config)
           .split("\n")
           .map((line) => truncateToWidth(`  ${line}`, width));
-        // WS-G item 4 (plan PR 7): mode/identity/catalog source, computed
-        // from state alone (R5 precedent) — renders identically under
-        // KimiTools(), which never registers a provider.
+        // WS-G item 4 (plan PR 7) / WS-C (plan PR 8): mode/identity/catalog
+        // source, computed from state alone (R5 precedent) — renders
+        // identically under KimiTools(), which never registers a provider.
         const catalogSource = describeCatalogSource({
           mode: state.config.provider.mode,
-          refreshedNow: modelsRefreshed,
-          hasMetadata: hasKimiModelMetadata(state.modelExtras),
+          catalogSource: state.catalogSource,
         });
         const providerLines = [
           `  Mode: ${formatProviderMode(state.config)}`,
@@ -518,27 +498,31 @@ export function kimiModelDiscoverySettled(): Promise<void> {
 // pi's extension loader awaits this factory before it builds the session, and
 // the TUI only draws its first frame after that returns, so a network round
 // trip here is a stall the user sees on every launch and every /reload. The
-// stored OAuth credential already carries the last known catalog (pi replays it
-// through oauth.modifyModels), so register what the config describes right away
-// and fold the fresh metadata in when it lands.
-function startModelDiscovery(pi: ExtensionAPI, state: KimiRuntimeState): void {
-  pendingModelDiscovery = discoverModelExtras(state)
-    .then((discovered) => {
-      if (!discovered) return;
-      reloadEffectiveKimiRuntimeConfig(state, state.cwd, state.projectTrusted);
-      return registerKimiProvider(pi, state);
-    })
+// registration above (registerKimiProvider) already restored the last known
+// catalog offline (registerProvider auto-fires allowNetwork:false — model-
+// runtime.ts), so this kicks the online refresh in the background and folds
+// the fresh catalog in via createKimiRefreshModels's own publish/return
+// (src/catalog.ts) when it lands — no manual re-register needed (WS-C, plan
+// PR 8; the CATALOG_FRESHNESS_TTL_MS gate there, not a metadata-presence
+// check here, is what stops a session that just refreshed from re-fetching).
+function startModelRefresh(state: KimiRuntimeState): void {
+  pendingModelDiscovery = (
+    state.modelRegistry?.refresh({ providers: [PROVIDER_ID], allowNetwork: true }) ??
+    Promise.resolve()
+  )
+    .then(() => {})
     .catch((error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
-      // A /reload retires this extension runtime while discovery may still be
-      // in flight, and registering against a retired runtime throws. The
-      // reloaded factory runs its own discovery, so there is nothing to redo.
+      // A /reload retires this extension runtime while the refresh may still
+      // be in flight, and Pi's own registry throws reaching a retired
+      // runtime. The reloaded factory runs its own refresh, so there is
+      // nothing to redo.
       if (message.startsWith(STALE_EXTENSION_RUNTIME_PREFIX)) return;
       // Anything else used to surface as an extension load failure, back when
       // this ran inside the factory. Deferring it must not make it invisible:
-      // the provider stays registered with the metadata it already had, and
+      // the provider stays registered with the catalog it already had, and
       // the user needs to know why it stopped refreshing.
-      console.error("[kimi-coding] deferred model discovery failed:", message);
+      console.error("[kimi-coding] deferred catalog refresh failed:", message);
     });
 }
 
@@ -612,22 +596,11 @@ export function KimiCode(overrides?: KimiCodeConfigPatch): ExtensionFactory {
     registerConfiguredMoonshotTools(pi, state, { updateActiveTools: false });
 
     pi.on("session_start", async (_event, ctx) => {
-      // Every auth-consuming call in this file — usage, discovery,
+      // Every auth-consuming call in this file — usage, catalog refresh,
       // uploads, Moonshot tools — reaches Pi's canonical getProviderAuth
       // through this one field (plan PR 3, D-A). Set it before anything
       // below that might read it.
       state.modelRegistry = ctx.modelRegistry;
-      // The factory-time startModelDiscovery call below always no-ops now:
-      // state.modelRegistry does not exist yet at factory time, so
-      // getKimiUsageToken has nothing to resolve through. Re-trigger once a
-      // registry is actually available, guarded so a session that already
-      // has a catalog never re-fetches on every session_start (plan PR 3).
-      if (
-        state.config.provider.mode === "kimi-override" &&
-        !hasKimiModelMetadata(state.modelExtras)
-      ) {
-        startModelDiscovery(pi, state);
-      }
       const projectTrusted = isKimiProjectConfigApproved(ctx);
       applyEffectiveKimiRuntimeConfig(pi, state, ctx.cwd, {
         updateActiveTools: true,
@@ -635,16 +608,18 @@ export function KimiCode(overrides?: KimiCodeConfigPatch): ExtensionFactory {
       });
       captureNativeSnapshotAndAssert(ctx, state);
       await registerKimiProvider(pi, state);
+      // WS-C (plan PR 8): kick a non-blocking online catalog refresh once the
+      // override provider (and its refreshModels) is registered and a live
+      // registry is available. Never awaited — registration must not block on
+      // the network (§6); CATALOG_FRESHNESS_TTL_MS (src/catalog.ts) is what
+      // stops a session that already refreshed from re-fetching on every
+      // session_start, replacing the old !hasKimiModelMetadata gate.
+      if (state.config.provider.mode === "kimi-override") {
+        startModelRefresh(state);
+      }
     });
 
     registerKimiSettingsCommand(pi, state);
-
-    // Native mode runs zero authenticated network I/O during factory/session
-    // start (§6); the kimi-override transport is the only consumer of the
-    // discovered catalog (WS-B item 2 / WS-C, C6).
-    if (state.config.provider.mode === "kimi-override") {
-      startModelDiscovery(pi, state);
-    }
   };
 }
 

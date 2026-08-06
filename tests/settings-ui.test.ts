@@ -298,35 +298,27 @@ describe("formatIdentityMode (WS-G item 4, plan PR 7)", () => {
   });
 });
 
-describe("describeCatalogSource (WS-G item 4, plan PR 7)", () => {
-  it("native mode is always 'native', regardless of refresh/metadata state", () => {
-    assert.equal(
-      describeCatalogSource({ mode: "native", refreshedNow: true, hasMetadata: true }),
-      "native",
-    );
-    assert.equal(
-      describeCatalogSource({ mode: "native", refreshedNow: false, hasMetadata: false }),
-      "native",
-    );
+describe("describeCatalogSource (WS-C, plan PR 8)", () => {
+  it("native mode is always 'native', regardless of catalogSource", () => {
+    assert.equal(describeCatalogSource({ mode: "native", catalogSource: "live" }), "native");
+    assert.equal(describeCatalogSource({ mode: "native", catalogSource: undefined }), "native");
   });
 
-  it("kimi-override + refreshed this open is 'live'", () => {
+  it("kimi-override reports state.catalogSource verbatim", () => {
+    assert.equal(describeCatalogSource({ mode: "kimi-override", catalogSource: "live" }), "live");
     assert.equal(
-      describeCatalogSource({ mode: "kimi-override", refreshedNow: true, hasMetadata: true }),
-      "live",
-    );
-  });
-
-  it("kimi-override + not refreshed but prior metadata is 'cached'", () => {
-    assert.equal(
-      describeCatalogSource({ mode: "kimi-override", refreshedNow: false, hasMetadata: true }),
+      describeCatalogSource({ mode: "kimi-override", catalogSource: "cached" }),
       "cached",
     );
+    assert.equal(
+      describeCatalogSource({ mode: "kimi-override", catalogSource: "native" }),
+      "native",
+    );
   });
 
-  it("kimi-override + neither refreshed nor prior metadata falls back to 'native'", () => {
+  it("kimi-override with no catalogSource yet (before the first refresh) falls back to 'native'", () => {
     assert.equal(
-      describeCatalogSource({ mode: "kimi-override", refreshedNow: false, hasMetadata: false }),
+      describeCatalogSource({ mode: "kimi-override", catalogSource: undefined }),
       "native",
     );
   });

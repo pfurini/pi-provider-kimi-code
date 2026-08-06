@@ -31,11 +31,21 @@ function tempDir(name: string): string {
 // credential for the package's own reader now inject a fake registry through
 // ctx.modelRegistry instead — mirroring the fork's getProviderAuth contract
 // (resolve.js) rather than Pi's real store.
+//
+// WS-C (plan PR 8): /kimi-settings now also calls modelRegistry.refresh() to
+// drive the catalog. In native mode (the default for these fakes' tests)
+// the registered provider carries no refreshModels, so a real refresh()
+// would no-op anyway — this stub just needs to resolve without throwing.
+async function fakeRefreshResult() {
+  return { aborted: false, errors: new Map<string, Error>() };
+}
+
 function fakeApiKeyRegistry(apiKey: string) {
   return {
     async getProviderAuth() {
       return { auth: { apiKey }, source: "KIMI_API_KEY" };
     },
+    refresh: fakeRefreshResult,
   };
 }
 
@@ -55,6 +65,7 @@ function fakeForcedRefreshOAuthRegistry(initialToken: string, refreshedToken: st
       }
       return { auth: { headers: { Authorization: `Bearer ${token}` } }, source: "OAuth" };
     },
+    refresh: fakeRefreshResult,
   };
 }
 
@@ -549,6 +560,7 @@ describe("extension tool registration", () => {
         authCalls.push({ forceOAuthRefresh: options?.forceOAuthRefresh });
         return { auth: { headers: { Authorization: "Bearer tok" } }, source: "OAuth" };
       },
+      refresh: fakeRefreshResult,
     };
 
     try {
@@ -903,11 +915,23 @@ describe("kimi-override mode (plan PR 2, C6)", () => {
   // ctx.modelRegistry is not part of makePi()'s mock ExtensionAPI (Pi wires
   // it only on the real event context); a real native snapshot lets
   // registerKimiOverrideProvider's session_start branch run for real.
-  // getProviderAuth optionally resolves a bearer (plan PR 3) so a test can
-  // exercise the session_start-triggered catalog discovery re-attempt
-  // (index.ts) instead of it short-circuiting on "no credentials".
-  function nativeModelRegistryCtx(cwd: string, bearer?: string) {
+  // getProviderAuth optionally resolves a bearer (plan PR 3); refresh() is a
+  // minimal two-phase stand-in for the fork's Models.refresh
+  // (model-runtime.ts) — offline restore, then online if allowNetwork — just
+  // enough fidelity to drive the registered provider's own refreshModels
+  // (src/catalog.ts createKimiRefreshModels) and mirror the composer's
+  // getModels() update back into providerConfigs (WS-C, plan PR 8), so a
+  // test can exercise the session_start-triggered catalog refresh instead of
+  // it short-circuiting on "no credentials".
+  function nativeModelRegistryCtx(
+    cwd: string,
+    bearer: string | undefined,
+    providerConfigs: Map<string, ProviderConfig>,
+  ) {
     const nativeModels = kimiCodingProvider().getModels();
+    const credential = bearer
+      ? { type: "oauth" as const, access: bearer, refresh: "r", expires: Date.now() + 1e6 }
+      : undefined;
     return {
       cwd,
       modelRegistry: {
@@ -917,6 +941,27 @@ describe("kimi-override mode (plan PR 2, C6)", () => {
           bearer
             ? { auth: { headers: { Authorization: `Bearer ${bearer}` } }, source: "OAuth" }
             : undefined,
+        refresh: async (options?: { allowNetwork?: boolean; force?: boolean }) => {
+          const config = providerConfigs.get(PROVIDER_ID) as
+            | (ProviderConfig & {
+                refreshModels?: (context: unknown) => Promise<ProviderConfig["models"]>;
+              })
+            | undefined;
+          if (!config?.refreshModels) return { aborted: false, errors: new Map<string, Error>() };
+          const phase = async (allowNetwork: boolean) =>
+            config.refreshModels!({
+              credential,
+              stored: undefined,
+              publish: async () => true,
+              allowNetwork,
+              force: allowNetwork ? options?.force : undefined,
+              signal: new AbortController().signal,
+            });
+          config.models = await phase(false);
+          if (options?.allowNetwork) config.models = await phase(true);
+          providerConfigs.set(PROVIDER_ID, config);
+          return { aborted: false, errors: new Map<string, Error>() };
+        },
       },
     };
   }
@@ -927,7 +972,11 @@ describe("kimi-override mode (plan PR 2, C6)", () => {
 
     await withCwd(cwd, async () => {
       await KimiCode({ provider: { mode: "kimi-override" } })(pi);
-      await emit("session_start", { reason: "startup" }, nativeModelRegistryCtx(cwd));
+      await emit(
+        "session_start",
+        { reason: "startup" },
+        nativeModelRegistryCtx(cwd, undefined, providerConfigs),
+      );
     });
 
     const provider = providerConfigs.get(PROVIDER_ID);
@@ -969,7 +1018,7 @@ describe("kimi-override mode (plan PR 2, C6)", () => {
         await emit(
           "session_start",
           { reason: "startup" },
-          nativeModelRegistryCtx(cwd, "oauth-token"),
+          nativeModelRegistryCtx(cwd, "oauth-token", providerConfigs),
         );
         // session_start's re-triggered discovery (index.ts) is fire-and-forget
         // from the handler's own perspective — wait for it explicitly.
@@ -1010,7 +1059,7 @@ describe("kimi-override mode (plan PR 2, C6)", () => {
         await emit(
           "session_start",
           { reason: "startup" },
-          nativeModelRegistryCtx(cwd, "oauth-token"),
+          nativeModelRegistryCtx(cwd, "oauth-token", providerConfigs),
         );
         await kimiModelDiscoverySettled();
       });

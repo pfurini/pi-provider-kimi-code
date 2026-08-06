@@ -11,7 +11,6 @@ import type { ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 import type { KimiWireProtocol } from "./constants.ts";
 import { NATIVE_KIMI_API, getBaseUrl, getDefaultBaseUrl } from "./constants.ts";
 import { resolveKimiIdentityHeaders } from "./device.ts";
-import { DEFAULT_IDENTITY_MODE, type IdentityMode } from "./identity-modes.ts";
 import { drainResponseBody } from "./auth.ts";
 import {
   applyKimiOAuthExtrasToModel,
@@ -137,75 +136,6 @@ export function isOfficialKimiModelsUrl(url: string): boolean {
     return parsed.origin === "https://api.kimi.com" && parsed.pathname === "/coding/v1/models";
   } catch {
     return false;
-  }
-}
-
-const DEFAULT_DISCOVERY_TIMEOUT_MS = CATALOG_TIMEOUT_MS;
-
-export interface DiscoverKimiModelMetadataOptions {
-  timeoutMs?: number;
-  refreshAccessToken?: (currentToken: string) => Promise<string | null>;
-  identityHeaders?: IdentityMode;
-}
-
-// Deprecated (plan PR 8, WS-C): superseded by createKimiRefreshModels below,
-// which drives the catalog through Pi's models.refresh()/refreshModels
-// contract instead of this ad-hoc fetch. Kept only until index.ts's rewire
-// lands in the same PR's second commit — do not add new callers.
-export async function discoverKimiModelMetadata(
-  accessToken: string,
-  options: DiscoverKimiModelMetadataOptions = {},
-): Promise<KimiOAuthExtras> {
-  if (!accessToken) return {};
-  const modelsUrl = getModelsUrl();
-  if (!isOfficialKimiModelsUrl(modelsUrl)) return {};
-  const timeoutMs = options.timeoutMs ?? DEFAULT_DISCOVERY_TIMEOUT_MS;
-  const controller = new AbortController();
-  const timeout =
-    timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs).unref() : undefined;
-  const identity = resolveKimiIdentityHeaders(
-    options.identityHeaders ?? DEFAULT_IDENTITY_MODE,
-    "catalog",
-  );
-  const requestModels = (token: string, signal: AbortSignal) =>
-    fetch(modelsUrl, {
-      signal,
-      headers: {
-        ...identity,
-        Authorization: `Bearer ${token}`,
-        Accept: "application/json",
-      },
-    });
-  try {
-    let response = await requestModels(accessToken, controller.signal);
-    if (response.status === 401) {
-      // Drain before the forced refresh + retry (or before falling through
-      // to `!response.ok`), whether or not a refresh callback was supplied
-      // — the 401 body must never be left dangling either way (WS-D item 3).
-      await drainResponseBody(response);
-      if (options.refreshAccessToken) {
-        const refreshed = await options.refreshAccessToken(accessToken);
-        if (refreshed && refreshed !== accessToken) {
-          const retryController = new AbortController();
-          const retryTimeout =
-            timeoutMs > 0
-              ? setTimeout(() => retryController.abort(), timeoutMs).unref()
-              : undefined;
-          try {
-            response = await requestModels(refreshed, retryController.signal);
-          } finally {
-            if (retryTimeout) clearTimeout(retryTimeout);
-          }
-        }
-      }
-    }
-    if (!response.ok) return {};
-    const json = (await response.json()) as unknown;
-    return parseCatalogResponse(json);
-  } catch {
-    return {};
-  } finally {
-    if (timeout) clearTimeout(timeout);
   }
 }
 
