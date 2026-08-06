@@ -268,22 +268,22 @@ export function createKimiStreamSimple(state: KimiRuntimeState): KimiStreamSimpl
   return (model, context, options) => streamKimi(state, model, context, options);
 }
 
-// Stateless convenience: builds ephemeral default-config state per call. This
-// is NOT a module-global (each invocation is fully isolated) — production
-// always uses createKimiStreamSimple(state) so per-factory config/caches apply.
-// Kept for bare/direct callers and tests that only need default-config
-// behavior; the closure overrides the per-model fields (context/maxTokens/
-// input/reasoning) from the request model, so the placeholder resolved model
-// below only supplies the request-independent defaults (empty reasoning map,
-// no thinking-keep, no generation caps).
-export function streamSimpleKimi(
-  model: Model<Api>,
-  context: Context,
-  options?: SimpleStreamOptions,
-): AssistantMessageEventStream {
-  const state: KimiRuntimeState = {
+// Builds ephemeral default-config state for a bare/direct caller (exported
+// test seam for the deep-clone invariant below; also the sole implementation
+// behind streamSimpleKimi). Every field is freshly constructed per call —
+// including uploadCache/schemaCache — so two bare callers never share a
+// cache with each other (WS-F isolation) or with the module-global default.
+// config uses structuredClone rather than a shallow `{ ...DEFAULT_KIMI_CODE_CONFIG }`
+// spread: a shallow spread shares nested objects (uploads/provider/image/model)
+// with the non-frozen module global, so an in-place nested write by a caller
+// (e.g. state.config.uploads.thresholdBytes = x) would corrupt the process-wide
+// default for every other caller. DEFAULT_KIMI_CODE_CONFIG is plain data, so
+// structuredClone is cheap and exact — consistent with production's
+// loadKimiCodeConfig deep-clone path (config.ts).
+export function buildBareCallerKimiState(model: Model<Api>): KimiRuntimeState {
+  return {
     cwd: process.cwd(),
-    config: { ...DEFAULT_KIMI_CODE_CONFIG },
+    config: structuredClone(DEFAULT_KIMI_CODE_CONFIG),
     resolvedModel: {
       contextWindow: model.contextWindow,
       maxTokens: model.maxTokens,
@@ -299,7 +299,22 @@ export function streamSimpleKimi(
     schemaCache: createToolSchemaCache(),
     registersProvider: false,
   };
-  return streamKimi(state, model, context, options);
+}
+
+// Stateless convenience: builds ephemeral default-config state per call. This
+// is NOT a module-global (each invocation is fully isolated) — production
+// always uses createKimiStreamSimple(state) so per-factory config/caches apply.
+// Kept for bare/direct callers and tests that only need default-config
+// behavior; the closure overrides the per-model fields (context/maxTokens/
+// input/reasoning) from the request model, so the placeholder resolved model
+// in buildBareCallerKimiState only supplies the request-independent defaults
+// (empty reasoning map, no thinking-keep, no generation caps).
+export function streamSimpleKimi(
+  model: Model<Api>,
+  context: Context,
+  options?: SimpleStreamOptions,
+): AssistantMessageEventStream {
+  return streamKimi(buildBareCallerKimiState(model), model, context, options);
 }
 
 function streamKimi(

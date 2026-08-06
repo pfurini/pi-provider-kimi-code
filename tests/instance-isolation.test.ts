@@ -13,7 +13,7 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import { DEFAULT_KIMI_CODE_CONFIG, type KimiResolvedModelConfig } from "../src/config.ts";
 import { applyKimiPayloadMutations, type JsonRecord } from "../src/payload.ts";
 import { createToolSchemaCache, optimizeToolSchemas } from "../src/tool-schema.ts";
-import { createKimiStreamSimple } from "../src/stream.ts";
+import { buildBareCallerKimiState, createKimiStreamSimple } from "../src/stream.ts";
 import type { KimiRuntimeState } from "../src/runtime-state.ts";
 
 // A real 2x2 PNG: the image gate refuses non-image bytes before upload, so the
@@ -183,5 +183,40 @@ describe("factory-owned state isolation (WS-F)", () => {
 
     assert.equal(before.max_tokens, 5000);
     assert.equal(after.max_tokens, 5000, "factory B is unaffected by factory A's reload");
+  });
+
+  it("buildBareCallerKimiState deep-clones the default config — a bare caller cannot corrupt the shared module default", () => {
+    const state = buildBareCallerKimiState(model());
+    const originalThreshold = DEFAULT_KIMI_CODE_CONFIG.uploads.thresholdBytes;
+
+    state.config.uploads.thresholdBytes = 1;
+
+    assert.notEqual(
+      DEFAULT_KIMI_CODE_CONFIG.uploads.thresholdBytes,
+      1,
+      "mutating the bare-caller state must not leak into the process-wide default",
+    );
+    assert.equal(DEFAULT_KIMI_CODE_CONFIG.uploads.thresholdBytes, originalThreshold);
+    assert.notStrictEqual(
+      state.config.uploads,
+      DEFAULT_KIMI_CODE_CONFIG.uploads,
+      "the clone must not share the default's nested object references",
+    );
+  });
+
+  it("buildBareCallerKimiState gives each call its own upload cache and schema cache", () => {
+    const stateA = buildBareCallerKimiState(model());
+    const stateB = buildBareCallerKimiState(model());
+
+    assert.notStrictEqual(
+      stateA.uploadCache,
+      stateB.uploadCache,
+      "two bare callers must never share an upload cache (WS-F isolation)",
+    );
+    assert.notStrictEqual(
+      stateA.schemaCache,
+      stateB.schemaCache,
+      "two bare callers must never share a tool-schema cache (WS-F isolation)",
+    );
   });
 });
