@@ -44,9 +44,37 @@ describe("classifyKimiResponseError", () => {
     );
   });
 
+  it("classifies a 429 with billing-wording (flattened body) as quota-exhausted", () => {
+    // The vendored classifyKimiQuotaError (kimi-errors.ts) adds message-wording
+    // detection for gateways that flatten the structured body to text.
+    assert.equal(
+      classifyKimiResponseError(429, {
+        error: {
+          message: "You exceeded your current token quota: please check your account balance",
+        },
+      }),
+      "quota-exhausted",
+    );
+    assert.equal(
+      classifyKimiResponseError(429, {
+        error: {
+          message:
+            "Your account is suspended due to insufficient balance, please recharge your account",
+        },
+      }),
+      "quota-exhausted",
+    );
+  });
+
   it("classifies a plain 429 (no quota shape) as retryable", () => {
     assert.equal(classifyKimiResponseError(429, undefined), "retryable");
     assert.equal(classifyKimiResponseError(429, { error: { type: "rate_limit" } }), "retryable");
+    // A transient per-minute throttle mentioning "quota" must NOT read as
+    // exhaustion (the vendored patterns are anchored to billing wording).
+    assert.equal(
+      classifyKimiResponseError(429, { error: { message: "token quota per minute exceeded" } }),
+      "retryable",
+    );
   });
 
   it("classifies 5xx statuses as retryable", () => {

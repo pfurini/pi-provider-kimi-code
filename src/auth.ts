@@ -9,6 +9,7 @@
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 
 import { PROVIDER_ID, RETRYABLE_REFRESH_STATUSES } from "./constants.ts";
+import { classifyKimiQuotaError } from "./vendor/kimi-code/kosong/provider/providers/kimi/kimi-errors.ts";
 
 export type KimiAuthPurpose = "chat-upload" | "usage" | "subscription-tool";
 
@@ -132,10 +133,11 @@ export async function forceRefreshKimiAuth(
 // =============================================================================
 // Response-error classification
 // =============================================================================
-// Kimi/Moonshot error bodies nest their `error.type` inconsistently across
-// endpoints: {error:{type}}, {type} directly, and occasionally a doubly
-// nested {error:{error:{type}}}. Walk all three shapes; message wording is
-// ignored (varies by account state, §4.4).
+// The quota-exhaustion verdict for a 429 comes from the vendored
+// classifyKimiQuotaError (kimi-errors.ts): it walks the structured `error.type`
+// nesting ({type}, {error:{type}}, {error:{error:{type}}}) AND matches billing
+// wording for gateways that flatten the body to text, while deliberately NOT
+// matching transient throttles like "token quota per minute" (§4.4).
 
 export type KimiErrorClass =
   | "auth-refresh" // 401: force refresh + retry once
@@ -151,30 +153,43 @@ export class KimiQuotaExhaustedError extends Error {
   }
 }
 
-const QUOTA_ERROR_TYPE = "exceeded_current_quota_error";
-
-function errorTypeOf(value: unknown): string | undefined {
-  if (typeof value !== "object" || value === null) return undefined;
-  const record = value as Record<string, unknown>;
-  return typeof record.type === "string" ? record.type : undefined;
+// Best-effort message extraction for the vendored classifier's wording
+// detection: gateways that flatten the structured quota body to text put the
+// human-readable reason on `.message` (or `.error.message` / `.error`).
+function extractQuotaMessage(parsedBody: unknown): string {
+  if (typeof parsedBody === "string") return parsedBody;
+  if (typeof parsedBody !== "object" || parsedBody === null) return "";
+  const record = parsedBody as Record<string, unknown>;
+  if (typeof record.message === "string") return record.message;
+  const error = record.error;
+  if (typeof error === "string") return error;
+  if (typeof error === "object" && error !== null) {
+    const nested = (error as Record<string, unknown>).message;
+    if (typeof nested === "string") return nested;
+  }
+  return "";
 }
 
-function isQuotaExhaustedBody(parsedBody: unknown): boolean {
-  if (typeof parsedBody !== "object" || parsedBody === null) return false;
-  const record = parsedBody as Record<string, unknown>;
-  if (errorTypeOf(record) === QUOTA_ERROR_TYPE) return true; // {type}
-  const error = record.error;
-  if (errorTypeOf(error) === QUOTA_ERROR_TYPE) return true; // {error:{type}}
-  if (typeof error === "object" && error !== null) {
-    if (errorTypeOf((error as Record<string, unknown>).error) === QUOTA_ERROR_TYPE) return true; // {error:{error:{type}}}
-  }
-  return false;
+// Bridge our (status, parsedBody) shape into the raw-SDK-error shape the
+// vendored classifyKimiQuotaError reads: it collects structured codes from
+// error -> error.error -> error.error.error and scans error.message for billing
+// wording. Spreading parsedBody preserves the structured-type detection; the
+// extracted message adds the wording detection. Read only the returned value's
+// presence — never its class position (C1.3).
+function isKimiQuotaExhausted(status: number, parsedBody: unknown): boolean {
+  const bridge = {
+    ...(typeof parsedBody === "object" && parsedBody !== null ? parsedBody : {}),
+    status,
+    message: extractQuotaMessage(parsedBody),
+  };
+  return classifyKimiQuotaError(bridge) !== undefined;
 }
 
 export function classifyKimiResponseError(status: number, parsedBody: unknown): KimiErrorClass {
   if (status === 401) return "auth-refresh";
   if (status === 402 || status === 403) return "auth-no-refresh";
-  if (status === 429) return isQuotaExhaustedBody(parsedBody) ? "quota-exhausted" : "retryable";
+  if (status === 429)
+    return isKimiQuotaExhausted(status, parsedBody) ? "quota-exhausted" : "retryable";
   if (RETRYABLE_REFRESH_STATUSES.has(status)) return "retryable";
   return "other";
 }
