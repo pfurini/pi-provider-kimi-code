@@ -1,0 +1,699 @@
+// WS-C (plan PR 8): store-backed refreshModels implementing the fork
+// RefreshModelsContext contract. See docs/plans/native-pi-0.82-companion-integration.md
+// §4.2/§8 and the PR 8 sub-plan for the acceptance mapping.
+import { afterEach, describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import type { Api, Model } from "@earendil-works/pi-ai";
+import type {
+  Credential,
+  ModelsPublication,
+  ModelsStoreEntry,
+  RefreshModelsContext,
+} from "@earendil-works/pi-ai";
+import { kimiCodingProvider } from "@earendil-works/pi-ai/providers/kimi-coding";
+import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+
+import { DEFAULT_KIMI_CODE_CONFIG } from "../src/config.ts";
+import { OVERRIDE_KIMI_API } from "../src/constants.ts";
+import {
+  CATALOG_FRESHNESS_TTL_MS,
+  createKimiRefreshModels,
+  isCompatibleStoredModel,
+  storedModelsToExtras,
+} from "../src/catalog.ts";
+import { applyKimiOAuthExtrasToModel, buildOverrideModels } from "../src/models.ts";
+import type { KimiRuntimeState } from "../src/runtime-state.ts";
+import { createToolSchemaCache } from "../src/tool-schema.ts";
+
+type FetchCall = { url: string; init?: RequestInit };
+
+function mockFetch(responder: (call: FetchCall) => Response | Promise<Response>) {
+  const original = globalThis.fetch;
+  const calls: FetchCall[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = input instanceof Request ? input.url : String(input);
+    const call: FetchCall = { url, init };
+    calls.push(call);
+    return responder(call);
+  }) as typeof fetch;
+  return {
+    calls,
+    restore() {
+      globalThis.fetch = original;
+    },
+  };
+}
+
+function jsonResponse(body: unknown, status = 200, headers?: Record<string, string>): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json", ...headers },
+  });
+}
+
+let mock: ReturnType<typeof mockFetch> | undefined;
+
+afterEach(() => {
+  mock?.restore();
+  mock = undefined;
+});
+
+function nativeSnapshot(): readonly Model<Api>[] {
+  return kimiCodingProvider().getModels();
+}
+
+function makeState(overrides: Partial<KimiRuntimeState> = {}): KimiRuntimeState {
+  const config = DEFAULT_KIMI_CODE_CONFIG;
+  return {
+    cwd: "/tmp/kimi-catalog-refresh",
+    config,
+    resolvedModel: { ...config.model },
+    modelExtras: {},
+    projectTrusted: false,
+    uploadCache: new Map(),
+    schemaCache: createToolSchemaCache(),
+    registersProvider: true,
+    nativeSnapshot: nativeSnapshot(),
+    catalogSource: "native",
+    ...overrides,
+  };
+}
+
+interface FakeContextResult {
+  context: RefreshModelsContext;
+  publishCalls: ModelsPublication[];
+  store: { entry?: ModelsStoreEntry };
+}
+
+function fakeContext(
+  overrides: {
+    credential?: Credential | null;
+    stored?: ModelsStoreEntry;
+    allowNetwork?: boolean;
+    force?: boolean;
+    signal?: AbortSignal;
+    publishResult?: boolean;
+  } = {},
+): FakeContextResult {
+  const store: { entry?: ModelsStoreEntry } = overrides.stored ? { entry: overrides.stored } : {};
+  const publishCalls: ModelsPublication[] = [];
+  const publishResult = overrides.publishResult ?? true;
+  const credential: Credential | undefined =
+    overrides.credential === null
+      ? undefined
+      : (overrides.credential ??
+        ({
+          type: "oauth",
+          access: "tok-1",
+          refresh: "r-1",
+          expires: Date.now() + 1e6,
+        } as Credential));
+  const context: RefreshModelsContext = {
+    credential,
+    stored: overrides.stored,
+    async publish(publication: ModelsPublication) {
+      publishCalls.push(publication);
+      if (publication.persist === null) store.entry = undefined;
+      else if (publication.persist !== undefined) store.entry = publication.persist;
+      if (publishResult) publication.update?.();
+      return publishResult;
+    },
+    allowNetwork: overrides.allowNetwork ?? false,
+    force: overrides.force,
+    signal: overrides.signal ?? new AbortController().signal,
+  };
+  return { context, publishCalls, store };
+}
+
+function catalogBody(entries: Record<string, unknown>[]): unknown {
+  return { data: entries };
+}
+
+describe("createKimiRefreshModels — offline restore (allowNetwork:false)", () => {
+  it("no stored entry: returns pure native clone, zero fetches, zero publishes", async () => {
+    const state = makeState();
+    const refreshModels = createKimiRefreshModels(state);
+    mock = mockFetch(() => {
+      throw new Error("must not fetch");
+    });
+    const { context, publishCalls } = fakeContext({ allowNetwork: false });
+
+    const result = await refreshModels(context);
+
+    assert.equal(mock.calls.length, 0);
+    assert.equal(publishCalls.length, 0);
+    for (const model of result) {
+      assert.equal(model.api, OVERRIDE_KIMI_API);
+    }
+    assert.equal(state.catalogSource, "native");
+  });
+
+  it("with a valid stored entry: returns override models derived from the cache, catalogSource=cached", async () => {
+    const state = makeState();
+    const refreshModels = createKimiRefreshModels(state);
+    const extras: Record<string, Record<string, unknown>> = {
+      k3: { wireModelId: "k3", modelDisplay: "K3 Live" },
+    };
+    const nativeShaped = state.nativeSnapshot!.map((m) =>
+      applyKimiOAuthExtrasToModel(
+        m,
+        extras[m.id] ?? {},
+        DEFAULT_KIMI_CODE_CONFIG.model.reasoningMap,
+      ),
+    );
+    mock = mockFetch(() => {
+      throw new Error("must not fetch");
+    });
+    const { context, publishCalls } = fakeContext({
+      allowNetwork: false,
+      stored: { models: nativeShaped, etag: '"abc"', checkedAt: Date.now() },
+    });
+
+    const result = await refreshModels(context);
+
+    assert.equal(mock.calls.length, 0);
+    assert.equal(publishCalls.length, 0);
+    assert.equal(state.catalogSource, "cached");
+    const k3 = result.find((m) => m.id === "k3");
+    assert.equal(k3?.name, "K3 Live");
+  });
+
+  it("returns [] when no native snapshot has been captured yet", async () => {
+    const state = makeState({ nativeSnapshot: undefined });
+    const refreshModels = createKimiRefreshModels(state);
+    const { context } = fakeContext({ allowNetwork: false });
+
+    const result = await refreshModels(context);
+    assert.deepEqual(result, []);
+  });
+});
+
+describe("createKimiRefreshModels — online refresh (allowNetwork:true)", () => {
+  it("no cache, 200 with ETag/Last-Modified: one fetch, one persist of native-shaped models, catalogSource=live", async () => {
+    const state = makeState();
+    const refreshModels = createKimiRefreshModels(state);
+    mock = mockFetch(() =>
+      jsonResponse(
+        catalogBody([
+          { id: "kimi-for-coding", display_name: "Fresh Kimi", context_length: 999999 },
+        ]),
+        200,
+        {
+          etag: '"v1"',
+          "last-modified": "Wed, 21 Oct 2020 07:28:00 GMT",
+        },
+      ),
+    );
+    const { context, publishCalls } = fakeContext({ allowNetwork: true });
+
+    const result = await refreshModels(context);
+
+    assert.equal(mock.calls.length, 1);
+    const headers = mock.calls[0]?.init?.headers as Record<string, string>;
+    assert.equal(headers["If-None-Match"], undefined);
+    assert.equal(publishCalls.length, 1);
+    const persisted = publishCalls[0]?.persist as ModelsStoreEntry;
+    assert.ok(persisted, "expected a persist payload");
+    for (const model of persisted.models) {
+      assert.equal(model.api, "anthropic-messages");
+      assert.equal(
+        (model as unknown as { baseUrl?: string }).baseUrl?.endsWith("/coding/v1"),
+        false,
+      );
+    }
+    assert.equal(persisted.etag, '"v1"');
+    assert.ok(typeof persisted.checkedAt === "number");
+    for (const model of result) {
+      assert.equal(model.api, OVERRIDE_KIMI_API);
+    }
+    assert.equal(state.catalogSource, "live");
+  });
+
+  it("valid cache within TTL, force:false: zero fetches, returns cached", async () => {
+    const state = makeState();
+    const refreshModels = createKimiRefreshModels(state);
+    mock = mockFetch(() => {
+      throw new Error("must not fetch");
+    });
+    const { context } = fakeContext({
+      allowNetwork: true,
+      force: false,
+      stored: { models: [...state.nativeSnapshot!], checkedAt: Date.now() },
+    });
+
+    await refreshModels(context);
+
+    assert.equal(mock.calls.length, 0);
+    assert.equal(state.catalogSource, "cached");
+  });
+
+  it("same but force:true: fetches without conditional headers, persists fresh", async () => {
+    const state = makeState();
+    const refreshModels = createKimiRefreshModels(state);
+    mock = mockFetch(() => jsonResponse(catalogBody([{ id: "kimi-for-coding" }])));
+    const { context, publishCalls } = fakeContext({
+      allowNetwork: true,
+      force: true,
+      stored: { models: [...state.nativeSnapshot!], checkedAt: Date.now(), etag: '"stale-etag"' },
+    });
+
+    await refreshModels(context);
+
+    assert.equal(mock.calls.length, 1);
+    const headers = mock.calls[0]?.init?.headers as Record<string, string>;
+    assert.equal(headers["If-None-Match"], undefined);
+    assert.equal(headers["If-Modified-Since"], undefined);
+    assert.equal(publishCalls.length, 1);
+  });
+
+  it("stale cache, force:false: fetches with If-None-Match from the stored etag", async () => {
+    const state = makeState();
+    const refreshModels = createKimiRefreshModels(state);
+    mock = mockFetch(() => jsonResponse(catalogBody([{ id: "kimi-for-coding" }])));
+    const { context } = fakeContext({
+      allowNetwork: true,
+      force: false,
+      stored: {
+        models: [...state.nativeSnapshot!],
+        checkedAt: Date.now() - CATALOG_FRESHNESS_TTL_MS - 1,
+        etag: '"old-etag"',
+      },
+    });
+
+    await refreshModels(context);
+
+    assert.equal(mock.calls.length, 1);
+    const headers = mock.calls[0]?.init?.headers as Record<string, string>;
+    assert.equal(headers["If-None-Match"], '"old-etag"');
+  });
+
+  it("304 response: no new-model persist, only a checkedAt bump, returns cached, catalogSource=cached", async () => {
+    const state = makeState();
+    const refreshModels = createKimiRefreshModels(state);
+    mock = mockFetch(() => new Response(null, { status: 304 }));
+    const stored: ModelsStoreEntry = {
+      models: [...state.nativeSnapshot!],
+      checkedAt: Date.now() - CATALOG_FRESHNESS_TTL_MS - 1,
+      etag: '"same-etag"',
+    };
+    const { context, publishCalls } = fakeContext({ allowNetwork: true, force: false, stored });
+
+    await refreshModels(context);
+
+    assert.equal(publishCalls.length, 1);
+    const persisted = publishCalls[0]?.persist as ModelsStoreEntry;
+    assert.equal(persisted.etag, '"same-etag"');
+    assert.deepEqual(
+      persisted.models.map((m) => m.id).sort(),
+      stored.models.map((m) => m.id).sort(),
+    );
+    assert.equal(state.catalogSource, "cached");
+  });
+
+  it("pre-aborted signal: returns cached, no fetch attempted or no persist", async () => {
+    const state = makeState();
+    const refreshModels = createKimiRefreshModels(state);
+    const controller = new AbortController();
+    controller.abort();
+    mock = mockFetch(({ init }) => {
+      if (init?.signal?.aborted) throw new DOMException("aborted", "AbortError");
+      return jsonResponse(catalogBody([{ id: "kimi-for-coding" }]));
+    });
+    const { context, publishCalls } = fakeContext({
+      allowNetwork: true,
+      force: true,
+      signal: controller.signal,
+      stored: { models: [...state.nativeSnapshot!], checkedAt: Date.now() },
+    });
+
+    await refreshModels(context);
+
+    assert.equal(publishCalls.length, 0);
+  });
+
+  it("timeout: a responder that never resolves keeps the cached list, no persist", async () => {
+    const state = makeState();
+    const refreshModels = createKimiRefreshModels(state);
+    mock = mockFetch(
+      ({ init }) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+        }),
+    );
+    const { context, publishCalls } = fakeContext({
+      allowNetwork: true,
+      force: true,
+      stored: { models: [...state.nativeSnapshot!], checkedAt: Date.now() },
+    });
+    // Abort quickly via the caller-supplied signal to stand in for the
+    // internal CATALOG_TIMEOUT_MS timer without waiting out the real one.
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 5);
+    (context as { signal: AbortSignal }).signal = controller.signal;
+
+    await refreshModels(context);
+
+    assert.equal(publishCalls.length, 0);
+  });
+
+  it("malformed 200 body: parses to empty, returns native clone, no crash", async () => {
+    const state = makeState();
+    const refreshModels = createKimiRefreshModels(state);
+    mock = mockFetch(() => jsonResponse({ data: "nope" }));
+    const { context, publishCalls } = fakeContext({ allowNetwork: true, force: true });
+
+    const result = await refreshModels(context);
+
+    assert.equal(publishCalls.length, 1);
+    const persisted = publishCalls[0]?.persist as ModelsStoreEntry;
+    assert.deepEqual(
+      persisted.models.map((m) => m.id).sort(),
+      state.nativeSnapshot!.map((m) => m.id).sort(),
+    );
+    for (const model of result) assert.equal(model.api, OVERRIDE_KIMI_API);
+  });
+
+  for (const status of [401, 402, 403]) {
+    it(`${status}: returns cached, no persist, body drained`, async () => {
+      const state = makeState();
+      const refreshModels = createKimiRefreshModels(state);
+      const response = jsonResponse({ error: "nope" }, status);
+      mock = mockFetch(() => response);
+      const { context, publishCalls } = fakeContext({ allowNetwork: true, force: true });
+
+      await refreshModels(context);
+
+      assert.equal(publishCalls.length, 0);
+      assert.equal(response.bodyUsed, true);
+    });
+  }
+
+  it("no credential: returns cached, no fetch", async () => {
+    const state = makeState();
+    const refreshModels = createKimiRefreshModels(state);
+    mock = mockFetch(() => {
+      throw new Error("must not fetch");
+    });
+    const { context } = fakeContext({ allowNetwork: true, force: true, credential: null });
+
+    await refreshModels(context);
+
+    assert.equal(mock.calls.length, 0);
+  });
+});
+
+describe("createKimiRefreshModels — add/remove/protocol-conflict (Slice B)", () => {
+  it("model remove: catalog silent on k3-256k keeps it native-metadata-shaped", async () => {
+    const state = makeState();
+    const refreshModels = createKimiRefreshModels(state);
+    mock = mockFetch(() =>
+      jsonResponse(catalogBody([{ id: "kimi-for-coding", context_length: 999999 }])),
+    );
+    const { context, publishCalls } = fakeContext({ allowNetwork: true, force: true });
+
+    const result = await refreshModels(context);
+
+    const overrideK3256k = result.find((m) => m.id === "k3-256k");
+    assert.ok(overrideK3256k, "k3-256k must still be present when the catalog is silent on it");
+    const nativeK3256k = state.nativeSnapshot!.find((m) => m.id === "k3-256k")!;
+    assert.equal(overrideK3256k?.contextWindow, nativeK3256k.contextWindow);
+
+    const persisted = publishCalls[0]?.persist as ModelsStoreEntry;
+    const persistedK3256k = persisted.models.find((m) => m.id === "k3-256k");
+    assert.equal(persistedK3256k?.contextWindow, nativeK3256k.contextWindow);
+  });
+
+  it("model add: an unknown catalog id is excluded from the override list, persisted set stays native-only", async () => {
+    const state = makeState();
+    const refreshModels = createKimiRefreshModels(state);
+    mock = mockFetch(() =>
+      jsonResponse(catalogBody([{ id: "kimi-for-coding" }, { id: "k9", display_name: "K9" }])),
+    );
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "));
+    const { context, publishCalls } = fakeContext({ allowNetwork: true, force: true });
+    let result: Awaited<ReturnType<typeof refreshModels>>;
+    try {
+      result = await refreshModels(context);
+    } finally {
+      console.warn = originalWarn;
+    }
+
+    assert.ok(!result.some((m) => m.id === "k9"));
+    assert.ok(warnings.some((w) => w.includes("k9")));
+    const persisted = publishCalls[0]?.persist as ModelsStoreEntry;
+    assert.deepEqual(
+      persisted.models.map((m) => m.id).sort(),
+      state.nativeSnapshot!.map((m) => m.id).sort(),
+    );
+  });
+
+  it("protocol conflict: excluded from the override on both fresh and restore paths", async () => {
+    const state = makeState();
+    const refreshModels = createKimiRefreshModels(state);
+    mock = mockFetch(() => jsonResponse(catalogBody([{ id: "k3", protocol: "anthropic" }])));
+    const originalWarn = console.warn;
+    console.warn = () => {};
+    let freshResult: Awaited<ReturnType<typeof refreshModels>>;
+    let publishCalls: ModelsPublication[];
+    try {
+      const fresh = fakeContext({ allowNetwork: true, force: true });
+      freshResult = await refreshModels(fresh.context);
+      publishCalls = fresh.publishCalls;
+    } finally {
+      console.warn = originalWarn;
+    }
+    assert.ok(!freshResult.some((m) => m.id === "k3"), "fresh path excludes the conflicting model");
+
+    // Restore path: the persisted native-shaped k3 carries wireProtocol
+    // "anthropic" (from applyKimiOAuthExtrasToModel), so the offline restore
+    // must re-derive the same exclusion via storedModelsToExtras.
+    const persisted = publishCalls[0]?.persist as ModelsStoreEntry;
+    const state2 = makeState();
+    const refreshModels2 = createKimiRefreshModels(state2);
+    console.warn = () => {};
+    let restoredResult: Awaited<ReturnType<typeof refreshModels2>>;
+    try {
+      const restore = fakeContext({ allowNetwork: false, stored: persisted });
+      restoredResult = await refreshModels2(restore.context);
+    } finally {
+      console.warn = originalWarn;
+    }
+    assert.ok(
+      !restoredResult.some((m) => m.id === "k3"),
+      "restore path also excludes the conflicting model",
+    );
+  });
+
+  it("merge preserves limits/prices/compat while the catalog only touches display+context", async () => {
+    const state = makeState();
+    const refreshModels = createKimiRefreshModels(state);
+    mock = mockFetch(() =>
+      jsonResponse(catalogBody([{ id: "k3", display_name: "K3 Renamed", context_length: 500000 }])),
+    );
+    const { context } = fakeContext({ allowNetwork: true, force: true });
+
+    const result = await refreshModels(context);
+
+    const nativeK3 = state.nativeSnapshot!.find((m) => m.id === "k3")!;
+    const overrideK3 = result.find((m) => m.id === "k3")!;
+    assert.equal(overrideK3.maxTokens, nativeK3.maxTokens);
+    assert.deepEqual(overrideK3.cost, nativeK3.cost);
+    assert.equal(
+      (overrideK3.compat as { allowEmptySignature?: boolean })?.allowEmptySignature,
+      (nativeK3.compat as { allowEmptySignature?: boolean })?.allowEmptySignature,
+    );
+    assert.equal(
+      (overrideK3.compat as { forceAdaptiveThinking?: boolean })?.forceAdaptiveThinking,
+      (nativeK3.compat as { forceAdaptiveThinking?: boolean })?.forceAdaptiveThinking,
+    );
+    assert.equal((overrideK3.compat as { deferredToolsMode?: string })?.deferredToolsMode, "kimi");
+    assert.equal(overrideK3.contextWindow, 500000);
+
+    const nativeK3256k = state.nativeSnapshot!.find((m) => m.id === "k3-256k")!;
+    const overrideK3256k = result.find((m) => m.id === "k3-256k")!;
+    assert.deepEqual(overrideK3256k.cost, nativeK3256k.cost);
+    assert.deepEqual(overrideK3256k.cost, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+  });
+});
+
+describe("isCompatibleStoredModel", () => {
+  it("accepts a well-shaped native model", () => {
+    const [model] = nativeSnapshot();
+    assert.equal(isCompatibleStoredModel(model), true);
+  });
+
+  it("rejects override-shaped entries (openai-completions api or override baseUrl)", () => {
+    const [native] = nativeSnapshot();
+    assert.equal(isCompatibleStoredModel({ ...native, api: "openai-completions" }), false);
+    assert.equal(
+      isCompatibleStoredModel({ ...native, baseUrl: "https://api.kimi.com/coding/v1" }),
+      false,
+    );
+  });
+
+  it("rejects entries missing required fields", () => {
+    assert.equal(isCompatibleStoredModel({}), false);
+    assert.equal(isCompatibleStoredModel({ id: "x", api: "anthropic-messages" }), false);
+    assert.equal(
+      isCompatibleStoredModel({ id: "x", api: "anthropic-messages", contextWindow: 0, cost: {} }),
+      false,
+    );
+  });
+});
+
+describe("storedModelsToExtras — persist ⇄ restore round-trip (Slice C)", () => {
+  const reasoningMap = DEFAULT_KIMI_CODE_CONFIG.model.reasoningMap;
+
+  it("round-trips every field except the K3 display-name special case", () => {
+    const native = nativeSnapshot().find((m) => m.id === "kimi-for-coding")!;
+    const meta = {
+      wireModelId: "kimi-for-coding",
+      modelDisplay: "Kimi For Coding Live",
+      contextLength: 300000,
+      supportsThinkingType: "both" as const,
+      supportsImageIn: true,
+      supportsVideoIn: false,
+      protocol: "openai" as const,
+      supportEfforts: ["low", "high"],
+      defaultEffort: "high",
+    };
+
+    const applied = applyKimiOAuthExtrasToModel(native, meta, reasoningMap);
+    const restored = storedModelsToExtras([applied]);
+    const invertedMeta = restored.modelCatalog?.["kimi-for-coding"];
+
+    assert.deepEqual(invertedMeta, meta);
+  });
+
+  it("K3 display-name special case is documented as lossy", () => {
+    const native = nativeSnapshot().find((m) => m.id === "k3")!;
+    const meta = { wireModelId: "k3", modelDisplay: "k3" };
+    const applied = applyKimiOAuthExtrasToModel(native, meta, reasoningMap);
+    const restored = storedModelsToExtras([applied]);
+    // applyKimiOAuthExtrasToModel special-cases "k3" (any case) to "Kimi K3";
+    // inverting reads that back, not the original "k3".
+    assert.equal(restored.modelCatalog?.k3?.modelDisplay, "Kimi K3");
+  });
+
+  it("reconstructed extras feed buildOverrideModels to the same list as the fresh path", () => {
+    const snapshot = nativeSnapshot();
+    // k3's display name is deliberately left untouched here: applyKimiOAuthExtrasToModel's
+    // "k3" -> "Kimi K3" special case (used to build the persisted native-shaped
+    // intermediate this round-trip goes through) is the one documented lossy
+    // field (see the "K3 display-name special case" test above) and would
+    // otherwise make this equality fail for reasons unrelated to idempotency.
+    const catalog = {
+      modelCatalogVersion: 1,
+      modelCatalog: {
+        k3: { wireModelId: "k3", contextLength: 400000 },
+        "kimi-for-coding": { wireModelId: "kimi-for-coding", supportsImageIn: true },
+      },
+    };
+    const freshList = buildOverrideModels(snapshot, catalog, reasoningMap);
+
+    const nativeShaped = snapshot.map((m) =>
+      applyKimiOAuthExtrasToModel(
+        m,
+        (catalog.modelCatalog as Record<string, Record<string, unknown>>)[m.id] ?? {},
+        reasoningMap,
+      ),
+    );
+    const restoredExtras = storedModelsToExtras(nativeShaped);
+    const restoredList = buildOverrideModels(snapshot, restoredExtras, reasoningMap);
+
+    assert.deepEqual(
+      restoredList.map((m) => ({ id: m.id, name: m.name, contextWindow: m.contextWindow })),
+      freshList.map((m) => ({ id: m.id, name: m.name, contextWindow: m.contextWindow })),
+    );
+  });
+
+  it("store-shape invariant: every persisted model is native-api with no override baseUrl", async () => {
+    const state = makeState();
+    const refreshModels = createKimiRefreshModels(state);
+    mock = mockFetch(() =>
+      jsonResponse(catalogBody([{ id: "kimi-for-coding", display_name: "Fresh" }])),
+    );
+    const { context, publishCalls } = fakeContext({ allowNetwork: true, force: true });
+
+    await refreshModels(context);
+
+    const persisted = publishCalls[0]?.persist as ModelsStoreEntry;
+    for (const model of persisted.models) {
+      assert.equal(model.api, "anthropic-messages");
+      assert.notEqual(
+        (model as unknown as { baseUrl?: string }).baseUrl,
+        "https://api.kimi.com/coding/v1",
+      );
+    }
+  });
+
+  it("never touches credential storage; persistence is exclusively via context.publish", async () => {
+    const state = makeState();
+    const refreshModels = createKimiRefreshModels(state);
+    mock = mockFetch(() => jsonResponse(catalogBody([{ id: "kimi-for-coding" }])));
+    const { context, publishCalls } = fakeContext({ allowNetwork: true, force: true });
+
+    await refreshModels(context);
+
+    for (const call of publishCalls) {
+      const persist = call.persist as ModelsStoreEntry | null | undefined;
+      assert.ok(
+        !persist || !("modelCatalog" in persist),
+        "no credential-shaped modelCatalog field on persist",
+      );
+    }
+  });
+});
+
+describe("createKimiRefreshModels — integration through a real ModelRuntime (Slice D)", () => {
+  it("registers refreshModels against the fork ModelRuntime and honors allowNetwork", async () => {
+    const authDir = mkdtempSync(join(tmpdir(), "kimi-catalog-refresh-auth-"));
+    const originalApiKey = process.env.KIMI_API_KEY;
+    process.env.KIMI_API_KEY = "test-key";
+    const rt = await ModelRuntime.create({
+      modelsPath: null,
+      authPath: join(authDir, "auth.json"),
+    });
+    const snapshot = rt.getProvider("kimi-coding")!.getModels();
+    const state = makeState({ nativeSnapshot: snapshot });
+
+    rt.registerProvider("kimi-coding", {
+      api: OVERRIDE_KIMI_API,
+      baseUrl: "https://api.kimi.com/coding/v1",
+      models: buildOverrideModels(snapshot, {}, state.config.model.reasoningMap),
+      refreshModels: createKimiRefreshModels(state),
+    });
+
+    mock = mockFetch(() =>
+      jsonResponse(
+        catalogBody([{ id: "kimi-for-coding", display_name: "RT Live", context_length: 321000 }]),
+      ),
+    );
+
+    await rt.refresh({ providers: ["kimi-coding"], allowNetwork: true, force: true });
+    const liveModels = rt.getProvider("kimi-coding")!.getModels();
+    const live = liveModels.find((m) => m.id === "kimi-for-coding");
+    assert.equal(live?.name, "RT Live");
+    assert.equal(live?.contextWindow, 321000);
+
+    mock.restore();
+    mock = mockFetch(() => {
+      throw new Error("must not fetch on an offline-only refresh");
+    });
+    await rt.refresh({ providers: ["kimi-coding"], allowNetwork: false });
+    const offlineModels = rt.getProvider("kimi-coding")!.getModels();
+    const offline = offlineModels.find((m) => m.id === "kimi-for-coding");
+    assert.equal(offline?.name, "RT Live", "offline refresh must restore from the persisted store");
+    assert.equal(mock.calls.length, 0);
+
+    if (originalApiKey === undefined) delete process.env.KIMI_API_KEY;
+    else process.env.KIMI_API_KEY = originalApiKey;
+    rmSync(authDir, { recursive: true, force: true });
+  });
+});

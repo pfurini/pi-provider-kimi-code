@@ -1,30 +1,43 @@
-// Catalog I/O: discovery against the server's GET {base}/v1/models endpoint
-// and the URL helpers that target it. Split out of models.ts so the catalog
-// fetch (WS-C, PR 8 builds on this) is isolated from the pure model-building,
-// snapshot, and override-merge logic that stays in models.ts.
+// Catalog I/O (WS-C, plan PR 8): the store-backed `refreshModels` extension
+// hook implementing the fork's RefreshModelsContext contract, plus the URL
+// helpers and server-response parsing it shares with the rest of the
+// package. Split out of models.ts so the network/store surface stays
+// isolated from the pure model-building, snapshot, and override-merge logic
+// that lives there.
 
-import type { KimiModelMetadata, KimiOAuthExtras } from "./models.ts";
-import { KIMI_CODING_MODEL_ID, KIMI_MODEL_CATALOG_VERSION } from "./models.ts";
+import type { Api, Model, RefreshModelsContext } from "@earendil-works/pi-ai";
+import type { ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 
-import { getBaseUrl } from "./constants.ts";
+import type { KimiWireProtocol } from "./constants.ts";
+import { NATIVE_KIMI_API, getBaseUrl, getDefaultBaseUrl } from "./constants.ts";
 import { resolveKimiIdentityHeaders } from "./device.ts";
 import { DEFAULT_IDENTITY_MODE, type IdentityMode } from "./identity-modes.ts";
 import { drainResponseBody } from "./auth.ts";
+import {
+  applyKimiOAuthExtrasToModel,
+  buildOverrideModels,
+  getKimiModelMetadata,
+  KIMI_CODING_MODEL_ID,
+  KIMI_MODEL_CATALOG_VERSION,
+  resolveKimiModelConfig,
+  type KimiModelMetadata,
+  type KimiOAuthExtras,
+} from "./models.ts";
+import type { KimiRuntimeState } from "./runtime-state.ts";
 
-const DEFAULT_DISCOVERY_TIMEOUT_MS = 2500;
+// Reused as-is from the retired ad-hoc discovery flow (plan PR 3): a fetch
+// past this deadline is treated as a failure, keeping the last valid
+// snapshot (§6). Freshness (below) is a separate, additive gate: it avoids
+// even attempting a fetch on a non-forced refresh that just ran.
+export const CATALOG_TIMEOUT_MS = 2500;
 
-export interface DiscoverKimiModelMetadataOptions {
-  timeoutMs?: number;
-  // 401 recovery for runtime callers (extension startup, settings menu):
-  // bound to forceRefreshKimiAuth(state.modelRegistry, ...) by the caller
-  // (index.ts, plan PR 3). Pi's CredentialStore owns refresh concurrency —
-  // this module never holds a lock, so there is nothing this callback could
-  // re-enter.
-  refreshAccessToken?: (currentToken: string) => Promise<string | null>;
-  // D5 catalog-class identity mode (from state.config.provider.identityHeaders).
-  // Omitted → kimi-code-compatible (the pre-PR-4 wire behavior).
-  identityHeaders?: IdentityMode;
-}
+// R-C4: the fork's built-in fetchModels wrapper has no time-based freshness
+// (only the etag conditional). This package adds a small TTL on top so a
+// session that already refreshed its catalog does not re-fetch on every
+// subsequent non-forced `refresh({allowNetwork:true})` call (replaces the
+// removed `!hasKimiModelMetadata` gate). `force:true` bypasses this
+// entirely, same as it bypasses the etag conditional.
+export const CATALOG_FRESHNESS_TTL_MS = 5 * 60_000;
 
 interface KimiServerModel {
   id?: unknown;
@@ -91,6 +104,24 @@ function parseKimiModelMetadata(model: KimiServerModel): KimiModelMetadata | und
   return metadata;
 }
 
+// Reusable pure parse: shared by the online refresh path below (was
+// previously only inlined in the retired discoverKimiModelMetadata).
+function parseCatalogResponse(json: unknown): KimiOAuthExtras {
+  const list = isRecord(json) && Array.isArray(json.data) ? (json.data as KimiServerModel[]) : [];
+  const modelCatalog: Record<string, KimiModelMetadata> = {};
+  for (const model of list) {
+    const metadata = parseKimiModelMetadata(model);
+    if (metadata) modelCatalog[metadata.wireModelId!] = metadata;
+  }
+  const preferred = modelCatalog[KIMI_CODING_MODEL_ID];
+  if (!preferred) {
+    return Object.keys(modelCatalog).length > 0
+      ? { modelCatalog, modelCatalogVersion: KIMI_MODEL_CATALOG_VERSION }
+      : {};
+  }
+  return { ...preferred, modelCatalog, modelCatalogVersion: KIMI_MODEL_CATALOG_VERSION };
+}
+
 export function buildModelsUrl(baseUrl: string): string {
   const base = baseUrl.replace(/\/+$/, "");
   return base.endsWith("/v1") ? `${base}/models` : `${base}/v1/models`;
@@ -109,6 +140,18 @@ export function isOfficialKimiModelsUrl(url: string): boolean {
   }
 }
 
+const DEFAULT_DISCOVERY_TIMEOUT_MS = CATALOG_TIMEOUT_MS;
+
+export interface DiscoverKimiModelMetadataOptions {
+  timeoutMs?: number;
+  refreshAccessToken?: (currentToken: string) => Promise<string | null>;
+  identityHeaders?: IdentityMode;
+}
+
+// Deprecated (plan PR 8, WS-C): superseded by createKimiRefreshModels below,
+// which drives the catalog through Pi's models.refresh()/refreshModels
+// contract instead of this ad-hoc fetch. Kept only until index.ts's rewire
+// lands in the same PR's second commit — do not add new callers.
 export async function discoverKimiModelMetadata(
   accessToken: string,
   options: DiscoverKimiModelMetadataOptions = {},
@@ -157,23 +200,214 @@ export async function discoverKimiModelMetadata(
       }
     }
     if (!response.ok) return {};
-    const json = (await response.json()) as { data?: unknown };
-    const list = Array.isArray(json.data) ? (json.data as KimiServerModel[]) : [];
-    const modelCatalog: Record<string, KimiModelMetadata> = {};
-    for (const model of list) {
-      const metadata = parseKimiModelMetadata(model);
-      if (metadata) modelCatalog[metadata.wireModelId!] = metadata;
-    }
-    const preferred = modelCatalog[KIMI_CODING_MODEL_ID];
-    if (!preferred) {
-      return Object.keys(modelCatalog).length > 0
-        ? { modelCatalog, modelCatalogVersion: KIMI_MODEL_CATALOG_VERSION }
-        : {};
-    }
-    return { ...preferred, modelCatalog, modelCatalogVersion: KIMI_MODEL_CATALOG_VERSION };
+    const json = (await response.json()) as unknown;
+    return parseCatalogResponse(json);
   } catch {
     return {};
   } finally {
     if (timeout) clearTimeout(timeout);
   }
+}
+
+// R-C3: ModelsStoreEntry carries no version/metadata slot, so cross-restart
+// compatibility gating is structural rather than a version tag. Rejects
+// override-shaped entries outright (api or baseUrl) as a defence for a
+// pre-existing dirty store — this package only ever persists native-shaped
+// models (§1.2), so a stored override-shaped entry can only be leftover
+// corruption from a bug or a manual edit.
+export function isCompatibleStoredModel(model: unknown): model is Model<Api> {
+  if (!isRecord(model)) return false;
+  if (typeof model.id !== "string" || !model.id) return false;
+  if (typeof model.contextWindow !== "number" || !(model.contextWindow > 0)) return false;
+  if (!isRecord(model.cost)) return false;
+  if (model.api !== NATIVE_KIMI_API) return false;
+  if (typeof model.baseUrl === "string" && model.baseUrl === getDefaultBaseUrl()) return false;
+  return true;
+}
+
+interface StoredModelExtras {
+  wireModelId?: string;
+  supportsThinkingType?: "only" | "no" | "both";
+  wireProtocol?: KimiWireProtocol;
+  supportEfforts?: string[];
+  defaultEffort?: string;
+}
+
+// Inverse of applyKimiOAuthExtrasToModel's overlay (per-model). Lossy in one
+// documented way: applyKimiOAuthExtrasToModel special-cases a "k3"
+// (case-insensitive) modelDisplay to the literal "Kimi K3" name, which this
+// cannot invert back to the original server-advertised string. supportEfforts/
+// defaultEffort/protocol/wireModelId are read directly off the stored model's
+// own (non-Model<Api>) extra properties, so a model that never had extras
+// applied (catalog was silent about it, §6 "native wins") round-trips to an
+// empty per-model entry — correct, since there is nothing to restore.
+function modelToKimiModelMetadata(model: Model<Api> & StoredModelExtras): KimiModelMetadata {
+  const metadata: KimiModelMetadata = {};
+  if (model.wireModelId) metadata.wireModelId = model.wireModelId;
+  if (model.name) metadata.modelDisplay = model.name;
+  if (typeof model.contextWindow === "number" && model.contextWindow > 0) {
+    metadata.contextLength = model.contextWindow;
+  }
+  if (model.supportsThinkingType) metadata.supportsThinkingType = model.supportsThinkingType;
+  const input = model.input as unknown as string[];
+  metadata.supportsImageIn = input.includes("image");
+  metadata.supportsVideoIn = input.includes("video");
+  if (model.wireProtocol) metadata.protocol = model.wireProtocol;
+  if (model.supportEfforts?.length) metadata.supportEfforts = [...model.supportEfforts];
+  if (model.defaultEffort) metadata.defaultEffort = model.defaultEffort;
+  return metadata;
+}
+
+// Persist ⇄ restore inverse (§1.2): rebuilds the KimiOAuthExtras shape
+// buildOverrideModels consumes from a list of native-shaped stored models
+// (already filtered through isCompatibleStoredModel). The flat top-level
+// fields mirror the "kimi-for-coding" entry, matching the shape the retired
+// discoverKimiModelMetadata used to hand back (`{...preferred, modelCatalog,
+// modelCatalogVersion}`) so getKimiModelMetadata's KIMI_CODING_MODEL_ID
+// fallback keeps working unchanged.
+export function storedModelsToExtras(models: readonly Model<Api>[]): KimiOAuthExtras {
+  const modelCatalog: Record<string, KimiModelMetadata> = {};
+  for (const model of models) {
+    modelCatalog[model.id] = modelToKimiModelMetadata(model as Model<Api> & StoredModelExtras);
+  }
+  const preferred = modelCatalog[KIMI_CODING_MODEL_ID];
+  return {
+    ...preferred,
+    modelCatalog,
+    modelCatalogVersion: KIMI_MODEL_CATALOG_VERSION,
+  };
+}
+
+function tokenFromCredential(credential: RefreshModelsContext["credential"]): string | undefined {
+  if (!credential) return undefined;
+  if (credential.type === "oauth") return credential.access;
+  if (credential.type === "api_key") return credential.key;
+  return undefined;
+}
+
+// The extension-facing refreshModels hook (R-C1): pi.registerProvider's
+// ProviderConfigInput.refreshModels returns the live override model list
+// directly (the composer publishes it into the in-memory catalog via its own
+// {update} wrapper); THIS function additionally calls context.publish
+// ourselves for store persistence (R-C2 — the composer's wrapper never
+// does). Runs once per phase of Models.refresh() (offline restore, then
+// online) — see §6 "two invocations per network refresh".
+export function createKimiRefreshModels(
+  state: KimiRuntimeState,
+): (context: RefreshModelsContext) => Promise<ProviderModelConfig[]> {
+  return async (context: RefreshModelsContext): Promise<ProviderModelConfig[]> => {
+    if (!state.nativeSnapshot) return [];
+    const nativeSnapshot = state.nativeSnapshot;
+    const reasoningMap = state.config.model.reasoningMap;
+
+    // Step 2: restore from context.stored, every phase.
+    const validStored = context.stored ? context.stored.models.filter(isCompatibleStoredModel) : [];
+    const cachedExtras = validStored.length ? storedModelsToExtras(validStored) : {};
+    const cachedModels = buildOverrideModels(nativeSnapshot, cachedExtras, reasoningMap);
+    state.modelExtras = cachedExtras;
+    state.resolvedModel = resolveKimiModelConfig(
+      state.config.model,
+      getKimiModelMetadata(cachedExtras, KIMI_CODING_MODEL_ID),
+    );
+    state.catalogSource = validStored.length ? "cached" : "native";
+
+    // Step 3: offline phase — no fetch, no persist.
+    if (!context.allowNetwork) return cachedModels;
+
+    // Step 4a: freshness gate (force bypasses).
+    if (
+      !context.force &&
+      context.stored?.checkedAt !== undefined &&
+      Date.now() - context.stored.checkedAt < CATALOG_FRESHNESS_TTL_MS
+    ) {
+      return cachedModels;
+    }
+
+    // Step 4b: credential -> bearer. No token means we cannot authenticate;
+    // baseline preserved (never a forced OAuth refresh here — §6).
+    const token = tokenFromCredential(context.credential);
+    if (!token) return cachedModels;
+
+    // Step 4c: URL guard — only the official catalog endpoint is trusted as
+    // an entitlement source.
+    const url = getModelsUrl();
+    if (!isOfficialKimiModelsUrl(url)) return cachedModels;
+
+    // Step 4d: conditional fetch, combined-signal timeout.
+    const timeoutController = new AbortController();
+    const timeout = setTimeout(() => timeoutController.abort(), CATALOG_TIMEOUT_MS);
+    timeout.unref?.();
+    const signal = AbortSignal.any([context.signal, timeoutController.signal]);
+    const identity = resolveKimiIdentityHeaders(state.config.provider.identityHeaders, "catalog");
+    const headers: Record<string, string> = {
+      ...identity,
+      Authorization: `Bearer ${token}`,
+      Accept: "application/json",
+    };
+    if (!context.force) {
+      if (context.stored?.etag) {
+        headers["If-None-Match"] = context.stored.etag;
+      } else if (context.stored?.lastModified !== undefined) {
+        headers["If-Modified-Since"] = new Date(context.stored.lastModified).toUTCString();
+      }
+    }
+
+    let response: Response;
+    try {
+      response = await fetch(url, { signal, headers });
+    } catch {
+      // abort / timeout / network throw: keep the last valid snapshot (§6).
+      return cachedModels;
+    } finally {
+      clearTimeout(timeout);
+    }
+
+    // Step 4e: outcomes.
+    if (response.status === 304) {
+      if (context.stored) {
+        await context.publish({ persist: { ...context.stored, checkedAt: Date.now() } });
+      }
+      state.catalogSource = "cached";
+      return cachedModels;
+    }
+
+    if (!response.ok) {
+      await drainResponseBody(response);
+      return cachedModels;
+    }
+
+    let json: unknown;
+    try {
+      json = await response.json();
+    } catch {
+      json = undefined;
+    }
+    const extras = parseCatalogResponse(json);
+    const etag = response.headers.get("etag");
+    const lastModifiedHeader = response.headers.get("last-modified");
+    const lastModified = lastModifiedHeader ? Date.parse(lastModifiedHeader) : Number.NaN;
+
+    const nativeShaped = nativeSnapshot.map((m) =>
+      applyKimiOAuthExtrasToModel(m, getKimiModelMetadata(extras, m.id), reasoningMap),
+    );
+
+    await context.publish({
+      persist: {
+        models: nativeShaped,
+        ...(etag ? { etag } : {}),
+        ...(Number.isFinite(lastModified) ? { lastModified } : {}),
+        checkedAt: Date.now(),
+      },
+      update: () => {
+        state.modelExtras = extras;
+        state.resolvedModel = resolveKimiModelConfig(
+          state.config.model,
+          getKimiModelMetadata(extras, KIMI_CODING_MODEL_ID),
+        );
+        state.catalogSource = "live";
+      },
+    });
+
+    return buildOverrideModels(nativeSnapshot, extras, reasoningMap);
+  };
 }

@@ -87,4 +87,10 @@ export interface KimiRuntimeState {
   // unlike the process-global migration notices (config.ts) — this is a
   // live registration-time diagnostic, not one-time migration documentation.
   warnedDuplicateToolNames?: Set<KimiToolName>;
+  // WS-C (plan PR 8): where the currently-registered catalog data came from,
+  // set by createKimiRefreshModels (src/catalog.ts) and read by
+  // describeCatalogSource for /kimi-settings. Native mode never runs the
+  // override catalog path, so it always reports "native" regardless of this
+  // field (§6). Per-factory (WS-F).
+  catalogSource?: "native" | "live" | "cached";
 }
