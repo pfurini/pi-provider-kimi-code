@@ -159,14 +159,6 @@ export function expandRunMatrix(cases: readonly CorpusCase[]): RunCell[] {
   return cells;
 }
 
-interface RawUsageFields {
-  prompt_tokens?: number;
-  completion_tokens?: number;
-  total_tokens?: number;
-  input_tokens?: number;
-  output_tokens?: number;
-}
-
 const USAGE_FIELD_NAMES = [
   "prompt_tokens",
   "completion_tokens",
@@ -174,6 +166,8 @@ const USAGE_FIELD_NAMES = [
   "input_tokens",
   "output_tokens",
 ] as const;
+
+type RawUsageFields = Partial<Record<(typeof USAGE_FIELD_NAMES)[number], number>>;
 
 // Only a record carrying at least one recognized numeric field counts as
 // "usage present" — an empty `usage: {}` at the top level must not mask a

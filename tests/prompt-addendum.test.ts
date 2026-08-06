@@ -23,7 +23,6 @@ import {
   KIMI_PROMPT_ADDENDA,
   PROMPT_ADDENDA_AGGREGATE_MAX_BYTES,
   PROMPT_ADDENDUM_MAX_BYTES,
-  type KimiModelFamily,
   type PromptAddendum,
   buildKimiPromptAddendum,
   registerKimiPromptAddenda,
@@ -195,10 +194,11 @@ function applyOrReset(base: string, combined: { systemPrompt?: string }): string
   return combined.systemPrompt !== undefined ? combined.systemPrompt : base;
 }
 
-// Test-only fixture injected into registerKimiPromptAddenda's catalog
-// parameter for handler-level behavior tests below — never depends on
-// shipped content (sub-plan Slice B step 1). The one test that deliberately
-// exercises the shipped default (all-off) catalog omits it.
+// Test-only fixture, never depends on shipped content (sub-plan Slice B step
+// 1). Shared by the handler-level tests below (injected via the catalog
+// parameter) and the pure buildKimiPromptAddendum unit tests further down.
+// The one test that deliberately exercises the shipped default (all-off)
+// catalog omits it.
 const testAddendum: PromptAddendum = {
   id: "test-addendum",
   version: "0.0.1-test",
@@ -404,27 +404,17 @@ describe("before_agent_start mechanism (Slice B)", () => {
   });
 });
 
-// Test-only fixture for the pure buildKimiPromptAddendum unit tests below,
-// injected via the catalog parameter — never depends on shipped content.
-const testFixtureAddendum: PromptAddendum = {
-  id: "test-fixture-addendum",
-  version: "0.0.1-test",
-  appliesTo: ["k3"],
-  rationale: ["test fixture, never shipped"],
-  text: "TEST-ADDENDUM-TEXT",
-};
-
 describe("buildKimiPromptAddendum (pure)", () => {
   it("only applies enabled addenda for the resolved family, joined with a blank line", () => {
-    const k3Only: PromptAddendum = { ...testFixtureAddendum, id: "k3-only" };
+    const k3Only: PromptAddendum = { ...testAddendum, id: "k3-only" };
     const otherFamily: PromptAddendum = {
-      ...testFixtureAddendum,
+      ...testAddendum,
       id: "other-family",
       appliesTo: ["kimi-for-coding"],
       text: "SHOULD-NOT-APPEAR",
     };
     const disabled: PromptAddendum = {
-      ...testFixtureAddendum,
+      ...testAddendum,
       id: "disabled-addendum",
       text: "DISABLED",
     };
@@ -447,13 +437,9 @@ describe("buildKimiPromptAddendum (pure)", () => {
   it("returns undefined when the model id resolves to no known family", () => {
     const config = {
       ...DEFAULT_KIMI_CODE_CONFIG,
-      prompts: { [testFixtureAddendum.id]: { enabled: true } },
+      prompts: { [testAddendum.id]: { enabled: true } },
     };
-    const result = buildKimiPromptAddendum(config, model({ id: "gpt-4" }), [testFixtureAddendum]);
+    const result = buildKimiPromptAddendum(config, model({ id: "gpt-4" }), [testAddendum]);
     assert.equal(result, undefined);
   });
 });
-
-// Type-level sanity: every KIMI_MODEL_FAMILIES key is a KimiModelFamily.
-const _familyCheck: Record<KimiModelFamily, unknown> = KIMI_MODEL_FAMILIES;
-void _familyCheck;

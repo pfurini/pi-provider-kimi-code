@@ -375,9 +375,8 @@ async function openSettingsMenu(
         const authSourceLines = authSource
           ? [truncateToWidth(theme.fg("dim", `  Auth source: ${authSource}`), width)]
           : [];
-        // WS-L (plan PR 6): computed from config alone (R5), so this renders
-        // identically under KimiTools(), which never registers
-        // registerKimiPromptAddenda.
+        // WS-L (plan PR 6): see formatActiveAddenda's doc (R5) for why this
+        // renders identically under KimiTools().
         const addendaLines = formatActiveAddenda(state.config)
           .split("\n")
           .map((line) => truncateToWidth(`  ${line}`, width));
