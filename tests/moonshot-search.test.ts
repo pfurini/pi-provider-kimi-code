@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { buildMoonshotSearchTool } from "../src/tools/moonshot.ts";
+import { PI_PROVIDER_USER_AGENT } from "../src/identity-modes.ts";
 
 function renderText(component: { render: (width: number) => string[] }): string {
   return component.render(80).join("\n");
@@ -98,7 +99,7 @@ describe("moonshot_search", () => {
     // Identity is native → no X-Msh-* and no kimi UA on the search (fetch/search)
     // class; the tool-call protocol header stays regardless of mode.
     assert.equal(headers["X-Msh-Platform"], undefined);
-    assert.equal(headers["User-Agent"], "pi-provider-kimi-code/0.6.9");
+    assert.equal(headers["User-Agent"], PI_PROVIDER_USER_AGENT);
     assert.equal(headers["X-Msh-Tool-Call-Id"], "tool-call-2");
   });
 

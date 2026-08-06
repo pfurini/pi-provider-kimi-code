@@ -1,6 +1,6 @@
 {
   "name": "pi-provider-kimi-code",
-  "version": "0.6.9",
+  "version": "0.7.0",
   "description": "Kimi Code harness extension for Pi: shared login state, file uploads, and Kimi-native tools",
   "keywords": [
     "ai-provider",
@@ -73,9 +73,9 @@
     "typescript": "^5.9.0"
   },
   "peerDependencies": {
-    "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*"
+    "@earendil-works/pi-ai": ">=0.83.0 <0.84.0",
+    "@earendil-works/pi-coding-agent": ">=0.83.0 <0.84.0",
+    "@earendil-works/pi-tui": ">=0.83.0 <0.84.0"
   },
   "pi": {
     "extensions": [

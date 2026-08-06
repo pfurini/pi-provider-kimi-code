@@ -33,7 +33,7 @@ export function getDefaultBaseUrl(): string {
 export const NATIVE_KIMI_API = "anthropic-messages";
 export const OVERRIDE_KIMI_API = "openai-completions";
 
-export const PROVIDER_VERSION = "0.6.9";
+export const PROVIDER_VERSION = "0.7.0";
 
 // Upstream kimi-code CLI version — used in User-Agent and X-Msh-Version
 // headers to match the official client's identity. Derived from the vendored
