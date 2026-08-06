@@ -51,6 +51,33 @@ export function captureNativeSnapshotAndAssert(
   if (state.config.provider.mode === "kimi-override" && state.nativeSnapshot) return;
   const nativeModels = ctx.modelRegistry?.getProvider(PROVIDER_ID)?.getModels();
   if (!nativeModels) return;
+
+  // Override→native flip without /reload: session_start fires while our OWN
+  // prior override registration (openai-completions clones) is still
+  // installed, so this read returns our stale clones, not a genuine foreign
+  // mismatch. The immediately-following registerKimiProvider call fixes the
+  // wire, so the per-model "file an issue" alarm is a false positive here —
+  // replace it with one informative mode-transition line. `nativeSnapshot`
+  // being set in native mode is only possible after a prior override
+  // session (it is written only in the branch below), so its presence is
+  // the discriminator; every read model additionally carrying the override
+  // api confirms these are our own clones and not a mix.
+  const isStaleOverrideClones =
+    state.config.provider.mode !== "kimi-override" &&
+    state.nativeSnapshot !== undefined &&
+    nativeModels.every((model) => model.api === OVERRIDE_KIMI_API);
+  if (isStaleOverrideClones) {
+    console.error(
+      "[kimi-coding] provider mode changed to native; re-registering the native overlay " +
+        "over the previous kimi-override registration",
+    );
+    // Do NOT clear state.nativeSnapshot here: it is required (not merely
+    // harmless) for a later flip back to kimi-override — clearing it would
+    // make that flip hit the "no cached snapshot, nothing to clone" early
+    // return in registerKimiProvider and register nothing.
+    return;
+  }
+
   assertNativeKimiApiMatchesOverlay(nativeModels, NATIVE_KIMI_API);
   if (state.config.provider.mode === "kimi-override") state.nativeSnapshot = nativeModels;
 }
