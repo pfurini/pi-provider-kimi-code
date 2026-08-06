@@ -29,6 +29,11 @@
  * subprocess (isolated from config.test.ts / datasource-removed.test.ts),
  * but NOT from later it()s in this same file. No other test in this file
  * calls loadKimiCodeConfig, so ordering only matters within group 4 itself.
+ * Within group 4, the "no warning" it() touches neither `protocol` nor
+ * `tools.kimi_datasource`, but it must still run FIRST: its assertion of
+ * zero warnings would be vacuous once the other two it()s have already
+ * set those keys' process-global dedupe flags (a spurious warn on either
+ * of THEIR keys would be silently suppressed by then).
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
@@ -71,6 +76,35 @@ function writeJson(path: string, value: unknown): void {
 // =============================================================================
 
 describe("migration notices shown once, upgrade-path framing (plan §10 group 4, R2)", () => {
+  it("missing provider.mode entirely (0.6.x never had the key): defaults to native, no warning", () => {
+    // Not a warned migration — a 0.6.x config simply predates provider.mode,
+    // and the schema's own default (WS-H) handles it silently. Included here
+    // to keep the upgrade-path story complete: the *warned* migrations below
+    // are the exception, not the norm. Runs FIRST in this describe block (see
+    // file doc comment) so the zero-warnings assertion is not masked by the
+    // `protocol` / `tools.kimi_datasource` dedupe flags the other two it()s set.
+    const cwd = tempDir("kimi-upgrade-mode-cwd");
+    const home = tempDir("kimi-upgrade-mode-home");
+    writeJson(getGlobalKimiCodeConfigPath(home), { uploads: { thresholdBytes: 2048 } });
+
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "));
+    let loaded: ReturnType<typeof loadKimiCodeConfig>;
+    try {
+      loaded = loadKimiCodeConfig({ cwd, home, env: {} });
+    } finally {
+      console.warn = originalWarn;
+    }
+
+    assert.equal(loaded.provider.mode, "native");
+    assert.equal(
+      warnings.length,
+      0,
+      "no migration notice fires for a config that never had the key",
+    );
+  });
+
   it("a config file carrying `protocol` (0.6.x shape): warns once naming provider.mode, key dropped", () => {
     const cwd = tempDir("kimi-upgrade-protocol-cwd");
     const home = tempDir("kimi-upgrade-protocol-home");
@@ -123,20 +157,6 @@ describe("migration notices shown once, upgrade-path framing (plan §10 group 4,
     assert.deepEqual(Object.keys(loaded.tools).sort(), ["moonshot_fetch", "moonshot_search"]);
     assert.equal(warnings.length, 1, "the notice fires exactly once across two loads");
     assert.match(warnings[0]!, /MCP/i);
-  });
-
-  it("missing provider.mode entirely (0.6.x never had the key): defaults to native, no warning", () => {
-    // Not a warned migration — a 0.6.x config simply predates provider.mode,
-    // and the schema's own default (WS-H) handles it silently. Included here
-    // to keep the upgrade-path story complete: the *warned* migrations above
-    // are the exception, not the norm.
-    const cwd = tempDir("kimi-upgrade-mode-cwd");
-    const home = tempDir("kimi-upgrade-mode-home");
-    writeJson(getGlobalKimiCodeConfigPath(home), { uploads: { thresholdBytes: 2048 } });
-
-    const loaded = loadKimiCodeConfig({ cwd, home, env: {} });
-
-    assert.equal(loaded.provider.mode, "native");
   });
 });
 
