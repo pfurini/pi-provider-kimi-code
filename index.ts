@@ -70,7 +70,7 @@ import {
   formatScopeDescription,
   parseByteSizeInput,
 } from "./src/settings-ui.ts";
-import { createToolSchemaCache } from "./src/schema-dedup.ts";
+import { createToolSchemaCache } from "./src/tool-schema.ts";
 import { fetchKimiUsageSnapshot, getKimiUsageToken } from "./src/usage.ts";
 import { buildMoonshotFetchTool, buildMoonshotSearchTool } from "./src/tools/moonshot.ts";
 import { buildKimiDatasourceTool } from "./src/tools/datasource.ts";

@@ -17,7 +17,7 @@ import {
   mergeKimiRequestHeaders,
   resolveKimiApiKey,
 } from "../src/stream.ts";
-import { createToolSchemaCache } from "../src/schema-dedup.ts";
+import { createToolSchemaCache } from "../src/tool-schema.ts";
 import type { KimiRuntimeState } from "../src/runtime-state.ts";
 
 const defaultModelConfig: KimiResolvedModelConfig = { ...DEFAULT_KIMI_CODE_CONFIG.model };

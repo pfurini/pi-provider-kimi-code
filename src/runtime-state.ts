@@ -9,7 +9,7 @@ import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 
 import type { KimiCodeConfig, KimiCodeConfigPatch, KimiResolvedModelConfig } from "./config.ts";
 import type { KimiOAuthExtras } from "./models.ts";
-import type { ToolSchemaCache } from "./schema-dedup.ts";
+import type { ToolSchemaCache } from "./tool-schema.ts";
 
 export interface KimiRuntimeState {
   cwd: string;

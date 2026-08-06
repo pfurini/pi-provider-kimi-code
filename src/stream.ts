@@ -74,7 +74,7 @@ import {
   uploadKimiFile,
 } from "./payload.ts";
 import type { KimiRuntimeState } from "./runtime-state.ts";
-import { createToolSchemaCache } from "./schema-dedup.ts";
+import { createToolSchemaCache } from "./tool-schema.ts";
 
 // =============================================================================
 // Event stream filter: suppress Kimi "(Empty response: ...)" text blocks

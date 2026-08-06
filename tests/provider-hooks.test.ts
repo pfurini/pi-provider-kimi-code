@@ -19,7 +19,7 @@ import { DEFAULT_KIMI_CODE_CONFIG } from "../src/config.ts";
 import { KIMI_CODE_USER_AGENT } from "../src/constants.ts";
 import type { IdentityMode } from "../src/identity-modes.ts";
 import { type JsonRecord, normalizeKimiPayload } from "../src/payload.ts";
-import { createToolSchemaCache } from "../src/schema-dedup.ts";
+import { createToolSchemaCache } from "../src/tool-schema.ts";
 import { buildKimiRequestModelConfig, createKimiStreamSimple } from "../src/stream.ts";
 import { registerKimiProviderHooks } from "../src/companion.ts";
 import type { KimiRuntimeState } from "../src/runtime-state.ts";

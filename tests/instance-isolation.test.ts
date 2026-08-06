@@ -12,7 +12,7 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 
 import { DEFAULT_KIMI_CODE_CONFIG, type KimiResolvedModelConfig } from "../src/config.ts";
 import { applyKimiPayloadMutations, type JsonRecord } from "../src/payload.ts";
-import { createToolSchemaCache, optimizeToolSchemas } from "../src/schema-dedup.ts";
+import { createToolSchemaCache, optimizeToolSchemas } from "../src/tool-schema.ts";
 import { createKimiStreamSimple } from "../src/stream.ts";
 import type { KimiRuntimeState } from "../src/runtime-state.ts";
 

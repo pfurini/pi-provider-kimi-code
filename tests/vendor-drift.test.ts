@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import { normalizeKimiToolSchema } from "../src/vendor/kimi-code/kosong/provider/providers/kimi/kimi-schema.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(here, "..");
@@ -89,4 +90,38 @@ describe("vendor drift — byte-verbatim upstream files (plan PR 5, WS-K)", () =
       });
     });
   }
+});
+
+// Contract test for the vendored tool-schema dialect (kimi-schema.ts @ pin
+// 7c919f0376 / byte-identical 53c832dfd). Guards the behavior our tool-schema
+// adapter depends on: deref local $refs, back-fill missing types from
+// enum/const/structure, and correct a declared type that mismatches its enum.
+describe("normalizeKimiToolSchema contract (kimi-schema.ts @ 53c832dfd)", () => {
+  it("derefs, back-fills missing types, and corrects enum type mismatches", () => {
+    const schema = {
+      type: "object",
+      $defs: { Color: { enum: ["red", "green"] } },
+      properties: {
+        color: { $ref: "#/$defs/Color" },
+        count: { minimum: 1 },
+        name: { const: "x" },
+        wrong: { type: "number", enum: ["a", "b"] },
+      },
+    };
+
+    const result = normalizeKimiToolSchema(structuredClone(schema)) as Record<string, unknown>;
+    const props = result.properties as Record<string, Record<string, unknown>>;
+
+    // deref: the local $ref is inlined and the (now unreferenced) $defs dropped.
+    assert.equal(result.$defs, undefined);
+    assert.deepEqual(props.color.enum, ["red", "green"]);
+    assert.equal(props.color.type, "string");
+
+    // type completion from structure / const.
+    assert.equal(props.count.type, "number");
+    assert.equal(props.name.type, "string");
+
+    // mismatch correction: number declared, but the enum is strings.
+    assert.equal(props.wrong.type, "string");
+  });
 });

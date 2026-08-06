@@ -14,7 +14,7 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ProviderConfig } from "@earendil-works/pi-coding-agent";
 
 import { DEFAULT_KIMI_CODE_CONFIG, type KimiCodeProviderMode } from "../src/config.ts";
-import { createToolSchemaCache } from "../src/schema-dedup.ts";
+import { createToolSchemaCache } from "../src/tool-schema.ts";
 import type { KimiRuntimeState } from "../src/runtime-state.ts";
 import { registerKimiProvider } from "../index.ts";
 
