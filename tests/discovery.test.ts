@@ -414,13 +414,16 @@ describe("getBaseUrl (plan PR 7, protocol removal)", () => {
 });
 
 describe("Kimi model pricing", () => {
+  const baseline = { contextWindow: 262144 };
+
   it("uses the official international USD prices for the current catalog", () => {
-    const standard = buildKimiModelFromConfig(DEFAULT_KIMI_CODE_CONFIG.model);
+    const standard = buildKimiModelFromConfig(DEFAULT_KIMI_CODE_CONFIG.model, undefined, baseline);
     const highSpeed = buildKimiModelFromConfig(
       DEFAULT_KIMI_CODE_CONFIG.model,
       "kimi-for-coding-highspeed",
+      baseline,
     );
-    const k3 = buildKimiModelFromConfig(DEFAULT_KIMI_CODE_CONFIG.model, "k3");
+    const k3 = buildKimiModelFromConfig(DEFAULT_KIMI_CODE_CONFIG.model, "k3", baseline);
 
     assert.deepEqual(standard.cost, { input: 0.95, output: 4, cacheRead: 0.19, cacheWrite: 0.95 });
     assert.deepEqual(highSpeed.cost, { input: 1.9, output: 8, cacheRead: 0.38, cacheWrite: 1.9 });

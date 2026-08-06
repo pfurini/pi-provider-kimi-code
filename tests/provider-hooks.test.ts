@@ -119,6 +119,27 @@ async function runRequestChain(
   return currentPayload as JsonRecord;
 }
 
+describe("buildKimiRequestModelConfig (plan PR 7, WS-H parity)", () => {
+  it("echoes the request model's contextWindow/maxTokens even when resolvedModel carries neither (global overrides removed)", () => {
+    // Simulates the post-Slice-B state: state.resolvedModel no longer has
+    // contextWindow/maxTokens sourced from config (those config keys are
+    // gone). The wire values must still come from the request model,
+    // unconditionally overwritten by buildKimiRequestModelConfig — proving
+    // the removal is parity-neutral (DoD: native metadata parity is exact).
+    const resolvedModelWithoutLimits = {
+      ...DEFAULT_KIMI_CODE_CONFIG.model,
+    } as KimiRuntimeState["resolvedModel"];
+    assert.equal(Object.hasOwn(resolvedModelWithoutLimits, "contextWindow"), false);
+    assert.equal(Object.hasOwn(resolvedModelWithoutLimits, "maxTokens"), false);
+
+    const requestModel = model({ contextWindow: 1048576, maxTokens: 131072 });
+    const wireModelConfig = buildKimiRequestModelConfig(resolvedModelWithoutLimits, requestModel);
+
+    assert.equal(wireModelConfig.contextWindow, requestModel.contextWindow);
+    assert.equal(wireModelConfig.maxTokens, requestModel.maxTokens);
+  });
+});
+
 describe("before_provider_request hook (WS-E)", () => {
   it("returns a new normalized payload without mutating the caller's (WS-E §10: replacement not mutation)", () => {
     const handler = captureRequestHook(makeState());

@@ -68,11 +68,11 @@ describe("loadKimiCodeConfig", () => {
     const cwd = tempDir("kimi-config-cwd");
     const home = tempDir("kimi-config-home");
     writeJson(getGlobalKimiCodeConfigPath(home), {
-      model: { maxTokens: 16000 },
+      image: { max_edge_px: 1600 },
       tools: { moonshot_search: { enabled: true } },
     });
     writeJson(getProjectKimiCodeConfigPath(cwd), {
-      model: { maxTokens: 24000 },
+      image: { max_edge_px: 2400 },
       tools: { moonshot_search: { default_collapsed: false } },
     });
 
@@ -88,7 +88,7 @@ describe("loadKimiCodeConfig", () => {
       { model: { generation: { maxCompletionTokens: 64000 } } },
     );
 
-    assert.equal(loaded.model.maxTokens, 24000);
+    assert.equal(loaded.image.max_edge_px, 2400);
     assert.equal(loaded.model.generation.maxCompletionTokens, 64000);
     assert.equal(loaded.tools.moonshot_search.enabled, true);
     assert.equal(loaded.tools.moonshot_search.default_collapsed, false);
@@ -127,7 +127,6 @@ describe("loadKimiCodeConfig", () => {
       cwd,
       home,
       env: {
-        KIMI_MODEL_MAX_CONTEXT_SIZE: "512000",
         KIMI_MODEL_TEMPERATURE: "0.2",
         KIMI_MODEL_TOP_P: "0.8",
         KIMI_MODEL_MAX_COMPLETION_TOKENS: "12345",
@@ -137,7 +136,6 @@ describe("loadKimiCodeConfig", () => {
       },
     });
 
-    assert.equal(loaded.model.contextWindow, 512000);
     assert.deepEqual(loaded.model.generation, {
       temperature: 0.2,
       topP: 0.8,
@@ -146,6 +144,19 @@ describe("loadKimiCodeConfig", () => {
     assert.equal(loaded.model.thinkingKeep, "last");
     assert.equal(loaded.uploads.thresholdBytes, 4096);
     assert.equal(loaded.image.max_edge_px, 1024);
+  });
+
+  it("no longer maps KIMI_MODEL_MAX_CONTEXT_SIZE into config (global context override removed)", () => {
+    const cwd = tempDir("kimi-config-cwd");
+    const home = tempDir("kimi-config-home");
+
+    const loaded = loadKimiCodeConfig({
+      cwd,
+      home,
+      env: { KIMI_MODEL_MAX_CONTEXT_SIZE: "512000" },
+    });
+
+    assert.equal(Object.hasOwn(loaded.model, "contextWindow"), false);
   });
 
   it("defaults image.max_edge_px to 2000 when unset", () => {
@@ -159,12 +170,12 @@ describe("loadKimiCodeConfig", () => {
     const cwd = tempDir("kimi-config-cwd");
     const home = tempDir("kimi-config-home");
     writeJson(getProjectKimiCodeConfigPath(cwd), {
-      model: { maxTokens: "32000" },
+      model: { reasoning: "yes" },
     });
 
     assert.throws(
       () => loadKimiCodeConfig({ cwd, home, env: {} }),
-      (error: unknown) => error instanceof ConfigError && error.pointer === "/model/maxTokens",
+      (error: unknown) => error instanceof ConfigError && error.pointer === "/model/reasoning",
     );
   });
 
@@ -262,6 +273,26 @@ describe("provider.identityHeaders", () => {
       (error: unknown) =>
         error instanceof ConfigError && error.pointer === "/provider/identityHeaders",
     );
+  });
+});
+
+describe("global context/output overrides removed (plan PR 7, WS-H)", () => {
+  it("DEFAULT_KIMI_CODE_CONFIG.model has no contextWindow or maxTokens", () => {
+    assert.equal(Object.hasOwn(DEFAULT_KIMI_CODE_CONFIG.model, "contextWindow"), false);
+    assert.equal(Object.hasOwn(DEFAULT_KIMI_CODE_CONFIG.model, "maxTokens"), false);
+  });
+
+  it("ignores model.contextWindow / model.maxTokens set in a config file (stray key, loads fine)", () => {
+    const cwd = tempDir("kimi-config-cwd");
+    const home = tempDir("kimi-config-home");
+    writeJson(getGlobalKimiCodeConfigPath(home), {
+      model: { contextWindow: 999999, maxTokens: 999 },
+    });
+
+    const loaded = loadKimiCodeConfig({ cwd, home, env: {} });
+
+    assert.equal(Object.hasOwn(loaded.model, "contextWindow"), false);
+    assert.equal(Object.hasOwn(loaded.model, "maxTokens"), false);
   });
 });
 
@@ -419,7 +450,9 @@ describe("layer config file helpers", () => {
 
   it("loads and saves home config", () => {
     const home = tempDir("kimi-config-home");
-    const next = config({ model: { ...DEFAULT_KIMI_CODE_CONFIG.model, maxTokens: 12345 } });
+    const next = config({
+      model: { ...DEFAULT_KIMI_CODE_CONFIG.model, thinkingKeep: "last" },
+    });
 
     saveHomeKimiCodeConfig(home, next);
 

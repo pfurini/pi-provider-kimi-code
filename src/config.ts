@@ -29,8 +29,6 @@ export interface ModelGeneration {
 }
 
 export interface ModelConfig {
-  contextWindow: number;
-  maxTokens: number;
   input: KimiInputModality[];
   reasoning: boolean;
   reasoningMap: ModelReasoningMap;
@@ -39,6 +37,14 @@ export interface ModelConfig {
 }
 
 export interface KimiResolvedModelConfig extends ModelConfig {
+  // Per-request values only (§4.4): buildKimiRequestModelConfig always
+  // overwrites both from the request model, so nothing in config.ts ever
+  // authors a native context/output default (WS-H — "no key that nothing
+  // consumes", DoD — "no native value hardcoded"). Set here only from
+  // extras.contextLength when the catalog advertises it (src/models.ts
+  // resolveKimiModelConfig).
+  contextWindow?: number;
+  maxTokens?: number;
   supportsThinkingType?: "only" | "no" | "both";
   supportEfforts?: string[];
   defaultEffort?: string;
@@ -68,8 +74,6 @@ export interface KimiCodeConfig {
 
 export type KimiCodeConfigPatch = Partial<{
   model: Partial<{
-    contextWindow: unknown;
-    maxTokens: unknown;
     input: unknown;
     reasoning: unknown;
     reasoningMap: unknown;
@@ -85,8 +89,6 @@ export type KimiCodeConfigPatch = Partial<{
 
 export interface KimiCodeConfigSources {
   model: {
-    contextWindow: KimiConfigSource;
-    maxTokens: KimiConfigSource;
     input: KimiConfigSource;
     reasoning: KimiConfigSource;
     reasoningMap: KimiConfigSource;
@@ -143,8 +145,6 @@ export function defaultPromptsConfig(): KimiCodeConfig["prompts"] {
 
 export const DEFAULT_KIMI_CODE_CONFIG: KimiCodeConfig = {
   model: {
-    contextWindow: 262144,
-    maxTokens: 32000,
     input: ["text", "image"],
     reasoning: true,
     reasoningMap: {
@@ -241,9 +241,6 @@ function mergeConfigPatch<T extends Record<string, unknown>>(
 
 function envConfigPatch(env: NodeJS.ProcessEnv): KimiCodeConfigPatch {
   const patch: KimiCodeConfigPatch = {};
-
-  const maxContext = parsePositiveNumber(env.KIMI_MODEL_MAX_CONTEXT_SIZE);
-  if (maxContext !== undefined) patch.model = { ...patch.model, contextWindow: maxContext };
 
   const temp = parseFiniteNumber(env.KIMI_MODEL_TEMPERATURE);
   const topP = parseFiniteNumber(env.KIMI_MODEL_TOP_P);
@@ -411,12 +408,6 @@ function requireGeneration(raw: unknown, configPath: string, pointer: string): M
 function validateModelConfig(raw: unknown, configPath: string, pointer: string): ModelConfig {
   const model = requireRecord(raw, configPath, pointer);
   return {
-    contextWindow: requirePositiveNumber(
-      model.contextWindow,
-      configPath,
-      `${pointer}/contextWindow`,
-    ),
-    maxTokens: requirePositiveNumber(model.maxTokens, configPath, `${pointer}/maxTokens`),
     input: requireInputArray(model.input, configPath, `${pointer}/input`),
     reasoning: requireBoolean(model.reasoning, configPath, `${pointer}/reasoning`),
     reasoningMap: requireReasoningMap(model.reasoningMap, configPath, `${pointer}/reasoningMap`),
@@ -547,8 +538,6 @@ function buildSources(
   }
   return {
     model: {
-      contextWindow: sourceForPath(layers, ["model", "contextWindow"]),
-      maxTokens: sourceForPath(layers, ["model", "maxTokens"]),
       input: sourceForPath(layers, ["model", "input"]),
       reasoning: sourceForPath(layers, ["model", "reasoning"]),
       reasoningMap: sourceForPath(layers, ["model", "reasoningMap"]),

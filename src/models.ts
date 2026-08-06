@@ -10,7 +10,6 @@ import type {
   ModelConfig,
   ModelReasoningMap,
 } from "./config.ts";
-import { DEFAULT_KIMI_CODE_CONFIG } from "./config.ts";
 
 import { type KimiWireProtocol, OVERRIDE_KIMI_API, getDefaultBaseUrl } from "./constants.ts";
 
@@ -103,8 +102,8 @@ function resolveModelCost(
   return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 }
 
-// Policy: a model's output cap tracks its context window unless the user
-// explicitly configured model.maxTokens. pi-ai clamps the request cap to
+// Policy: a model's output cap tracks its context window unless the caller
+// explicitly requests a different cap. pi-ai clamps the request cap to
 // contextWindow - used - 4096 (clampMaxTokensToContext in
 // @earendil-works/pi-ai), so setting maxTokens to the window yields the official
 // kimi-code behavior (computeCompletionBudgetCap: maxCtx, clamped to
@@ -113,29 +112,28 @@ function resolveModelCost(
 // per-request cap still wins (options.maxTokens ?? model.maxTokens). Reconcile
 // wherever contextWindow is authored so the two stay in lockstep.
 //
-// "Explicitly configured" means any value other than the built-in default:
-// ensureKimiCodeConfig materializes the full default config (including
-// maxTokens) into the home config file, so config-source tracking cannot
-// distinguish a deliberate 32000 from a materialized default. A user who
-// explicitly sets the default value gets the window cap — indistinguishable
-// from the materialized-default case, and the intended new behavior anyway.
-const DEFAULT_MODEL_MAX_TOKENS = DEFAULT_KIMI_CODE_CONFIG.model.maxTokens;
-
-// True while the cap is "unset": still the built-in default, or already
-// tracking the context window (set by an earlier withWindowCappedMaxTokens
-// call, before discovery grew the window).
+// True while the cap is "unset": tracking the context window (either the
+// caller never supplied a maxTokens baseline — buildKimiModelFromConfig below
+// defaults it to the window — or an earlier call here already capped it,
+// before discovery grew the window). No config/native default is hardcoded
+// (WS-H, DoD "no native value hardcoded") — the baseline is always an
+// explicit caller-supplied parameter (buildKimiModelFromConfig's `baseline`
+// argument; production never calls this path, see its own doc comment).
 function isWindowTrackedMaxTokens(model: Model<Api>): boolean {
-  return model.maxTokens === DEFAULT_MODEL_MAX_TOKENS || model.maxTokens === model.contextWindow;
+  return model.maxTokens === model.contextWindow;
 }
 
-function withWindowCappedMaxTokens<M extends Model<Api>>(model: M): M {
-  if (!isWindowTrackedMaxTokens(model)) return model;
-  return { ...model, maxTokens: model.contextWindow };
-}
-
+// Production never builds models this way (native/override both start from
+// Pi's own native snapshot, src/provider-override.ts / src/companion.ts) —
+// this is a test-only construction helper (tests/model-max-tokens.test.ts,
+// tests/discovery.test.ts). `baseline` supplies the context/output limits
+// explicitly: omitting `maxTokens` defaults the cap to the window (the
+// "unset" case above); passing it pins an explicit override that survives a
+// later applyKimiOAuthExtrasToModel window grow.
 export function buildKimiModelFromConfig(
   config: ModelConfig,
   modelId = KIMI_CODING_MODEL_ID,
+  baseline: { contextWindow: number; maxTokens?: number },
 ): Model<Api> {
   const isHighSpeed = modelId === KIMI_CODING_HIGHSPEED_MODEL_ID;
   const name =
@@ -146,15 +144,15 @@ export function buildKimiModelFromConfig(
         : modelId === KIMI_CODING_MODEL_ID
           ? "Kimi for Coding"
           : modelId;
-  return withWindowCappedMaxTokens({
+  return {
     id: modelId,
     name,
     reasoning: config.reasoning,
     input: [...config.input] as unknown as ("text" | "image" | "video")[],
     cost: { ...resolveModelCost(modelId) },
-    contextWindow: config.contextWindow,
-    maxTokens: config.maxTokens,
-  } as Model<Api>);
+    contextWindow: baseline.contextWindow,
+    maxTokens: baseline.maxTokens ?? baseline.contextWindow,
+  } as Model<Api>;
 }
 
 export function resolveKimiModelConfig(

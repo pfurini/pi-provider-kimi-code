@@ -40,8 +40,6 @@ function config(overrides: Partial<KimiCodeConfig> = {}): KimiCodeConfig {
 function sources(overrides: Partial<KimiCodeConfigSources> = {}): KimiCodeConfigSources {
   return {
     model: {
-      contextWindow: "default",
-      maxTokens: "default",
       input: "default",
       reasoning: "default",
       reasoningMap: "default",
