@@ -84,21 +84,24 @@ not-yet-consumed vendored file (e.g. the oauth pair for D5) can rely on
   (below), and today `_detected` would always be undefined anyway (observe is
   never called with a response body).
 
-  **`ReasoningKeyDialect` class not runtime-loadable under strip-only (deferred
-  contract test, R2 item (a)).** `reasoning-key.ts` uses a TypeScript *parameter
+  **`ReasoningKeyDialect` contract test — WIRED (R2 item (a),
+  `tests/vendor-drift.test.ts`).** `reasoning-key.ts` uses a TypeScript *parameter
   property* (`constructor(private readonly _explicitKey?: string)`), which Node's
-  type-strip loader rejects at import time (`ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX:
-  TypeScript parameter property is not supported in strip-only mode`) — the same
-  loader the verification gate uses (`node --test tests/*.test.ts`). Because the
-  vendored file must stay byte-verbatim (I9), the class cannot be imported to
-  contract-test `observe`/`outboundKey` directly (§10's "reasoning-key dialect"
-  contract row) until this package ships a transpile step OR the §8 `post`
-  response-stream middleware supersedes it. Adding an in-test esbuild transform
-  is rejected: esbuild is not in `node_modules` (the oracle downloads it
-  ephemerally and keeps it OUT of the core gate), so an in-gate transpile would
-  make `node --test` depend on a network fetch. Until then, drift on this file's
-  logic is caught by the SHA-256 byte assertion in `tests/vendor-drift.test.ts`,
-  not by a behavioral import.
+  strip-only type loader — the loader the verification gate uses
+  (`node --test tests/*.test.ts`) — rejects on a direct `import`
+  (`ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX`), so `stripSafe: false` in the manifest. The
+  contract test therefore does NOT import the file: it reads its bytes, patches ONLY
+  that one constructor into an equivalent plain field+assignment in memory, strips
+  the remaining type syntax with `node:module`'s built-in `stripTypeScriptTypes` (a
+  Node builtin — no network, no esbuild, the gate stays flagless), and loads the
+  result via a `data:` URI. This exercises the real vendored `observe`/`outboundKey`
+  method bodies (priority scan, explicit-key pinning, detected-key echo, default
+  fallback, non-object guard) plus the `DEFAULT_REASONING_KEY === "reasoning_content"
+  === KNOWN_REASONING_KEYS[0]` coupling that `index.ts` seeds. The on-disk file stays
+  byte-verbatim (I9); the SHA-256 assertion still guards it, and a `patched !== src`
+  assertion is a second tripwire if a re-vendor reshapes the constructor line. The
+  data-URI load works because `reasoning-key.ts` is import-free — it is NOT a general
+  loader for vendored files that carry `#/` imports.
 
   **Inbound observation — deferred (R2, fork post-work).**
   `StreamOptions.onResponse` / `after_provider_response` expose only

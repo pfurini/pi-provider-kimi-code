@@ -1,7 +1,8 @@
-import { describe, it } from "node:test";
+import { before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { normalizeKimiToolSchema } from "../src/vendor/kimi-code/kosong/provider/providers/kimi/kimi-schema.ts";
@@ -123,5 +124,110 @@ describe("normalizeKimiToolSchema contract (kimi-schema.ts @ 53c832dfd)", () => 
 
     // mismatch correction: number declared, but the enum is strings.
     assert.equal(props.wrong.type, "string");
+  });
+});
+
+// Contract test for the vendored reasoning-key dialect (reasoning-key.ts @ pin
+// 7c919f0376 / byte-identical 53c832dfd; §10 "reasoning-key dialect" row, R2
+// item (a)). This exercises the REAL vendored observe/outboundKey method bodies,
+// not a re-implementation.
+//
+// Loading mechanism: reasoning-key.ts uses a TypeScript *parameter property*
+// (`constructor(private readonly _explicitKey?: string)`) which Node's strip-only
+// type loader — the loader the gate runs (`node --test tests/*.test.ts`) — rejects
+// at import time (ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX). The file must stay
+// byte-verbatim (I9), so we cannot edit it. Instead we read its bytes, patch ONLY
+// that one constructor into an equivalent plain field+assignment in memory, strip
+// the remaining type syntax with node:module's built-in stripTypeScriptTypes (a
+// Node builtin — no network, no esbuild, gate stays flagless), and load the result
+// via a data: URI. The on-disk file is untouched; the SHA-256 byte assertion above
+// still guards it. This works because reasoning-key.ts is import-free; do NOT
+// generalize the data-URI helper to vendored files that carry `#/` imports.
+const REASONING_KEY_PATH = join(
+  repoRoot,
+  "src/vendor/kimi-code/kosong/provider/bases/openai/reasoning-key.ts",
+);
+const PARAM_PROP_CTOR = "constructor(private readonly _explicitKey?: string) {}";
+
+interface ReasoningKeyModule {
+  KNOWN_REASONING_KEYS: readonly string[];
+  DEFAULT_REASONING_KEY: string;
+  ReasoningKeyDialect: new (explicitKey?: string) => {
+    observe(source: unknown): string | undefined;
+    outboundKey(): string;
+  };
+}
+
+describe("ReasoningKeyDialect contract (reasoning-key.ts @ 53c832dfd, R2 item (a))", () => {
+  let mod: ReasoningKeyModule;
+
+  before(async () => {
+    const src = readFileSync(REASONING_KEY_PATH, "utf-8");
+    const patched = src.replace(
+      PARAM_PROP_CTOR,
+      "private readonly _explicitKey?: string;\n" +
+        "  constructor(_explicitKey?: string) {\n    this._explicitKey = _explicitKey;\n  }",
+    );
+    // Second drift tripwire: if a re-vendor reshapes the constructor line, this
+    // fails loudly rather than silently testing a stale in-memory copy.
+    assert.notEqual(
+      patched,
+      src,
+      `expected the parameter-property constructor line verbatim: ${PARAM_PROP_CTOR}`,
+    );
+    const js = stripTypeScriptTypes(patched, { mode: "strip" });
+    mod = (await import(
+      "data:text/javascript," + encodeURIComponent(js)
+    )) as unknown as ReasoningKeyModule;
+  });
+
+  it("pins the default outbound key to the literal index.ts seeds", () => {
+    // The live coupling: index.ts hard-codes "reasoning_content" as the seeded
+    // reasoningKey (the class is vendored-but-unused). If upstream reorders the
+    // known keys, this catches the drift against our seed.
+    assert.equal(mod.DEFAULT_REASONING_KEY, "reasoning_content");
+    assert.equal(mod.DEFAULT_REASONING_KEY, mod.KNOWN_REASONING_KEYS[0]);
+    assert.deepEqual(mod.KNOWN_REASONING_KEYS, [
+      "reasoning_content",
+      "reasoning_details",
+      "reasoning",
+    ]);
+  });
+
+  it("echoes the default before any observation", () => {
+    assert.equal(new mod.ReasoningKeyDialect().outboundKey(), "reasoning_content");
+  });
+
+  it("learns the observed inbound key and echoes it outbound", () => {
+    const dialect = new mod.ReasoningKeyDialect();
+    assert.equal(dialect.observe({ reasoning: "thinking…" }), "thinking…");
+    assert.equal(dialect.outboundKey(), "reasoning");
+  });
+
+  it("resolves a priority-scan tie by KNOWN_REASONING_KEYS order", () => {
+    const dialect = new mod.ReasoningKeyDialect();
+    // Both keys present: the first known key wins (order is the contract).
+    assert.equal(dialect.observe({ reasoning: "later", reasoning_content: "first" }), "first");
+    assert.equal(dialect.outboundKey(), "reasoning_content");
+  });
+
+  it("stays pinned to an explicit key and ignores other keys", () => {
+    const dialect = new mod.ReasoningKeyDialect("reasoning_details");
+    // A non-matching key is not observed…
+    assert.equal(dialect.observe({ reasoning: "z" }), undefined);
+    // …and the outbound key never leaves the pin.
+    assert.equal(dialect.outboundKey(), "reasoning_details");
+    // The pinned key IS observed when present.
+    assert.equal(dialect.observe({ reasoning_details: "d" }), "d");
+    assert.equal(dialect.outboundKey(), "reasoning_details");
+  });
+
+  it("returns undefined for non-object sources (the guard)", () => {
+    const dialect = new mod.ReasoningKeyDialect();
+    assert.equal(dialect.observe(null), undefined);
+    assert.equal(dialect.observe("reasoning_content"), undefined);
+    assert.equal(dialect.observe(undefined), undefined);
+    // outbound falls back to the default after fruitless observations.
+    assert.equal(dialect.outboundKey(), "reasoning_content");
   });
 });
