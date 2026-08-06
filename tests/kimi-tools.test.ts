@@ -35,6 +35,7 @@ interface Recorder {
   pi: ExtensionAPI;
   tools: string[];
   commands: string[];
+  events: string[];
   counts: { registerProvider: number; unregisterProvider: number };
   sessionStart?: (event: unknown, ctx: unknown) => Promise<void> | void;
 }
@@ -43,6 +44,7 @@ function makeRecordingPi(): Recorder {
   const rec: Recorder = {
     tools: [],
     commands: [],
+    events: [],
     counts: { registerProvider: 0, unregisterProvider: 0 },
     pi: undefined as unknown as ExtensionAPI,
   };
@@ -60,6 +62,7 @@ function makeRecordingPi(): Recorder {
       rec.commands.push(name);
     },
     on(name: string, handler: (event: unknown, ctx: unknown) => Promise<void> | void) {
+      rec.events.push(name);
       if (name === "session_start") rec.sessionStart = handler;
     },
     getActiveTools() {
@@ -88,6 +91,13 @@ describe("KimiTools() (tools + settings, no provider)", () => {
     assert.ok(rec.commands.includes("kimi-settings"), "expected the /kimi-settings command");
     assert.equal(rec.counts.registerProvider, 0, "KimiTools must never register a provider");
     assert.equal(rec.counts.unregisterProvider, 0, "KimiTools must never unregister a provider");
+    // WS-L (plan PR 6, §5): registerKimiPromptAddenda must only be wired into
+    // KimiCode() — KimiTools() layers tools/settings on another provider and
+    // must never inject a system prompt on top of it.
+    assert.ok(
+      !rec.events.includes("before_agent_start"),
+      "KimiTools must never register a before_agent_start handler",
+    );
   });
 
   it("does not register a provider even after session_start fires", async () => {

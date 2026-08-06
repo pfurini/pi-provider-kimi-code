@@ -15,6 +15,14 @@
  * This script never sets KIMI_LIVE (that variable gates the package's own
  * live-contract test suite, tests/live-contracts.test.ts, unrelated to this
  * runner) and is never invoked by the test suite.
+ *
+ * Caveat: requests here send only `authorization` + `content-type` (plus
+ * `anthropic-version` for the native transport) — never
+ * resolveKimiIdentityHeaders (src/device.ts). A live A/B run therefore
+ * presents a different request identity than a real session's
+ * before_provider_headers hook would. Since D9 gates default-enablement of
+ * any addendum on this evidence, treat a run's numbers as directional until
+ * the runner is updated to match a real session's identity headers.
  */
 import { parseArgs } from "node:util";
 import process from "node:process";

@@ -140,14 +140,22 @@ type BeforeAgentStartHandler = (
 ) => BeforeAgentStartEventResult | undefined;
 
 // Capture the before_agent_start handler registered on a fake ExtensionAPI.
-function captureBeforeAgentStart(state: KimiRuntimeState): BeforeAgentStartHandler {
+// `catalog`, when supplied, is injected into registerKimiPromptAddenda so
+// these tests never depend on shipped content (sub-plan Slice B step 1);
+// omitted only for the one test that deliberately exercises the shipped
+// default (all-off) catalog.
+function captureBeforeAgentStart(
+  state: KimiRuntimeState,
+  catalog?: readonly PromptAddendum[],
+): BeforeAgentStartHandler {
   let handler: BeforeAgentStartHandler | undefined;
   const pi = {
     on(name: string, fn: BeforeAgentStartHandler) {
       if (name === "before_agent_start") handler = fn;
     },
   } as unknown as ExtensionAPI;
-  registerKimiPromptAddenda(pi, state);
+  if (catalog) registerKimiPromptAddenda(pi, state, catalog);
+  else registerKimiPromptAddenda(pi, state);
   assert.ok(handler, "expected registerKimiPromptAddenda to register before_agent_start");
   return handler;
 }
@@ -187,24 +195,31 @@ function applyOrReset(base: string, combined: { systemPrompt?: string }): string
   return combined.systemPrompt !== undefined ? combined.systemPrompt : base;
 }
 
-// registerKimiPromptAddenda has no injectable-catalog parameter (it always
-// reads the shipped KIMI_PROMPT_ADDENDA), so handler-level behavior tests
-// target the shipped catalog's first entry via config, never a test fixture.
-// (buildKimiPromptAddendum's own pure tests below do inject a test catalog.)
-const shippedAddendum = KIMI_PROMPT_ADDENDA[0] as PromptAddendum;
+// Test-only fixture injected into registerKimiPromptAddenda's catalog
+// parameter for handler-level behavior tests below — never depends on
+// shipped content (sub-plan Slice B step 1). The one test that deliberately
+// exercises the shipped default (all-off) catalog omits it.
+const testAddendum: PromptAddendum = {
+  id: "test-addendum",
+  version: "0.0.1-test",
+  appliesTo: ["k3"],
+  rationale: ["test fixture, never shipped"],
+  text: "TEST-ADDENDUM-TEXT",
+};
+const testCatalog: readonly PromptAddendum[] = [testAddendum];
 
-function stateWithShippedAddendumEnabled(): KimiRuntimeState {
+function stateWithTestAddendumEnabled(): KimiRuntimeState {
   return makeState({
     config: {
       ...DEFAULT_KIMI_CODE_CONFIG,
-      prompts: { [shippedAddendum.id]: { enabled: true } },
+      prompts: { [testAddendum.id]: { enabled: true } },
     },
   });
 }
 
 describe("before_agent_start mechanism (Slice B)", () => {
   it("is byte-identical for a non-Kimi provider", () => {
-    const handler = captureBeforeAgentStart(stateWithShippedAddendumEnabled());
+    const handler = captureBeforeAgentStart(stateWithTestAddendumEnabled(), testCatalog);
     const base = "BASE-PROMPT";
     const combined = runSystemPromptChain(
       [handler],
@@ -215,18 +230,19 @@ describe("before_agent_start mechanism (Slice B)", () => {
   });
 
   it("is byte-identical for a Kimi provider on a non-matching model family", () => {
-    const handler = captureBeforeAgentStart(stateWithShippedAddendumEnabled());
+    const handler = captureBeforeAgentStart(stateWithTestAddendumEnabled(), testCatalog);
     const base = "BASE-PROMPT";
     const combined = runSystemPromptChain(
       [handler],
       { prompt: "hi", systemPrompt: base },
-      { model: model({ id: "kimi-for-coding" }) }, // shippedAddendum only appliesTo k3
+      { model: model({ id: "kimi-for-coding" }) }, // testAddendum only appliesTo k3
     );
     assert.equal(applyOrReset(base, combined), base);
   });
 
   it("with shipped default config (all off), k3 gets no addendum", () => {
-    // Uses the real shipped catalog + default config, not the test fixture.
+    // Deliberately uses the real shipped catalog + default config (no
+    // injected catalog) — the one test that should read shipped content.
     const state = makeState({ config: { ...DEFAULT_KIMI_CODE_CONFIG } });
     const handler = captureBeforeAgentStart(state);
     const base = "BASE-PROMPT";
@@ -239,8 +255,8 @@ describe("before_agent_start mechanism (Slice B)", () => {
   });
 
   it("appends, preserving base + a prior extension's text, for an enabled matching model", () => {
-    const state = stateWithShippedAddendumEnabled();
-    const handler = captureBeforeAgentStart(state);
+    const state = stateWithTestAddendumEnabled();
+    const handler = captureBeforeAgentStart(state, testCatalog);
     const base = "BASE-PROMPT";
     const withOtherExt = `${base}\n\nOTHER-EXT`;
     const combined = runSystemPromptChain(
@@ -248,12 +264,12 @@ describe("before_agent_start mechanism (Slice B)", () => {
       { prompt: "hi", systemPrompt: withOtherExt },
       { model: model({ id: "k3" }) },
     );
-    assert.equal(applyOrReset(base, combined), `${withOtherExt}\n\n${shippedAddendum.text}`);
+    assert.equal(applyOrReset(base, combined), `${withOtherExt}\n\n${testAddendum.text}`);
   });
 
   it("is order-independent: base and a stub extension's text both survive regardless of chain order", () => {
-    const state = stateWithShippedAddendumEnabled();
-    const kimiHandler = captureBeforeAgentStart(state);
+    const state = stateWithTestAddendumEnabled();
+    const kimiHandler = captureBeforeAgentStart(state, testCatalog);
     const stubExt: BeforeAgentStartHandler = (event) => ({
       systemPrompt: `${event.systemPrompt}\n\nSTUB-EXT`,
     });
@@ -268,7 +284,7 @@ describe("before_agent_start mechanism (Slice B)", () => {
     const kimiFirstEffective = applyOrReset(base, kimiFirst);
     assert.ok(kimiFirstEffective.includes(base));
     assert.ok(kimiFirstEffective.includes("STUB-EXT"));
-    assert.ok(kimiFirstEffective.includes(shippedAddendum.text));
+    assert.ok(kimiFirstEffective.includes(testAddendum.text));
 
     const stubFirst = runSystemPromptChain(
       [stubExt, kimiHandler],
@@ -278,12 +294,12 @@ describe("before_agent_start mechanism (Slice B)", () => {
     const stubFirstEffective = applyOrReset(base, stubFirst);
     assert.ok(stubFirstEffective.includes(base));
     assert.ok(stubFirstEffective.includes("STUB-EXT"));
-    assert.ok(stubFirstEffective.includes(shippedAddendum.text));
+    assert.ok(stubFirstEffective.includes(testAddendum.text));
   });
 
   it("model switch drops the addendum: session resets to base on the next turn", () => {
-    const state = stateWithShippedAddendumEnabled();
-    const handler = captureBeforeAgentStart(state);
+    const state = stateWithTestAddendumEnabled();
+    const handler = captureBeforeAgentStart(state, testCatalog);
     const base = "BASE-PROMPT";
 
     // Turn 1: k3, addendum enabled -> effective = base + addendum.
@@ -292,7 +308,7 @@ describe("before_agent_start mechanism (Slice B)", () => {
       { prompt: "hi", systemPrompt: base },
       { model: model({ id: "k3" }) },
     );
-    assert.equal(applyOrReset(base, turn1), `${base}\n\n${shippedAddendum.text}`);
+    assert.equal(applyOrReset(base, turn1), `${base}\n\n${testAddendum.text}`);
 
     // Turn 2: model switched away from k3 -> handler returns undefined ->
     // combined result has no systemPrompt -> applyOrReset yields base.

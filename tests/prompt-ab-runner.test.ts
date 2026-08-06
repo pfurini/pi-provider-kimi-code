@@ -108,6 +108,16 @@ describe("perTurnTokenCost", () => {
     assert.equal(perTurnTokenCost(null), 0);
     assert.equal(perTurnTokenCost(undefined), 0);
   });
+
+  it("falls back to choices[0].usage when the top-level usage is present but empty (R6)", () => {
+    // A response can carry an empty top-level `usage: {}` alongside a
+    // populated nested shape; the empty top-level record must not mask it.
+    const response = {
+      usage: {},
+      choices: [{ usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } }],
+    };
+    assert.equal(perTurnTokenCost(response), 15);
+  });
 });
 
 describe("aggregateResults / formatAbReport", () => {

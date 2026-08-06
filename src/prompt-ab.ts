@@ -167,8 +167,23 @@ interface RawUsageFields {
   output_tokens?: number;
 }
 
+const USAGE_FIELD_NAMES = [
+  "prompt_tokens",
+  "completion_tokens",
+  "total_tokens",
+  "input_tokens",
+  "output_tokens",
+] as const;
+
+// Only a record carrying at least one recognized numeric field counts as
+// "usage present" — an empty `usage: {}` at the top level must not mask a
+// populated `choices[0].usage` (the kimi/openai quirk), which a bare
+// isRecord() check would otherwise swallow.
 function readUsageFields(value: unknown): RawUsageFields | undefined {
-  return isRecord(value) ? (value as RawUsageFields) : undefined;
+  if (!isRecord(value)) return undefined;
+  const record = value as RawUsageFields;
+  const hasRecognizedField = USAGE_FIELD_NAMES.some((field) => typeof record[field] === "number");
+  return hasRecognizedField ? record : undefined;
 }
 
 function sumUsage(usage: RawUsageFields): number {
@@ -182,8 +197,10 @@ function sumUsage(usage: RawUsageFields): number {
 // kimi/openai-completions transport may report usage at `choices[0].usage`;
 // the Anthropic transport reports its own top-level `usage`. Checks the
 // top-level shape first (present on both a plain OpenAI-style response and an
-// Anthropic response), falling back to the nested kimi quirk. Missing usage
-// entirely returns 0 (documented), never NaN.
+// Anthropic response), falling back to the nested kimi quirk whenever the
+// top-level shape carries no recognized field (never lets an empty top-level
+// `usage: {}` mask a populated nested one). Missing usage entirely returns 0
+// (documented), never NaN.
 export function perTurnTokenCost(response: unknown): number {
   if (!isRecord(response)) return 0;
   const topLevel = readUsageFields(response.usage);

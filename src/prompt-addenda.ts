@@ -144,10 +144,14 @@ export function buildKimiPromptAddendum(
 //     non-applying path — returning the unchanged prompt would still set
 //     systemPromptModified and defeat the session's reset-to-base self-clean
 //     (agent-session.ts:1401-1402).
-export function registerKimiPromptAddenda(pi: ExtensionAPI, state: KimiRuntimeState): void {
+export function registerKimiPromptAddenda(
+  pi: ExtensionAPI,
+  state: KimiRuntimeState,
+  catalog: readonly PromptAddendum[] = KIMI_PROMPT_ADDENDA,
+): void {
   pi.on("before_agent_start", (event: BeforeAgentStartEvent, ctx) => {
     if (ctx.model?.provider !== PROVIDER_ID) return undefined;
-    const addendum = buildKimiPromptAddendum(state.config, ctx.model);
+    const addendum = buildKimiPromptAddendum(state.config, ctx.model, catalog);
     if (addendum === undefined) return undefined;
     return { systemPrompt: `${event.systemPrompt}\n\n${addendum}` };
   });
