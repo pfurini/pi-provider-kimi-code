@@ -50,7 +50,7 @@ import {
   resolveKimiModelConfig,
 } from "./src/models.ts";
 import { discoverKimiModelMetadata } from "./src/catalog.ts";
-import { registerNativeKimiOverlay } from "./src/companion.ts";
+import { registerKimiProviderHooks, registerNativeKimiOverlay } from "./src/companion.ts";
 import {
   captureNativeSnapshotAndAssert,
   registerKimiOverrideProvider,
@@ -485,6 +485,10 @@ export function KimiCode(overrides?: KimiCodeConfigPatch): ExtensionFactory {
     };
     reloadEffectiveKimiRuntimeConfig(state, cwd, false);
     await registerKimiProvider(pi, state);
+    // WS-E: register the provider request/headers hooks once per factory
+    // (provider-scoped and idempotent, so they survive mode transitions without
+    // re-registration).
+    registerKimiProviderHooks(pi, state);
 
     registerConfiguredMoonshotTools(pi, state, { updateActiveTools: false });
 

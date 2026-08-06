@@ -29,8 +29,21 @@ export function resolveCacheRetention(value?: CacheRetention): CacheRetention {
   return "short";
 }
 
-export interface KimiPayloadContext {
+// Context for normalizeKimiPayload — every Kimi wire transform EXCEPT file
+// upload. This is the pure, idempotent unit the before_provider_request hook
+// delegates to (WS-E hook split). It reads no image blocks, so it commutes with
+// the upload step below.
+export interface NormalizeKimiPayloadContext {
   api: "anthropic-messages" | "openai-completions";
+  // Factory-owned tool-schema memo (WS-F). Omitted → a fresh per-call cache.
+  schemaCache?: ToolSchemaCache;
+  cacheKey?: string;
+  cacheRetention: CacheRetention;
+  reasoning?: ThinkingLevel;
+  modelConfig: KimiResolvedModelConfig;
+}
+
+export interface KimiPayloadContext extends NormalizeKimiPayloadContext {
   upload?: Uploader;
   uploadCacheScope?: string;
   // Factory-owned upload cache (WS-F): the content-addressed ms:// map, passed
@@ -38,12 +51,6 @@ export interface KimiPayloadContext {
   // never share upload results. Omitted → a fresh request-scoped Map (no
   // cross-request memoization).
   uploadCache?: Map<string, string>;
-  // Factory-owned tool-schema memo (WS-F). Omitted → a fresh per-call cache.
-  schemaCache?: ToolSchemaCache;
-  cacheKey?: string;
-  cacheRetention: CacheRetention;
-  reasoning?: ThinkingLevel;
-  modelConfig: KimiResolvedModelConfig;
 }
 
 export function isRecord(value: unknown): value is JsonRecord {
@@ -484,17 +491,24 @@ async function transformAnthropicPayloadFiles(
 // steps below testable with fixture payloads.
 // =============================================================================
 
+// Overlay orchestrator: runs file upload (step 2) then normalizeKimiPayload.
+//
+// Load-bearing commute invariant (WS-E / advisor #6): upload dispatch rewrites
+// ONLY image blocks (image_url/image → ms://); no step inside normalizeKimiPayload
+// reads or writes image blocks. So upload and normalizeKimiPayload commute —
+// running upload first then normalize (here) is identical to normalize alone
+// (the before_provider_request hook), which is exactly what makes the overlay's
+// fail-closed double application safe: the overlay normalizes, then the fork's
+// onProviderPayload fires the hook which normalizes again, idempotently.
+//
+// Step 1 (developer→system) now lives inside normalizeKimiPayload and therefore
+// runs AFTER upload. That is safe: its `{ ...msg, role: "system" }` shallow
+// clone shares the same `content` array reference upload mutated in place, so
+// upload's ms:// rewrites survive the role remap.
 export async function applyKimiPayloadMutations(
   payload: JsonRecord,
   ctx: KimiPayloadContext,
 ): Promise<void> {
-  // 1. Map unsupported roles: Kimi does not recognize "developer" (OpenAI-specific).
-  if (Array.isArray(payload.messages)) {
-    payload.messages = payload.messages.map((msg) =>
-      isRecord(msg) && msg.role === "developer" ? { ...msg, role: "system" } : msg,
-    );
-  }
-
   // 2. File upload dispatch (protocol-specific).
   if (ctx.upload) {
     const uploadCache = ctx.uploadCache ?? new Map<string, string>();
@@ -505,6 +519,24 @@ export async function applyKimiPayloadMutations(
       await transformAnthropicPayloadFiles(payload, ctx.upload, uploadCache, uploadCacheScope);
     }
   }
+  normalizeKimiPayload(payload, ctx);
+}
+
+// Every Kimi wire transform except file upload. Pure and idempotent: running it
+// twice is a no-op on the second pass (all steps are delete/rename/map/merge
+// stable under repetition). Returns the payload it normalized so the
+// before_provider_request hook can `return normalizeKimiPayload(payload, ctx)`.
+export function normalizeKimiPayload(
+  payload: JsonRecord,
+  ctx: NormalizeKimiPayloadContext,
+): JsonRecord {
+  // 1. Map unsupported roles: Kimi does not recognize "developer" (OpenAI-specific).
+  if (Array.isArray(payload.messages)) {
+    payload.messages = payload.messages.map((msg) =>
+      isRecord(msg) && msg.role === "developer" ? { ...msg, role: "system" } : msg,
+    );
+  }
+
   if (ctx.api === "openai-completions") {
     normalizeOpenAIAssistantToolCalls(payload);
     normalizeOpenAIToolSchemas(payload);
@@ -659,4 +691,6 @@ export async function applyKimiPayloadMutations(
       payload.tool_choice = isRecord(tc) ? { type: "auto" } : "auto";
     }
   }
+
+  return payload;
 }

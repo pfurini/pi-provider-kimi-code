@@ -63,9 +63,12 @@ import { DEFAULT_KIMI_CODE_CONFIG, type KimiResolvedModelConfig } from "./config
 import { NATIVE_KIMI_API, OVERRIDE_KIMI_API } from "./constants.ts";
 import { getKimiProviderHeaders } from "./device.ts";
 import {
+  type JsonRecord,
+  type KimiPayloadContext,
   type Uploader,
   applyKimiPayloadMutations,
   isRecord,
+  normalizeKimiPayload,
   resolveCacheRetention,
   uploadKimiFile,
 } from "./payload.ts";
@@ -202,6 +205,35 @@ export function resolveKimiApiKey(apiKey: string | undefined): string {
 // shapes; defined locally because ProviderHeaders is not exported on old pi.
 type HeaderMap = Record<string, string | null>;
 
+// Resolve the request's model config: the factory's resolved coding-model
+// config overlaid with the per-request model's own fields (context/max/input/
+// reasoning) and any discovered thinking capabilities riding on the model
+// object. Shared by the stream closure and the before_provider_request hook so
+// the two never drift on what modelConfig normalizeKimiPayload sees.
+export function buildKimiRequestModelConfig(
+  resolvedModel: KimiResolvedModelConfig,
+  model: Model<Api>,
+): KimiResolvedModelConfig {
+  const discoveredModel = model as Model<Api> & {
+    supportsThinkingType?: "only" | "no" | "both";
+    supportEfforts?: string[];
+    defaultEffort?: string;
+  };
+  return {
+    ...resolvedModel,
+    contextWindow: model.contextWindow,
+    maxTokens: model.maxTokens,
+    input: [...model.input],
+    reasoning: model.reasoning,
+    supportsThinkingType:
+      discoveredModel.supportsThinkingType ?? (model.reasoning ? undefined : "no"),
+    supportEfforts: discoveredModel.supportEfforts
+      ? [...discoveredModel.supportEfforts]
+      : undefined,
+    defaultEffort: discoveredModel.defaultEffort,
+  };
+}
+
 export function mergeKimiRequestHeaders(headers?: HeaderMap): HeaderMap {
   // Caller values override our Kimi defaults. Nulls are retained rather than
   // deleted so the suppression semantics reach pi-ai, which strips null
@@ -273,24 +305,7 @@ function streamKimi(
   )?.prompt_cache_key;
   const cacheKey = (typeof cacheKeyOverride === "string" && cacheKeyOverride) || options?.sessionId;
   const cacheRetention = resolveCacheRetention(options?.cacheRetention);
-  const discoveredModel = model as Model<Api> & {
-    supportsThinkingType?: "only" | "no" | "both";
-    supportEfforts?: string[];
-    defaultEffort?: string;
-  };
-  const modelConfig: KimiResolvedModelConfig = {
-    ...state.resolvedModel,
-    contextWindow: model.contextWindow,
-    maxTokens: model.maxTokens,
-    input: [...model.input],
-    reasoning: model.reasoning,
-    supportsThinkingType:
-      discoveredModel.supportsThinkingType ?? (model.reasoning ? undefined : "no"),
-    supportEfforts: discoveredModel.supportEfforts
-      ? [...discoveredModel.supportEfforts]
-      : undefined,
-    defaultEffort: discoveredModel.defaultEffort,
-  };
+  const modelConfig = buildKimiRequestModelConfig(state.resolvedModel, model);
   // Dispatch keys off the model's own canonical `api` — never a module-global
   // protocol flag, never a custom "kimi-*" id (WS-A item 1). Native Kimi
   // models are always "anthropic-messages"; kimi-override models are always
@@ -349,31 +364,46 @@ function streamKimi(
       }) as SimpleStreamOptions["headers"],
       onPayload: async (payload, modelData) => {
         let nextPayload: unknown = payload;
+        const payloadCtx: KimiPayloadContext = {
+          api: apiProtocol,
+          upload,
+          uploadCacheScope: token ? `${model.baseUrl}:${token}` : undefined,
+          uploadCache: state.uploadCache,
+          schemaCache: state.schemaCache,
+          cacheKey,
+          cacheRetention,
+          reasoning: options?.reasoning,
+          modelConfig,
+        };
+        const rewriteWireModelId = (p: JsonRecord): void => {
+          if (typeof wireModelId === "string" && wireModelId && p.model === "kimi-for-coding") {
+            p.model = wireModelId;
+          }
+        };
 
         if (isRecord(nextPayload)) {
-          await applyKimiPayloadMutations(nextPayload, {
-            api: apiProtocol,
-            upload,
-            uploadCacheScope: token ? `${model.baseUrl}:${token}` : undefined,
-            uploadCache: state.uploadCache,
-            schemaCache: state.schemaCache,
-            cacheKey,
-            cacheRetention,
-            reasoning: options?.reasoning,
-            modelConfig,
-          });
-          if (
-            typeof wireModelId === "string" &&
-            wireModelId &&
-            nextPayload.model === "kimi-for-coding"
-          ) {
-            nextPayload.model = wireModelId;
-          }
+          // First pass: upload (step 2) + normalize, so originalOnPayload (the
+          // fork's before_provider_request dispatch) receives an already-Kimi
+          // wire payload — the contract onPayload callers rely on.
+          await applyKimiPayloadMutations(nextPayload, payloadCtx);
+          rewriteWireModelId(nextPayload);
         }
 
         if (originalOnPayload) {
           const res = await originalOnPayload(nextPayload, modelData);
           if (res !== undefined) nextPayload = res;
+        }
+
+        // Second, fail-closed pass: the overlay has the final word on the wire,
+        // so no downstream before_provider_request hook — ours re-run with a
+        // reasoning-less ctx (which for an "only"-thinking model would otherwise
+        // clobber the effort the overlay chose), or a third party's — can leave
+        // the Kimi wire un-normalized. normalize is idempotent and upload
+        // already ran (ms:// blocks are skipped), so this only re-asserts the
+        // overlay's own ctx, never re-uploads.
+        if (isRecord(nextPayload)) {
+          normalizeKimiPayload(nextPayload, payloadCtx);
+          rewriteWireModelId(nextPayload);
         }
 
         return nextPayload;
