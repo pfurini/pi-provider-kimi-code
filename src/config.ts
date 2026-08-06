@@ -527,24 +527,18 @@ function validateServicesConfig(
   for (const name of KIMI_SERVICE_NAMES) {
     const entryPointer = `${pointer}/${name}`;
     const service = requireRecord(services[name] ?? {}, configPath, entryPointer);
-    // I4: raw service API keys must never be persisted — a `apiKey`/`key`
+    // I4: raw service API keys must never be persisted — an `apiKey`/`key`
     // field is rejected outright, naming `authRef` (env:VAR or a named Pi
     // credential) as the only supported way to point at a credential.
-    if (Object.hasOwn(service, "apiKey")) {
-      fail(
-        configPath,
-        `${entryPointer}/apiKey`,
-        "raw service API keys are not supported; use `authRef` " +
-          '("env:VAR" or a named Pi credential) instead',
-      );
-    }
-    if (Object.hasOwn(service, "key")) {
-      fail(
-        configPath,
-        `${entryPointer}/key`,
-        "raw service API keys are not supported; use `authRef` " +
-          '("env:VAR" or a named Pi credential) instead',
-      );
+    for (const rejectedKey of ["apiKey", "key"] as const) {
+      if (Object.hasOwn(service, rejectedKey)) {
+        fail(
+          configPath,
+          `${entryPointer}/${rejectedKey}`,
+          "raw service API keys are not supported; use `authRef` " +
+            '("env:VAR" or a named Pi credential) instead',
+        );
+      }
     }
     const entry: KimiServiceConfig = {};
     const baseUrl = requireOptionalNonEmptyString(
