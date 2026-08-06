@@ -19,7 +19,11 @@ export interface CorpusConversationTurn {
 
 export interface CorpusFailureSignature {
   kind: "regex";
+  // JavaScript RegExp source (validated to compile at load time — PCRE-style
+  // inline flags like "(?i)" are rejected by the constructor).
   pattern: string;
+  // Optional JavaScript RegExp flags (e.g. "i"); validated with the pattern.
+  flags?: string;
 }
 
 // Mirrors corpus/prompt-addenda/schema.json — kept in sync by hand (no
@@ -82,10 +86,24 @@ function requireFailureSignature(value: unknown, filePath: string): CorpusFailur
   if (value.kind !== "regex") {
     throw new CorpusCaseError(filePath, `expected "regex" at "failureSignature/kind"`);
   }
-  return {
-    kind: "regex",
-    pattern: requireString(value.pattern, filePath, "failureSignature/pattern"),
-  };
+  const pattern = requireString(value.pattern, filePath, "failureSignature/pattern");
+  const flags = value.flags;
+  if (flags !== undefined && typeof flags !== "string") {
+    throw new CorpusCaseError(filePath, `expected a string at "failureSignature/flags"`);
+  }
+  // The pattern must compile as a JavaScript RegExp: the runner and any future
+  // signature evaluator are JS, so a PCRE-only pattern (e.g. an inline "(?i)")
+  // committed to the corpus would otherwise crash the first consumer.
+  try {
+    new RegExp(pattern, flags);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new CorpusCaseError(
+      filePath,
+      `"failureSignature" is not a valid JavaScript regex: ${detail}`,
+    );
+  }
+  return flags === undefined ? { kind: "regex", pattern } : { kind: "regex", pattern, flags };
 }
 
 function validateCorpusCase(raw: unknown, filePath: string): CorpusCase {

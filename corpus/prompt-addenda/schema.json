@@ -55,7 +55,11 @@
         "kind": { "type": "string", "enum": ["regex"] },
         "pattern": {
           "type": "string",
-          "description": "Regex (matched against the model's response text) that signals the failure reproduced."
+          "description": "JavaScript RegExp source (matched against the model's response text) that signals the failure reproduced. Must compile with `new RegExp(pattern, flags)` — inline PCRE flags like (?i) are invalid; use \"flags\" instead."
+        },
+        "flags": {
+          "type": "string",
+          "description": "Optional JavaScript RegExp flags (e.g. \"i\" for case-insensitive matching)."
         }
       }
     },

@@ -17,7 +17,7 @@ default-enabled by itself — see the D9 rule below.
   "model": "k3",
   "targetAddendum": "<addendum-id or null>",
   "conversation": [{ "role": "user", "content": "..." }],
-  "failureSignature": { "kind": "regex", "pattern": "..." },
+  "failureSignature": { "kind": "regex", "pattern": "...", "flags": "i" },
   "example": true,
   "createdAt": "2026-08-06",
   "source": "manual"
@@ -33,7 +33,10 @@ default-enabled by itself — see the D9 rule below.
   does).
 - `conversation`: the minimal turn sequence that reproduces the failure.
 - `failureSignature`: a regex matched against the model's response text; a
-  match means the failure reproduced.
+  match means the failure reproduced. `pattern` must be valid JavaScript
+  RegExp source (`loadCorpus` rejects a case whose pattern does not compile —
+  PCRE-style inline flags like `(?i)` are invalid in JS); put flags in the
+  optional `flags` field instead.
 - `example`: `true` only on the committed `example-k3-repro.json`. Excluded
   from a live run unless `--include-examples` is passed — it exists purely so
   the loader is exercised end-to-end (offline tests, `loadCorpus`) without a

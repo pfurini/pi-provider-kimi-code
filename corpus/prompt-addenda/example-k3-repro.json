@@ -11,7 +11,8 @@
   ],
   "failureSignature": {
     "kind": "regex",
-    "pattern": "(?i)\\b(done|added|updated)\\b(?!.*\\btool\\b)"
+    "pattern": "\\b(done|added|updated)\\b(?!.*\\btool\\b)",
+    "flags": "i"
   },
   "example": true,
   "createdAt": "2026-08-06",

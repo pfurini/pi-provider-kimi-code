@@ -6,6 +6,8 @@
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
@@ -52,6 +54,65 @@ describe("loadCorpus", () => {
     assert.equal(example?.example, true);
     assert.ok(Array.isArray(example?.conversation) && example.conversation.length > 0);
     assert.equal(example?.failureSignature.kind, "regex");
+    // Pin that the committed corpus stays evaluatable in JS: the signature
+    // must compile as `new RegExp(pattern, flags)` (loadCorpus enforces this
+    // for every case; this assertion documents it against the shipped file).
+    assert.doesNotThrow(
+      () => new RegExp(example.failureSignature.pattern, example.failureSignature.flags),
+    );
+  });
+
+  it("rejects a case whose failureSignature is not a valid JavaScript regex", () => {
+    const dir = mkdtempSync(join(tmpdir(), "kimi-corpus-"));
+    // PCRE-style inline flag: valid in PCRE, a SyntaxError in JS RegExp.
+    writeFileSync(
+      join(dir, "k3-bad-regex.json"),
+      JSON.stringify({
+        ...makeCase({ id: "k3-bad-regex" }),
+        failureSignature: { kind: "regex", pattern: "(?i)\\bdone\\b" },
+      }),
+      "utf8",
+    );
+
+    assert.throws(
+      () => loadCorpus(dir),
+      (error: unknown) =>
+        error instanceof Error &&
+        error.name === "CorpusCaseError" &&
+        error.message.includes("failureSignature"),
+    );
+  });
+
+  it("round-trips optional failureSignature.flags and rejects invalid flags", () => {
+    const dir = mkdtempSync(join(tmpdir(), "kimi-corpus-"));
+    writeFileSync(
+      join(dir, "k3-flagged.json"),
+      JSON.stringify({
+        ...makeCase({ id: "k3-flagged" }),
+        failureSignature: { kind: "regex", pattern: "\\bdone\\b", flags: "i" },
+      }),
+      "utf8",
+    );
+
+    const [loaded] = loadCorpus(dir);
+    assert.deepEqual(loaded?.failureSignature, {
+      kind: "regex",
+      pattern: "\\bdone\\b",
+      flags: "i",
+    });
+
+    writeFileSync(
+      join(dir, "k3-bad-flags.json"),
+      JSON.stringify({
+        ...makeCase({ id: "k3-bad-flags" }),
+        failureSignature: { kind: "regex", pattern: "\\bdone\\b", flags: "Z" },
+      }),
+      "utf8",
+    );
+    assert.throws(
+      () => loadCorpus(dir),
+      (error: unknown) => error instanceof Error && error.name === "CorpusCaseError",
+    );
   });
 });
 

@@ -97,6 +97,16 @@ async function runCellLive(cell, apiKey) {
     },
     body: JSON.stringify(buildRequestBody(cell, systemPrompt)),
   });
+  // Abort on any non-2xx response instead of aggregating its error body as a
+  // zero-cost cell: a run with a bad credential or a server outage must fail
+  // loudly, never print a plausible all-zero report ("never fabricate
+  // results", README). Status only — never echo request headers.
+  if (!response.ok) {
+    throw new Error(
+      `case "${cell.case.id}" (${cell.transport}, addendum ${cell.addendum}): ` +
+        `HTTP ${response.status} ${response.statusText} from ${baseUrl}${path}`,
+    );
+  }
   return response.json();
 }
 
