@@ -1,6 +1,6 @@
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -104,37 +104,6 @@ function writeProjectTrust(agentDir: string, cwd: string, trusted = true): void 
     JSON.stringify({ [realpathSync(cwd)]: trusted }),
     "utf8",
   );
-}
-
-function withTempAuthFile(credential: Record<string, unknown>) {
-  const dir = tempDir("pi-kimi-auth");
-  writeFileSync(join(dir, "auth.json"), JSON.stringify({ [PROVIDER_ID]: credential }), "utf8");
-  const originalDir = process.env.PI_CODING_AGENT_DIR;
-  const originalKimiCodeHome = process.env.KIMI_CODE_HOME;
-  const originalKimiShareDir = process.env.KIMI_SHARE_DIR;
-  process.env.PI_CODING_AGENT_DIR = dir;
-  process.env.KIMI_CODE_HOME = join(dir, "no-kimi-code");
-  process.env.KIMI_SHARE_DIR = join(dir, "no-kimi-share");
-  return {
-    cleanup() {
-      rmSync(dir, { recursive: true, force: true });
-      if (originalDir === undefined) {
-        delete process.env.PI_CODING_AGENT_DIR;
-      } else {
-        process.env.PI_CODING_AGENT_DIR = originalDir;
-      }
-      if (originalKimiCodeHome === undefined) {
-        delete process.env.KIMI_CODE_HOME;
-      } else {
-        process.env.KIMI_CODE_HOME = originalKimiCodeHome;
-      }
-      if (originalKimiShareDir === undefined) {
-        delete process.env.KIMI_SHARE_DIR;
-      } else {
-        process.env.KIMI_SHARE_DIR = originalKimiShareDir;
-      }
-    },
-  };
 }
 
 const testPiCleanups: Array<() => Promise<void>> = [];
@@ -869,13 +838,20 @@ describe("kimi-override mode (plan PR 2, C6)", () => {
   // ctx.modelRegistry is not part of makePi()'s mock ExtensionAPI (Pi wires
   // it only on the real event context); a real native snapshot lets
   // registerKimiOverrideProvider's session_start branch run for real.
-  function nativeModelRegistryCtx(cwd: string) {
+  // getProviderAuth optionally resolves a bearer (plan PR 3) so a test can
+  // exercise the session_start-triggered catalog discovery re-attempt
+  // (index.ts) instead of it short-circuiting on "no credentials".
+  function nativeModelRegistryCtx(cwd: string, bearer?: string) {
     const nativeModels = kimiCodingProvider().getModels();
     return {
       cwd,
       modelRegistry: {
         getProvider: (id: string) =>
           id === PROVIDER_ID ? { getModels: () => nativeModels } : undefined,
+        getProviderAuth: async () =>
+          bearer
+            ? { auth: { headers: { Authorization: `Bearer ${bearer}` } }, source: "OAuth" }
+            : undefined,
       },
     };
   }
@@ -910,14 +886,10 @@ describe("kimi-override mode (plan PR 2, C6)", () => {
   it("catalog discovery failure never degrades the baseline: registration proceeds with the pure native clone", async () => {
     const cwd = tempDir("kimi-override-cwd");
     const { pi, providerConfigs, emit } = makePi();
-    const auth = withTempAuthFile({
-      type: "oauth",
-      access: "oauth-token",
-      refresh: "refresh-token",
-      expires: Date.now() + 60_000,
-    });
     const originalFetch = globalThis.fetch;
+    let fetchCalls = 0;
     globalThis.fetch = async () => {
+      fetchCalls++;
       throw new Error("network unreachable");
     };
 
@@ -925,14 +897,67 @@ describe("kimi-override mode (plan PR 2, C6)", () => {
       await withCwd(cwd, async () => {
         await KimiCode({ provider: { mode: "kimi-override" } })(pi);
         await kimiModelDiscoverySettled();
-        await emit("session_start", { reason: "startup" }, nativeModelRegistryCtx(cwd));
+        // A bearer lets session_start's discovery re-attempt (index.ts,
+        // plan PR 3) actually reach the network — proving this test
+        // exercises the network-unreachable catch path, not a short-circuit
+        // on missing credentials.
+        await emit(
+          "session_start",
+          { reason: "startup" },
+          nativeModelRegistryCtx(cwd, "oauth-token"),
+        );
+        // session_start's re-triggered discovery (index.ts) is fire-and-forget
+        // from the handler's own perspective — wait for it explicitly.
+        await kimiModelDiscoverySettled();
       });
     } finally {
       globalThis.fetch = originalFetch;
-      auth.cleanup();
     }
+    assert.ok(fetchCalls > 0, "expected discovery to actually attempt a network request");
 
     const models = providerConfigs.get(PROVIDER_ID)?.models ?? [];
     assert.deepEqual(models.map((model) => model.id).sort(), [...NATIVE_MODEL_IDS].sort());
+  });
+
+  it("session_start's re-triggered discovery actually reaches and re-registers the catalog (plan PR 3)", async () => {
+    const cwd = tempDir("kimi-override-cwd");
+    const { pi, providerConfigs, emit } = makePi();
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/v1/models")) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              { id: "kimi-for-coding", display_name: "Discovered Kimi", context_length: 999999 },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+
+    try {
+      await withCwd(cwd, async () => {
+        await KimiCode({ provider: { mode: "kimi-override" } })(pi);
+        await kimiModelDiscoverySettled();
+        await emit(
+          "session_start",
+          { reason: "startup" },
+          nativeModelRegistryCtx(cwd, "oauth-token"),
+        );
+        await kimiModelDiscoverySettled();
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    const models = providerConfigs.get(PROVIDER_ID)?.models ?? [];
+    const discovered = models.find((model) => model.id === "kimi-for-coding") as
+      | { name?: string; contextWindow?: number }
+      | undefined;
+    assert.equal(discovered?.name, "Discovered Kimi");
+    assert.equal(discovered?.contextWindow, 999999);
   });
 });

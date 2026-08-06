@@ -119,19 +119,22 @@ export async function readErrorBody(response: Response): Promise<string> {
   return response.text().catch(() => "");
 }
 
-// Consumes (or cancels) a response body that will never be read for its
-// content, so a 401/402/403/quota-exhausted response never leaves a dangling
-// stream behind before this helper retries or throws.
-async function drainResponseBody(response: Response): Promise<void> {
-  if (response.bodyUsed) return;
+// Consumes (or cancels) a response body that will never be read again, so a
+// 401/402/403/quota-exhausted response never leaves a dangling stream behind
+// before this helper retries or throws. Returns the drained text when it was
+// actually read (never when only cancelled), so a caller that needs the real
+// reason (auth-no-refresh — see below) can still surface it.
+async function drainResponseBody(response: Response): Promise<string | undefined> {
+  if (response.bodyUsed) return undefined;
   try {
-    await response.text();
+    return await response.text();
   } catch {
     try {
       response.body?.cancel();
     } catch {
       // Best-effort: the response is being discarded either way.
     }
+    return undefined;
   }
 }
 
@@ -169,9 +172,19 @@ export async function fetchWithAuthRetry(
   const errorClass = classifyKimiResponseError(response.status, undefined);
   if (errorClass !== "auth-refresh" && errorClass !== "auth-no-refresh") return response;
 
-  await drainResponseBody(response);
+  const bodyText = await drainResponseBody(response);
   if (errorClass === "auth-no-refresh") {
-    throw new Error(KIMI_LOGIN_REQUIRED_MESSAGE);
+    // 402/403 are classified auth-class (never refreshed) per the classifier
+    // contract, but the status alone does not mean the credential itself is
+    // bad — Moonshot also returns 403 for non-auth request-level refusals
+    // (e.g. a content-safety block on moonshot_fetch). Keep the classifier's
+    // "do not refresh" verdict, but lead with the real body instead of
+    // always claiming a login problem; /login kimi-coding is offered as a
+    // fallback, not the diagnosis.
+    throw new Error(
+      `Kimi Code rejected the request (${response.status}${bodyText ? `: ${bodyText}` : ""}). ` +
+        "If this is unexpected, sign in again with /login kimi-coding.",
+    );
   }
 
   const refreshed = await deps.refreshAccessToken(accessToken);

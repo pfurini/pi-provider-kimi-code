@@ -59,6 +59,7 @@ import {
   buildOverrideModels,
   discoverKimiModelMetadata,
   getKimiModelMetadata,
+  hasKimiModelMetadata,
   resolveKimiModelConfig,
 } from "./src/models.ts";
 import { assertKimiForkCapabilities } from "./src/fork-capabilities.ts";
@@ -554,6 +555,17 @@ export function KimiCode(overrides?: KimiCodeConfigPatch): ExtensionFactory {
       // through this one field (plan PR 3, D-A). Set it before anything
       // below that might read it.
       state.modelRegistry = ctx.modelRegistry;
+      // The factory-time startModelDiscovery call below always no-ops now:
+      // state.modelRegistry does not exist yet at factory time, so
+      // getKimiUsageToken has nothing to resolve through. Re-trigger once a
+      // registry is actually available, guarded so a session that already
+      // has a catalog never re-fetches on every session_start (plan PR 3).
+      if (
+        state.config.provider.mode === "kimi-override" &&
+        !hasKimiModelMetadata(state.modelExtras)
+      ) {
+        startModelDiscovery(pi, state);
+      }
       const projectTrusted = await isKimiProjectConfigApproved(ctx, ctx.cwd);
       applyEffectiveKimiRuntimeConfig(pi, state, ctx.cwd, {
         updateActiveTools: true,

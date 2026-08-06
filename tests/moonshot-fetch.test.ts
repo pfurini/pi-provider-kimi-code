@@ -177,13 +177,21 @@ describe("moonshot_fetch", () => {
     );
   });
 
-  it("403 is auth-class but never refreshed: surfaces the login-required message without retrying (plan PR 3, WS-D item 3)", async () => {
+  it("403 is auth-class but never refreshed: surfaces the real reason, not just a login prompt (plan PR 3, WS-D item 3)", async () => {
     let callCount = 0;
     const tool = buildMoonshotFetchTool({
       deps: {
         fetch: (async () => {
           callCount += 1;
-          return new Response("forbidden", { status: 403 });
+          // A real Moonshot fetch 403: a content-safety block, not a
+          // credential problem. The old behavior (classify → always throw
+          // "login again") would mislead the user here.
+          return new Response(
+            JSON.stringify({
+              error: { type: "security_risk", message: "This URL poses a security risk." },
+            }),
+            { status: 403 },
+          );
         }) as typeof fetch,
         getAccessToken: async () => "oauth-token",
         refreshAccessToken: async () => {
@@ -201,10 +209,9 @@ describe("moonshot_fetch", () => {
     );
 
     assert.equal(callCount, 1);
-    assert.match(
-      result.content[0].type === "text" ? result.content[0].text : "",
-      /\/login kimi-coding/,
-    );
+    const text = result.content[0].type === "text" ? result.content[0].text : "";
+    assert.match(text, /security_risk/, "the real reason must survive, not just a login prompt");
+    assert.match(text, /\/login kimi-coding/, "still offers /login as a fallback suggestion");
   });
 
   it("returns an error result without retrying local fetch on other non-2xx responses", async () => {

@@ -1052,6 +1052,62 @@ describe("streamSimpleKimi", () => {
     // the adaptive shape rather than {type:"enabled", keep}.
     assert.equal((payload.thinking as JsonRecord).type, "adaptive");
   });
+
+  it("bearer-mode 401 recovery retries with the refreshed bearer, never rewrites apiKey (plan PR 3, DoD line 646)", async () => {
+    const registry = {
+      async getProviderAuth(
+        _provider: string,
+        options?: { forceOAuthRefresh?: boolean; rejectedAccessToken?: string },
+      ) {
+        const token =
+          options?.forceOAuthRefresh && options.rejectedAccessToken === "stale-bearer"
+            ? "fresh-bearer"
+            : "stale-bearer";
+        return { auth: { headers: { Authorization: `Bearer ${token}` } }, source: "OAuth" };
+      },
+    };
+    setStoreResolvedKimiConfig({
+      model: defaultModelConfig,
+      protocol: "anthropic",
+      uploads: DEFAULT_KIMI_CODE_CONFIG.uploads,
+      modelRegistry: registry,
+    });
+
+    const requests: Array<{ authorization: string | null; hasApiKeyHeader: boolean }> = [];
+    const fakeFetch: typeof fetch = async (_input, init) => {
+      const headers = new Headers(init?.headers as HeadersInit | undefined);
+      requests.push({
+        authorization: headers.get("authorization"),
+        hasApiKeyHeader: headers.has("x-api-key"),
+      });
+      return new Response(
+        JSON.stringify({
+          error: { type: "invalid_authentication_error", message: "unauthorized" },
+        }),
+        { status: 401, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const stream = streamSimpleKimi(
+      streamModel(),
+      { messages: [] },
+      {
+        headers: { Authorization: "Bearer stale-bearer" },
+        fetch: fakeFetch,
+      },
+    );
+    await collectAsyncIterable(stream);
+
+    assert.equal(requests.length, 2, "expected the initial request plus exactly one retry");
+    assert.equal(requests[0]?.authorization, "Bearer stale-bearer");
+    assert.equal(requests[1]?.authorization, "Bearer fresh-bearer");
+    assert.equal(
+      requests[0]?.hasApiKeyHeader,
+      false,
+      "OAuth bearer must never ride as an apiKey/x-api-key header",
+    );
+    assert.equal(requests[1]?.hasApiKeyHeader, false);
+  });
 });
 
 describe("filterEmptyResponseStream", () => {
