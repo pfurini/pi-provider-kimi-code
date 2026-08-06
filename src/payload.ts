@@ -305,6 +305,31 @@ function isEffectivelyEmptyOpenAIContent(content: unknown): boolean {
   return true;
 }
 
+// $-prefixed tool name -> builtin_function declaration (no params); every other
+// tool is left for the schema adapter. Mirrors upstream convertKimiTool.
+function toKimiBuiltinIfPrefixed(tool: unknown): unknown {
+  if (!isRecord(tool)) return tool;
+  const fn = isRecord(tool.function) ? tool.function : undefined;
+  const name =
+    fn && typeof fn.name === "string"
+      ? fn.name
+      : typeof tool.name === "string"
+        ? tool.name
+        : undefined;
+  if (name !== undefined && name.startsWith("$")) {
+    return { type: "builtin_function", function: { name } };
+  }
+  return tool;
+}
+
+// Normalize a tools array for the kimi override transport: convert $-builtins,
+// then run the remaining OpenAI-shaped tools through the schema adapter.
+// Idempotent (a builtin stays a builtin; a normalized schema re-normalizes to
+// itself).
+function normalizeKimiTools(tools: unknown[], cache?: ToolSchemaCache): unknown[] {
+  return optimizeToolSchemas(tools.map(toKimiBuiltinIfPrefixed), cache);
+}
+
 function normalizeOpenAIAssistantToolCalls(payload: JsonRecord): void {
   if (!Array.isArray(payload.messages)) return;
   for (const message of payload.messages) {
@@ -418,12 +443,24 @@ export function normalizeKimiPayload(
     // 64-char tool-call-id cap (§4.4; R4) — history-wide, consistent across the
     // assistant tool_calls[].id and the tool result tool_call_id.
     normalizeKimiToolCallIds(payload);
-  }
-  // Tool-schema dialect normalization (deref + type completion) plus the
-  // size-safety dedup post-pass — the adapter's per-tool guard scopes it to
-  // OpenAI-shaped tools (`function.parameters`), so native anthropic tools
-  // (`input_schema`) pass through untouched.
-  if (Array.isArray(payload.tools)) {
+    // $-prefixed builtins -> builtin_function (no params), then schema-normalize
+    // the rest — mirrors upstream convertKimiTool (kimi.contrib.ts:127-142).
+    // Applies to top-level tools and mid-conversation message.tools (kimi
+    // deferredToolsMode; kimi.contrib.ts:256-258).
+    if (Array.isArray(payload.tools)) {
+      payload.tools = normalizeKimiTools(payload.tools, ctx.schemaCache);
+    }
+    if (Array.isArray(payload.messages)) {
+      for (const message of payload.messages) {
+        if (isRecord(message) && Array.isArray(message.tools)) {
+          message.tools = normalizeKimiTools(message.tools);
+        }
+      }
+    }
+  } else if (Array.isArray(payload.tools)) {
+    // Native anthropic tools carry `input_schema`, not `function.parameters`;
+    // the adapter's per-tool guard makes this a no-op there, but keep the pass
+    // so any OpenAI-shaped tool is still schema-normalized.
     payload.tools = optimizeToolSchemas(payload.tools, ctx.schemaCache);
   }
 

@@ -253,6 +253,82 @@ describe("applyKimiPayloadMutations", () => {
     assert.equal(properties.choice.type, undefined);
   });
 
+  it("converts $-prefixed tools to builtin_function and drops their params (openai)", async () => {
+    const payload: JsonRecord = {
+      messages: [{ role: "user", content: "hi" }],
+      tools: [
+        {
+          type: "function",
+          function: { name: "$web_search", parameters: { type: "object", properties: {} } },
+        },
+        {
+          type: "function",
+          function: { name: "read", parameters: { type: "object", properties: { p: {} } } },
+        },
+      ],
+    };
+
+    await applyKimiPayloadMutations(payload, baseCtx({ api: "openai-completions" }));
+
+    const tools = payload.tools as JsonRecord[];
+    assert.deepEqual(tools[0], { type: "builtin_function", function: { name: "$web_search" } });
+    // The non-$ tool is still schema-normalized (missing type back-filled).
+    const readFn = tools[1].function as JsonRecord;
+    const props = (readFn.parameters as JsonRecord).properties as Record<string, JsonRecord>;
+    assert.equal(props.p.type, "string");
+  });
+
+  it("normalizes mid-conversation message.tools the same way (openai)", async () => {
+    const payload: JsonRecord = {
+      messages: [
+        {
+          role: "user",
+          content: "hi",
+          tools: [
+            { type: "function", function: { name: "$rag", parameters: { type: "object" } } },
+            { type: "function", function: { name: "grep", parameters: { properties: { q: {} } } } },
+          ],
+        },
+      ],
+    };
+
+    await applyKimiPayloadMutations(payload, baseCtx({ api: "openai-completions" }));
+
+    const msgTools = (payload.messages as JsonRecord[])[0].tools as JsonRecord[];
+    assert.deepEqual(msgTools[0], { type: "builtin_function", function: { name: "$rag" } });
+    // The non-$ tool is schema-normalized (missing property type back-filled).
+    const grepParams = (msgTools[1].function as JsonRecord).parameters as JsonRecord;
+    const grepProps = grepParams.properties as Record<string, JsonRecord>;
+    assert.equal(grepProps.q.type, "string");
+  });
+
+  it("is idempotent for $-builtin conversion", async () => {
+    const payload: JsonRecord = {
+      messages: [{ role: "user", content: "hi" }],
+      tools: [
+        {
+          type: "function",
+          function: { name: "$web_search", parameters: { type: "object" } },
+        },
+      ],
+    };
+    await applyKimiPayloadMutations(payload, baseCtx({ api: "openai-completions" }));
+    const once = structuredClone(payload);
+    await applyKimiPayloadMutations(payload, baseCtx({ api: "openai-completions" }));
+    assert.deepEqual(payload, once);
+  });
+
+  it("does not convert $-named tools on the native anthropic path", async () => {
+    const payload: JsonRecord = {
+      messages: [{ role: "user", content: "hi" }],
+      tools: [{ name: "$literal", input_schema: { type: "object" } }],
+    };
+    await applyKimiPayloadMutations(payload, baseCtx({ api: "anthropic-messages" }));
+    const tools = payload.tools as JsonRecord[];
+    assert.equal(tools[0].type, undefined);
+    assert.equal(tools[0].name, "$literal");
+  });
+
   it("uploads inline base64 images in anthropic payloads and rewrites source type to 'url'", async () => {
     const upload = async () => "ms://anthropic-id";
     const payload: JsonRecord = {
