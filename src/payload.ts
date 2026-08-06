@@ -451,6 +451,11 @@ async function transformOpenAIPayloadFiles(
 }
 
 function isEffectivelyEmptyOpenAIContent(content: unknown): boolean {
+  // pi-ai serializes an assistant tool-call message with no text as
+  // `content: null`; upstream's kimi trait deletes the key outright
+  // (kimi.contrib.ts convertMessage). Treat null/undefined as empty so the
+  // omission matches the oracle, not just the empty-string/empty-array shapes.
+  if (content === null || content === undefined) return true;
   if (typeof content === "string") return content.trim() === "";
   if (!Array.isArray(content)) return false;
   for (const part of content) {

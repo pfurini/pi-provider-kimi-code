@@ -219,6 +219,28 @@ describe("applyKimiPayloadMutations", () => {
     assert.equal(messages[0]?.content, undefined);
   });
 
+  it("drops null assistant content when OpenAI tool calls are present (pi-ai shape; oracle-verified)", async () => {
+    // pi-ai's openai-completions serializer emits `content: null` (not an empty
+    // string/array) for an assistant tool-call message with no text. Upstream's
+    // kimi trait deletes the key; the overlay must match (WS-E I8 caught this).
+    const payload: JsonRecord = {
+      messages: [
+        {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            { id: "call-1", type: "function", function: { name: "x", arguments: "{}" } },
+          ],
+        },
+      ],
+    };
+
+    await applyKimiPayloadMutations(payload, baseCtx({ api: "openai-completions" }));
+
+    const messages = payload.messages as JsonRecord[];
+    assert.equal("content" in messages[0]!, false, "null content key is deleted, not left as null");
+  });
+
   it("fills missing OpenAI tool parameter schema types", async () => {
     const payload: JsonRecord = {
       messages: [{ role: "user", content: "hi" }],
