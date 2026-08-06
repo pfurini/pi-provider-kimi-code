@@ -273,14 +273,23 @@ describe("live E2E matrix (opt-in, package-level, kimi-override matrix + native 
       method: "POST",
       headers: { Authorization: `Bearer ${auth!.token}`, "Content-Type": "application/json" },
       body: JSON.stringify({
-        model: "kimi-for-coding",
+        // Live findings 2026-08-06, probed at the wire: (1) mid-conversation
+        // tool declarations ride on a system-role message carrying no content
+        // (kimi.ts:185-193 at the pin; a user-role carrier draws 400 "message
+        // tools ... must be used with role 'system'") — exactly what Pi's
+        // serializer emits for deferredToolsMode:"kimi"
+        // (openai-completions.ts:1294-1299); (2) the shape is accepted on k3
+        // but BOTH K2.7 models (kimi-for-coding, kimi-for-coding-highspeed)
+        // reject any messages[].tools with 400 "tokenization failed" — K3 is
+        // the plan's reliability bar, so k3 carries this contract probe; the
+        // K2.7 limitation is a server-side capability gap to watch.
+        model: "k3",
         max_tokens: 16,
+        tools: [toolDef],
         messages: [
-          // Upstream contract (kimi.ts:185-193 at the pin; the server 400
-          // "message tools ... must be used with role 'system'" confirms it):
-          // mid-conversation tool declarations ride on a system-role message
-          // carrying no content — exactly what Pi's serializer emits for
-          // deferredToolsMode:"kimi" (openai-completions.ts:1294-1299).
+          { role: "system", content: "You are a helpful assistant." },
+          { role: "user", content: "Say hi" },
+          { role: "assistant", content: "hi" },
           { role: "system", tools: [toolDef] },
           { role: "user", content: "Reply with the single word: ok" },
         ],
@@ -306,10 +315,14 @@ describe("live E2E matrix (opt-in, package-level, kimi-override matrix + native 
     const { uploadKimiFile } = await import("../src/payload.ts");
     const auth = await resolveKimiAuth(envRegistry(), "chat-upload");
 
-    // A 64x64 solid-color PNG, uploaded with a threshold of 1 byte so the
-    // compression path always engages regardless of the source image size.
+    // A 64x64 solid-color PNG (jimp-encoded), uploaded with a threshold of
+    // 1 byte so the compression path always engages regardless of source size.
+    // Live finding 2026-08-06: the previous hand-crafted minimal PNG here
+    // (empty-ish IDAT) drew a content-specific 500 from /files even via a
+    // bare fetch, while any well-formed PNG/JPEG up to 12 MiB uploads fine —
+    // keep this fixture a real encoder's output.
     const PNG_64 =
-      "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAI0lEQVR4nO3BAQ0AAADCoPdPbQ43oAAAAAAAAAAAAAAAAHgaKAAAAWdcyBIAAAAASUVORK5CYII=";
+      "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAe0lEQVR4AeXBAQEAIAyAME4lO9nJtD4I25z7PmESJ3ESJ3ESJ3ESJ3ESJ3ESJ3ESJ3ESJ3ESJ3ESJ3ESJ3ESJ3ESJ3ESJ3ESJ3ESJ3ESJ3ESJ3ESJ3ESJ3ESJ3ESJ3ESJ3ESJ3ESJ3ESJ3ESJ3ESJ3ESJ3ESJ3ESJ3EStx7tArE71M2uAAAAAElFTkSuQmCC";
     const id = await uploadKimiFile(auth!.token, "image/png", PNG_64, 1);
     assert.ok(typeof id === "string" && id.length > 0, `upload returned an id: ${id}`);
   });
@@ -343,7 +356,7 @@ describe("live E2E matrix (opt-in, package-level, kimi-override matrix + native 
     );
     assert.ok(
       result.details && typeof result.details === "object",
-      "moonshot_fetch returned content",
+      `moonshot_fetch returned content — tool result: ${JSON.stringify(result).slice(0, 400)}`,
     );
   });
 
