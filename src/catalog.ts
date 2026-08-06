@@ -11,7 +11,7 @@ import type { ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 import type { KimiWireProtocol } from "./constants.ts";
 import { NATIVE_KIMI_API, getBaseUrl, getDefaultBaseUrl } from "./constants.ts";
 import { resolveKimiIdentityHeaders } from "./device.ts";
-import { drainResponseBody } from "./auth.ts";
+import { drainResponseBody, forceRefreshKimiAuth } from "./auth.ts";
 import {
   applyKimiOAuthExtrasToModel,
   buildOverrideModels,
@@ -278,28 +278,55 @@ export function createKimiRefreshModels(
     const url = getModelsUrl();
     if (!isOfficialKimiModelsUrl(url)) return cachedModels;
 
-    // Step 4d: conditional fetch, combined-signal timeout.
+    // Step 4d: conditional fetch, combined-signal timeout. The deadline is
+    // shared across the initial attempt and the Step 5 401-forced-refresh
+    // retry below (mirrors src/usage.ts's fetchKimiUsageSnapshot template) —
+    // a retry must stay bounded by CATALOG_TIMEOUT_MS too, not just by
+    // context.signal, or a hanging retry would outlive the intended budget.
     const timeoutController = new AbortController();
     const timeout = setTimeout(() => timeoutController.abort(), CATALOG_TIMEOUT_MS);
     timeout.unref?.();
     const signal = AbortSignal.any([context.signal, timeoutController.signal]);
     const identity = resolveKimiIdentityHeaders(state.config.provider.identityHeaders, "catalog");
-    const headers: Record<string, string> = {
-      ...identity,
-      Authorization: `Bearer ${token}`,
-      Accept: "application/json",
-    };
-    if (!context.force) {
-      if (context.stored?.etag) {
-        headers["If-None-Match"] = context.stored.etag;
-      } else if (context.stored?.lastModified !== undefined) {
-        headers["If-Modified-Since"] = new Date(context.stored.lastModified).toUTCString();
+    const doFetch = (bearer: string): Promise<Response> => {
+      const headers: Record<string, string> = {
+        ...identity,
+        Authorization: `Bearer ${bearer}`,
+        Accept: "application/json",
+      };
+      if (!context.force) {
+        if (context.stored?.etag) {
+          headers["If-None-Match"] = context.stored.etag;
+        } else if (context.stored?.lastModified !== undefined) {
+          headers["If-Modified-Since"] = new Date(context.stored.lastModified).toUTCString();
+        }
       }
-    }
+      return fetch(url, { signal, headers });
+    };
 
     let response: Response;
     try {
-      response = await fetch(url, { signal, headers });
+      response = await doFetch(token);
+
+      // Step 5 (WS-D item 3): catalog 401 ONLY is a refreshable auth error.
+      // 402/403 stay auth-class without a refresh (classifyKimiResponseError)
+      // and fall straight through to the generic !response.ok branch below,
+      // unchanged. quota-429 is likewise untouched by this branch.
+      if (response.status === 401) {
+        // The 401 body must never be left dangling, whether or not a
+        // refresh is even attempted below.
+        await drainResponseBody(response);
+        const rejectedToken = token;
+        const refreshed = await forceRefreshKimiAuth(state.modelRegistry, rejectedToken, {
+          signal,
+        });
+        // forceRefreshKimiAuth already returns null unless the store
+        // rotated to a token DIFFERENT from rejectedToken, so "retry only
+        // if the credential differs" is enforced by its contract — no extra
+        // comparison needed here.
+        if (!refreshed) return cachedModels;
+        response = await doFetch(refreshed);
+      }
     } catch {
       // abort / timeout / network throw: keep the last valid snapshot (§6).
       return cachedModels;

@@ -29,6 +29,60 @@ import { applyKimiOAuthExtrasToModel, buildOverrideModels } from "../src/models.
 import type { KimiRuntimeState } from "../src/runtime-state.ts";
 import { createToolSchemaCache } from "../src/tool-schema.ts";
 
+// Mirrors FakeOAuthRegistry in tests/error-contracts.test.ts:96 (same
+// rejectedAccessToken short-circuit + serialized-queue design). Kept as a
+// local copy rather than imported: node's test runner treats each
+// tests/*.test.ts file as its own module graph, and importing another test
+// file would re-register (and re-run) its describe/it blocks under this
+// file too.
+class FakeOAuthRegistry {
+  private readonly initialToken: string;
+  private token: string;
+  private generation = 0;
+  private queue: Promise<unknown> = Promise.resolve();
+  refreshNetworkCalls = 0;
+  // Step 2 pin: forcing a refresh through this fake only ever rotates the
+  // OAuth token — it never mutates a stored api_key credential, mirroring
+  // the fork's real getProviderAuth (an api_key credential has nothing to
+  // refresh).
+  rotatesOAuthOnly = false;
+
+  constructor(initialToken = "tok-0") {
+    this.initialToken = initialToken;
+    this.token = initialToken;
+  }
+
+  async getProviderAuth(
+    _provider: string,
+    options?: { forceOAuthRefresh?: boolean; rejectedAccessToken?: string; signal?: AbortSignal },
+  ): Promise<{ auth: { headers: { Authorization: string } }; source: string }> {
+    options?.signal?.throwIfAborted();
+    if (!options?.forceOAuthRefresh) {
+      return { auth: { headers: { Authorization: `Bearer ${this.token}` } }, source: "OAuth" };
+    }
+    if (this.rotatesOAuthOnly) {
+      // Stand-in for "the store holds an api_key credential; a forced OAuth
+      // refresh has nothing to rotate" — hand back the same token untouched.
+      return { auth: { headers: { Authorization: `Bearer ${this.token}` } }, source: "OAuth" };
+    }
+    const run = this.queue.then(async () => {
+      options.signal?.throwIfAborted();
+      if (options.rejectedAccessToken !== this.token) {
+        return this.token; // another caller already rotated it — short-circuit
+      }
+      this.refreshNetworkCalls++;
+      this.generation++;
+      // Derived from the initial token (not a bare "tok-<n>" literal) so a
+      // custom initialToken can never collide with a rotated value.
+      this.token = `${this.initialToken}-r${this.generation}`;
+      return this.token;
+    });
+    this.queue = run.catch(() => undefined);
+    const token = await run;
+    return { auth: { headers: { Authorization: `Bearer ${token}` } }, source: "OAuth" };
+  }
+}
+
 type FetchCall = { url: string; init?: RequestInit };
 
 function mockFetch(responder: (call: FetchCall) => Response | Promise<Response>) {
@@ -420,6 +474,134 @@ describe("createKimiRefreshModels — online refresh (allowNetwork:true)", () =>
     await refreshModels(context);
 
     assert.equal(mock.calls.length, 0);
+  });
+});
+
+describe("createKimiRefreshModels — 401 forced refresh (Step 2)", () => {
+  it("401 then success: forces one refresh, retries once with the rotated token", async () => {
+    const registry = new FakeOAuthRegistry("tok-1");
+    const state = makeState({
+      modelRegistry: registry as unknown as KimiRuntimeState["modelRegistry"],
+    });
+    const refreshModels = createKimiRefreshModels(state);
+    let call = 0;
+    mock = mockFetch(() => {
+      call++;
+      if (call === 1) return jsonResponse({ error: "unauthorized" }, 401);
+      return jsonResponse(catalogBody([{ id: "kimi-for-coding", display_name: "Rotated Live" }]));
+    });
+    const { context, publishCalls } = fakeContext({ allowNetwork: true, force: true });
+
+    await refreshModels(context);
+
+    assert.equal(mock.calls.length, 2, "exactly two fetches: the 401 and the retry");
+    const retryHeaders = mock.calls[1]?.init?.headers as Record<string, string>;
+    assert.equal(retryHeaders.Authorization, "Bearer tok-1-r1");
+    assert.equal(registry.refreshNetworkCalls, 1);
+    assert.equal(publishCalls.length, 1, "the 200 retry response is persisted/published");
+    assert.equal(state.catalogSource, "live");
+    assert.equal(state.modelExtras.modelDisplay, "Rotated Live");
+  });
+
+  it("401, refresh yields no new token: one fetch, no retry, cached, no persist", async () => {
+    const registry = new FakeOAuthRegistry("tok-1");
+    registry.rotatesOAuthOnly = true;
+    const state = makeState({
+      modelRegistry: registry as unknown as KimiRuntimeState["modelRegistry"],
+    });
+    const refreshModels = createKimiRefreshModels(state);
+    const response = jsonResponse({ error: "unauthorized" }, 401);
+    mock = mockFetch(() => response);
+    const { context, publishCalls } = fakeContext({ allowNetwork: true, force: true });
+
+    await refreshModels(context);
+
+    assert.equal(mock.calls.length, 1, "no retry once the refresh yields the same token");
+    assert.equal(response.bodyUsed, true, "the 401 body is drained even when no retry follows");
+    assert.equal(publishCalls.length, 0);
+  });
+
+  it("401 with no registry (backward-compat): one fetch, no retry, cached, drained", async () => {
+    const state = makeState();
+    const refreshModels = createKimiRefreshModels(state);
+    const response = jsonResponse({ error: "unauthorized" }, 401);
+    mock = mockFetch(() => response);
+    const { context, publishCalls } = fakeContext({ allowNetwork: true, force: true });
+
+    await refreshModels(context);
+
+    assert.equal(mock.calls.length, 1);
+    assert.equal(response.bodyUsed, true);
+    assert.equal(publishCalls.length, 0);
+  });
+
+  it("api_key credential 401 does not rotate: one fetch, no retry, cached", async () => {
+    const registry = new FakeOAuthRegistry("k-1");
+    registry.rotatesOAuthOnly = true;
+    const state = makeState({
+      modelRegistry: registry as unknown as KimiRuntimeState["modelRegistry"],
+    });
+    const refreshModels = createKimiRefreshModels(state);
+    mock = mockFetch(() => jsonResponse({ error: "unauthorized" }, 401));
+    const { context, publishCalls } = fakeContext({
+      allowNetwork: true,
+      force: true,
+      credential: { type: "api_key", key: "k-1" },
+    });
+
+    await refreshModels(context);
+
+    assert.equal(mock.calls.length, 1);
+    assert.equal(publishCalls.length, 0);
+  });
+
+  it("402 and 403 do not call the registry (no refresh attempted)", async () => {
+    for (const status of [402, 403]) {
+      const registry = new FakeOAuthRegistry("tok-1");
+      const state = makeState({
+        modelRegistry: registry as unknown as KimiRuntimeState["modelRegistry"],
+      });
+      const refreshModels = createKimiRefreshModels(state);
+      const response = jsonResponse({ error: "nope" }, status);
+      mock = mockFetch(() => response);
+      const { context, publishCalls } = fakeContext({ allowNetwork: true, force: true });
+
+      await refreshModels(context);
+
+      assert.equal(mock.calls.length, 1, `status ${status}: exactly one fetch, no retry`);
+      assert.equal(registry.refreshNetworkCalls, 0, `status ${status}: no forced refresh`);
+      assert.equal(response.bodyUsed, true);
+      assert.equal(publishCalls.length, 0);
+      mock.restore();
+    }
+  });
+
+  it("retry keeps a deadline: a 401 followed by a hanging retry is aborted, cached kept", async () => {
+    const registry = new FakeOAuthRegistry("tok-1");
+    const state = makeState({
+      modelRegistry: registry as unknown as KimiRuntimeState["modelRegistry"],
+    });
+    const refreshModels = createKimiRefreshModels(state);
+    let call = 0;
+    mock = mockFetch(({ init }) => {
+      call++;
+      if (call === 1) return jsonResponse({ error: "unauthorized" }, 401);
+      // The retry never resolves on its own — only the shared deadline
+      // (stood in here via a short caller signal, same technique as the
+      // existing "timeout" test) can end it.
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+      });
+    });
+    const { context, publishCalls } = fakeContext({ allowNetwork: true, force: true });
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 5);
+    (context as { signal: AbortSignal }).signal = controller.signal;
+
+    await refreshModels(context);
+
+    assert.equal(mock.calls.length, 2, "the retry was attempted and then aborted");
+    assert.equal(publishCalls.length, 0);
   });
 });
 
