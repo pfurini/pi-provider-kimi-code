@@ -719,6 +719,38 @@ describe("applyKimiPayloadMutations", () => {
     assert.equal(messages[0]?.reasoning_content, "");
   });
 
+  it("echoes the ctx reasoning key when back-filling preserved-thinking history (R2)", async () => {
+    const payload: JsonRecord = {
+      messages: [
+        {
+          role: "assistant",
+          tool_calls: [
+            { id: "call-1", type: "function", function: { name: "read", arguments: "{}" } },
+          ],
+        },
+        { role: "tool", tool_call_id: "call-1", content: "ok" },
+      ],
+    };
+
+    const ctx = baseCtx({
+      api: "openai-completions",
+      reasoning: "high",
+      reasoningKey: "reasoning",
+      modelConfig: { ...defaultModelConfig, thinkingKeep: "all" },
+    });
+    await applyKimiPayloadMutations(payload, ctx);
+
+    const messages = payload.messages as JsonRecord[];
+    // The dialect key is echoed; the default literal is never written.
+    assert.equal(messages[0]?.reasoning, "");
+    assert.equal(messages[0]?.reasoning_content, undefined);
+
+    // Idempotent: the overlay's fail-closed second pass is a no-op.
+    await applyKimiPayloadMutations(payload, ctx);
+    assert.equal((payload.messages as JsonRecord[])[0]?.reasoning, "");
+    assert.equal((payload.messages as JsonRecord[])[0]?.reasoning_content, undefined);
+  });
+
   it("renames deprecated max_tokens to max_completion_tokens on OpenAI path", async () => {
     const payload: JsonRecord = {
       messages: [{ role: "user", content: "hi" }],

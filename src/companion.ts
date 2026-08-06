@@ -55,6 +55,7 @@ function buildNormalizeCtx(
     api: model.api === OVERRIDE_KIMI_API ? "openai-completions" : "anthropic-messages",
     schemaCache: state.schemaCache,
     cacheRetention: resolveCacheRetention(undefined),
+    reasoningKey: state.reasoningKey,
     modelConfig: buildKimiRequestModelConfig(state.resolvedModel, model),
   };
 }

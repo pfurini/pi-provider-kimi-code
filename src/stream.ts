@@ -401,6 +401,7 @@ function streamKimi(
           cacheKey,
           cacheRetention,
           reasoning: options?.reasoning,
+          reasoningKey: state.reasoningKey,
           modelConfig,
           imageMaxEdgePx: state.config.image.max_edge_px,
           signal: options?.signal,

@@ -539,6 +539,9 @@ export function KimiCode(overrides?: KimiCodeConfigPatch): ExtensionFactory {
       overrides,
       uploadCache: new Map(),
       schemaCache: createToolSchemaCache(),
+      // Vendored DEFAULT_REASONING_KEY (reasoning-key.ts @ pin 7c919f0376); the
+      // §8 `post` middleware may later flip it per observed endpoint (R2).
+      reasoningKey: "reasoning_content",
       registersProvider: true,
     };
     reloadEffectiveKimiRuntimeConfig(state, cwd, false);
@@ -612,6 +615,7 @@ export function KimiTools(overrides?: KimiCodeConfigPatch): ExtensionFactory {
       overrides,
       uploadCache: new Map(),
       schemaCache: createToolSchemaCache(),
+      reasoningKey: "reasoning_content",
       registersProvider: false,
     };
     reloadEffectiveKimiRuntimeConfig(state, cwd, false);

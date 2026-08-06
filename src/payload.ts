@@ -51,6 +51,13 @@ export interface NormalizeKimiPayloadContext {
   cacheKey?: string;
   cacheRetention: CacheRetention;
   reasoning?: ThinkingLevel;
+  // Outbound reasoning/thinking wire key echoed back to preserved-thinking Kimi
+  // endpoints (R2). Per-factory, threaded from KimiRuntimeState.reasoningKey.
+  // Omitted → "reasoning_content" (the vendored DEFAULT_REASONING_KEY at pin
+  // 7c919f0376; src/vendor/kimi-code/kosong/provider/bases/openai/reasoning-key.ts).
+  // True inbound observation (flipping this to "reasoning") is deferred to the
+  // §8 `post` response-stream middleware; today it is always the default.
+  reasoningKey?: string;
   modelConfig: KimiResolvedModelConfig;
 }
 
@@ -779,9 +786,12 @@ export function normalizeKimiPayload(
   }
 
   // Preserved-thinking Kimi endpoints require every replayed assistant turn to
-  // carry reasoning_content, including turns whose reasoning delta was empty.
+  // carry the reasoning field, including turns whose reasoning delta was empty.
   // pi-ai drops empty thinking blocks while building Chat Completions history,
   // so restore the explicit empty field after the final thinking mode is known.
+  // The wire key is the per-factory dialect (R2): default "reasoning_content"
+  // resolved here so an absent ctx.reasoningKey can never change behavior (B4
+  // fail-closed) — Moonshot Kimi speaks "reasoning_content" today.
   if (
     ctx.api === "openai-completions" &&
     isRecord(payload.thinking) &&
@@ -789,13 +799,14 @@ export function normalizeKimiPayload(
     payload.thinking.keep === "all" &&
     Array.isArray(payload.messages)
   ) {
+    const reasoningKey = ctx.reasoningKey ?? "reasoning_content";
     for (const message of payload.messages) {
       if (
         isRecord(message) &&
         message.role === "assistant" &&
-        message.reasoning_content === undefined
+        message[reasoningKey] === undefined
       ) {
-        message.reasoning_content = "";
+        message[reasoningKey] = "";
       }
     }
   }

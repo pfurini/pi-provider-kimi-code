@@ -69,28 +69,43 @@ not-yet-consumed vendored file (e.g. the oauth pair for D5) can rely on
 - `extractReasoning(source, explicitKey?): { key; value } | undefined`.
 - `class ReasoningKeyDialect` — `observe(source)` learns the inbound key,
   `outboundKey()` echoes it (explicit ?? detected ?? default). No imports.
-  **Intended consumer:** `src/payload.ts` would replace the hard-coded
-  `"reasoning_content"` echo literal with a per-factory `dialect.outboundKey()`.
 
-  **Blocker — not runtime-loadable under strip-only (deferred, R2).**
-  `reasoning-key.ts` uses a TypeScript *parameter property*
-  (`constructor(private readonly _explicitKey?: string)`), which Node's
+  **Outbound echo — WIRED (R2, as-built).** `src/payload.ts`'s preserved-thinking
+  back-fill no longer hard-codes `"reasoning_content"`; it reads the per-factory
+  `reasoningKey` threaded through `NormalizeKimiPayloadContext` from
+  `KimiRuntimeState.reasoningKey` (seeded to the vendored `DEFAULT_REASONING_KEY`
+  at both factory sites, resolved to the same default at the read site so an
+  absent field is fail-closed, B4). The seam is per-factory (never module-global,
+  plan §667-669), so the §8 `post` middleware can later set it per observed
+  endpoint without touching the payload code. Behaviorally identical today
+  (`DEFAULT_REASONING_KEY === "reasoning_content"`, the only key Moonshot Kimi
+  speaks). We deliberately do NOT instantiate `ReasoningKeyDialect`: threading a
+  plain string keeps a single source of truth and avoids a strip-unsafe import
+  (below), and today `_detected` would always be undefined anyway (observe is
+  never called with a response body).
+
+  **`ReasoningKeyDialect` class not runtime-loadable under strip-only (deferred
+  contract test, R2 item (a)).** `reasoning-key.ts` uses a TypeScript *parameter
+  property* (`constructor(private readonly _explicitKey?: string)`), which Node's
   type-strip loader rejects at import time (`ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX:
   TypeScript parameter property is not supported in strip-only mode`) — the same
   loader the verification gate uses (`node --test tests/*.test.ts`). Because the
-  vendored file must stay byte-verbatim (I9), the `ReasoningKeyDialect` class
-  cannot be instantiated at runtime until this package ships a transpile step
-  (the other three agent-core-v2 vendored files are strip-safe and ARE consumed
-  at runtime). The file is vendored for provenance and byte-drift detection; its
-  behavior is contract-tested by bytes, not by import.
+  vendored file must stay byte-verbatim (I9), the class cannot be imported to
+  contract-test `observe`/`outboundKey` directly (§10's "reasoning-key dialect"
+  contract row) until this package ships a transpile step OR the §8 `post`
+  response-stream middleware supersedes it. Adding an in-test esbuild transform
+  is rejected: esbuild is not in `node_modules` (the oracle downloads it
+  ephemerally and keeps it OUT of the core gate), so an in-gate transpile would
+  make `node --test` depend on a network fetch. Until then, drift on this file's
+  logic is caught by the SHA-256 byte assertion in `tests/vendor-drift.test.ts`,
+  not by a behavioral import.
 
-  This is on top of the observation deferral: `StreamOptions.onResponse` /
-  `after_provider_response` expose only `{status, headers}`, never the response
-  body, so the overlay cannot learn which key the server sent. The current
-  hard-coded `"reasoning_content"` echo is already the correct §4.4 behavior
-  against the real Kimi server (`DEFAULT_REASONING_KEY` is `reasoning_content`);
-  both the outbound dialect wiring and inbound observation belong to the §8
-  `post` response-stream middleware that retires the overlay.
+  **Inbound observation — deferred (R2, fork post-work).**
+  `StreamOptions.onResponse` / `after_provider_response` expose only
+  `{status, headers}`, never the response body, so the overlay cannot learn which
+  key the server sent. True observation (flipping `reasoningKey` to `"reasoning"`
+  for a peer that speaks it) belongs to the §8 `post` response-stream middleware
+  that retires the overlay.
 
 ## `oauth/identity.ts` and `oauth/constants.ts`
 

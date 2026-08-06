@@ -40,6 +40,14 @@ export interface KimiRuntimeState {
   // route through the fork's composed default stream function, WS-P). The
   // sole entry point for every auth-consuming call in this file.
   modelRegistry?: ModelRegistry;
+  // Outbound reasoning/thinking wire key echoed to preserved-thinking Kimi
+  // endpoints (R2). Per-factory (never module-global, plan §667-669), so
+  // interleaved factories/endpoints cannot cross-contaminate the dialect.
+  // Seeded to the vendored DEFAULT_REASONING_KEY ("reasoning_content", pin
+  // 7c919f0376) at construction; true inbound observation that would flip it to
+  // "reasoning" is the §8 `post` response-stream middleware, deferred. Omitted →
+  // normalizeKimiPayload resolves the same default at the read site (fail-closed).
+  reasoningKey?: string;
   // Last `x-trace-id` response header captured off the streaming path (R3),
   // for surfacing in settings-ui/error troubleshooting (the surface lands in a
   // later WS-I PR; the capture lives here). Last-write-wins: a 401→refresh→retry
