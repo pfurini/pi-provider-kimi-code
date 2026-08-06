@@ -144,59 +144,112 @@ describe("live E2E matrix (opt-in, package-level, kimi-override matrix + native 
   it("multi-turn tool continuation", { skip }, async () => {
     const { resolveKimiAuth } = await import("../src/auth.ts");
     const { normalizeKimiToolCallIds } = await import("../src/tool-call-id.ts");
+    const { resolveKimiIdentityHeaders } = await import("../src/device.ts");
     const auth = await resolveKimiAuth(envRegistry(), "chat-upload");
 
     const toolCallId = "call_e2e_continuation";
-    const messages = [
-      { role: "user", content: "What is the weather? Call get_weather with city=Paris." },
-      {
-        role: "assistant",
-        content: "",
-        tool_calls: [
-          {
-            id: toolCallId,
-            type: "function",
-            function: { name: "get_weather", arguments: '{"city":"Paris"}' },
-          },
-        ],
-      },
-      { role: "tool", tool_call_id: toolCallId, content: '{"tempC": 18, "condition": "cloudy"}' },
-      { role: "user", content: "Thanks — reply with the single word: ok" },
-    ];
-    const payload: Record<string, unknown> = {
+    const toolResultJson = '{"tempC": 18, "condition": "cloudy"}';
+    const citySchema = {
+      type: "object",
+      properties: { city: { type: "string" } },
+      required: ["city"],
+    };
+
+    // kimi-override leg: OpenAI chat/completions wire shape (what this
+    // package's middleware produces in override mode).
+    const overridePayload: Record<string, unknown> = {
       model: "kimi-for-coding",
       max_tokens: 32,
-      messages,
+      messages: [
+        { role: "user", content: "What is the weather? Call get_weather with city=Paris." },
+        {
+          role: "assistant",
+          content: "",
+          tool_calls: [
+            {
+              id: toolCallId,
+              type: "function",
+              function: { name: "get_weather", arguments: '{"city":"Paris"}' },
+            },
+          ],
+        },
+        { role: "tool", tool_call_id: toolCallId, content: toolResultJson },
+        { role: "user", content: "Thanks — reply with the single word: ok" },
+      ],
       tools: [
         {
           type: "function",
           function: {
             name: "get_weather",
             description: "Get the weather for a city.",
-            parameters: {
-              type: "object",
-              properties: { city: { type: "string" } },
-              required: ["city"],
-            },
+            parameters: citySchema,
           },
         },
       ],
     };
-    normalizeKimiToolCallIds(payload as never);
+    normalizeKimiToolCallIds(overridePayload as never);
 
-    for (const [label, url] of [
-      ["kimi-override", `${BASE}/chat/completions`],
-      ["native", `${BASE}/messages`],
-    ] as const) {
+    // native leg: Anthropic-Messages wire shape (native mode reuses Pi's own
+    // kimi-coding Anthropic transport untouched) — tool_use / tool_result
+    // content blocks, `input_schema` tools, and the anthropic-version header,
+    // mirroring the "native OAuth chat" probe above.
+    const nativePayload: Record<string, unknown> = {
+      model: "kimi-for-coding",
+      max_tokens: 32,
+      messages: [
+        { role: "user", content: "What is the weather? Call get_weather with city=Paris." },
+        {
+          role: "assistant",
+          content: [
+            { type: "tool_use", id: toolCallId, name: "get_weather", input: { city: "Paris" } },
+          ],
+        },
+        {
+          role: "user",
+          content: [
+            { type: "tool_result", tool_use_id: toolCallId, content: toolResultJson },
+            { type: "text", text: "Thanks — reply with the single word: ok" },
+          ],
+        },
+      ],
+      tools: [
+        {
+          name: "get_weather",
+          description: "Get the weather for a city.",
+          input_schema: citySchema,
+        },
+      ],
+    };
+
+    const legs = [
+      {
+        label: "kimi-override",
+        url: `${BASE}/chat/completions`,
+        payload: overridePayload,
+        headers: { Authorization: `Bearer ${auth!.token}`, "Content-Type": "application/json" },
+      },
+      {
+        label: "native",
+        url: `${BASE}/messages`,
+        payload: nativePayload,
+        headers: {
+          ...resolveKimiIdentityHeaders("native", "chat"),
+          Authorization: `Bearer ${auth!.token}`,
+          "Content-Type": "application/json",
+          "anthropic-version": "2023-06-01",
+        },
+      },
+    ];
+    for (const { label, url, payload, headers } of legs) {
       const response = await fetch(url, {
         method: "POST",
-        headers: { Authorization: `Bearer ${auth!.token}`, "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify(payload),
       });
       assert.notEqual(
         response.status,
         400,
-        `${label} rejected the tool-continuation turn: ${response.status}`,
+        `${label} rejected the tool-continuation turn: ${response.status} ${await response.text()}`,
       );
     }
   });

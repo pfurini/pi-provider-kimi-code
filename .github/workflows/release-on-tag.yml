@@ -56,7 +56,11 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
             const head_sha = '${{ steps.sha.outputs.head_sha }}';
-            const { data } = await github.rest.actions.listWorkflowRunsForRepo({
+            // listWorkflowRuns (per-workflow route) — NOT listWorkflowRunsForRepo,
+            // whose endpoint has no workflow_id parameter: octokit would silently
+            // drop the filter and any successful run of any workflow on this
+            // commit would satisfy the gate.
+            const { data } = await github.rest.actions.listWorkflowRuns({
               owner: context.repo.owner,
               repo: context.repo.repo,
               workflow_id: 'ci.yml',
