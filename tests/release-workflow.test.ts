@@ -57,6 +57,17 @@ function hasJobLevelContinueOnError(jobBlock: string): boolean {
   return /^ {4}continue-on-error:\s*true\s*$/m.test(jobBlock);
 }
 
+/** All top-level job keys in a workflow file (2-space indent, `^  <name>:$`). */
+function listJobNames(text: string): string[] {
+  const jobKeyPattern = /^  ([A-Za-z0-9_-]+):\s*$/;
+  const names: string[] = [];
+  for (const line of text.split("\n")) {
+    const match = jobKeyPattern.exec(line);
+    if (match) names.push(match[1]!);
+  }
+  return names;
+}
+
 /** The `on:` trigger block: from `^on:$` through the line before `^\S`. */
 function sliceOnBlock(text: string): string {
   const lines = text.split("\n");
@@ -114,6 +125,121 @@ describe("ci.yml (plan PR 10, slice C)", () => {
     assert.ok(
       namesInComment || runsGlob,
       "either a comment names agent-fallback.test.ts, or the fork leg runs the tests/*.test.ts glob",
+    );
+  });
+});
+
+describe("release-on-tag.yml (plan PR 10, slice D): publish gated on tag-CI, smoke, fork leg, approved live E2E", () => {
+  const text = readWorkflow("release-on-tag.yml");
+
+  it("declares a workflow_dispatch input live_e2e_run_url (required)", () => {
+    const dispatchIndex = text.indexOf("workflow_dispatch:");
+    assert.notEqual(dispatchIndex, -1, "workflow_dispatch trigger exists");
+    const inputsBlock = text.slice(dispatchIndex);
+    assert.match(inputsBlock, /live_e2e_run_url:/, "declares a live_e2e_run_url input");
+    // The input's `required:` line must be `true`, scoped to right after the key.
+    const inputIndex = inputsBlock.indexOf("live_e2e_run_url:");
+    const afterInput = inputsBlock.slice(inputIndex, inputIndex + 300);
+    assert.match(afterInput, /required:\s*true/, "live_e2e_run_url is required");
+  });
+
+  it("finds a publish job that has needs:, environment:, and the npm publish step", () => {
+    const jobNames = listJobNames(text);
+    const publishJob = jobNames.find((name) => sliceJob(text, name).includes("npm publish"));
+    assert.ok(publishJob, "some job runs npm publish");
+    const job = sliceJob(text, publishJob!);
+    assert.match(job, /needs:/, `${publishJob} job declares needs:`);
+    assert.match(
+      job,
+      /environment:/,
+      `${publishJob} job declares environment: (human approval gate)`,
+    );
+  });
+
+  it("npm publish is unreachable from any job lacking needs:+environment: (only the gated job runs it)", () => {
+    const jobNames = listJobNames(text);
+    const jobsWithPublish = jobNames.filter((name) => sliceJob(text, name).includes("npm publish"));
+    assert.equal(jobsWithPublish.length, 1, "exactly one job runs npm publish");
+    const job = sliceJob(text, jobsWithPublish[0]!);
+    assert.match(job, /needs:/);
+    assert.match(job, /environment:/);
+  });
+
+  it("the gated publish job asserts live_e2e_run_url is non-empty before publishing", () => {
+    const jobNames = listJobNames(text);
+    const publishJob = jobNames.find((name) => sliceJob(text, name).includes("npm publish"));
+    const job = sliceJob(text, publishJob!);
+    assert.match(job, /live_e2e_run_url/, "publish job references the live_e2e_run_url input");
+    assert.match(
+      job,
+      /(inputs\.live_e2e_run_url\s*==\s*['"]{2}|if\s*\[\s*-z\s*"?\$\{?\{?\s*inputs\.live_e2e_run_url|-z\s*"\$\{\{\s*inputs\.live_e2e_run_url)/,
+      "publish job asserts live_e2e_run_url is non-empty",
+    );
+  });
+
+  it("has a verify-tag-ci job filtering by head_sha (guards against a green branch-head run on a different commit)", () => {
+    const jobNames = listJobNames(text);
+    const verifyJob = jobNames.find((name) => /verify.*tag.*ci|tag.*ci.*verify/i.test(name));
+    assert.ok(verifyJob, "a tag-CI verification job exists");
+    const job = sliceJob(text, verifyJob!);
+    assert.match(job, /head_sha/, "verify-tag-ci filters CI runs by head_sha");
+  });
+
+  it("the publish job's needs: includes a tag-CI job, a smoke job, and a fork-leg job", () => {
+    const jobNames = listJobNames(text);
+    const publishJob = jobNames.find((name) => sliceJob(text, name).includes("npm publish"));
+    const job = sliceJob(text, publishJob!);
+    const needsMatch = /needs:\s*(\[[^\]]*\]|(?:\n\s+-\s*\S+)+)/.exec(job);
+    assert.ok(needsMatch, "publish job has a parseable needs: block");
+    const needsText = needsMatch![1]!;
+    assert.match(needsText, /verify.*tag.*ci|tag.*ci.*verify/i, "needs a tag-CI verification job");
+    assert.match(needsText, /smoke/i, "needs a smoke job");
+    assert.match(needsText, /fork/i, "needs a fork-leg job");
+  });
+
+  it("a smoke job and a fork-leg job exist and run the expected scripts", () => {
+    const jobNames = listJobNames(text);
+    const smokeJob = jobNames.find((name) => /smoke/i.test(name));
+    const forkJob = jobNames.find((name) => /fork/i.test(name));
+    assert.ok(smokeJob, "a smoke job exists");
+    assert.ok(forkJob, "a fork-leg job exists");
+    assert.match(sliceJob(text, smokeJob!), /scripts\/smoke-tarball\.mjs/);
+    assert.match(sliceJob(text, forkJob!), /setup-pi-fork\.mjs/);
+  });
+});
+
+describe("release-command.yml (plan PR 10, slice D): idempotent version bump + no auto-dispatch", () => {
+  const text = readWorkflow("release-command.yml");
+
+  it("guards npm version with a check comparing package.json's current version to the computed version (R1)", () => {
+    assert.match(
+      text,
+      /require\(['"]\.\/package\.json['"]\)\.version|node -p .*package\.json.*version/,
+      "reads package.json's current version to compare",
+    );
+    assert.match(
+      text,
+      /if\s*\[\s*"?\$\{?current(_version)?\}?"?\s*!?=\s*"?\$\{?(version|steps\.version\.outputs\.version)\}?"?\s*\]|current_version.*!=.*version/is,
+      "compares current version to the computed version before npm version",
+    );
+  });
+
+  it("guards the release commit with git diff --cached --quiet (R1)", () => {
+    assert.match(
+      text,
+      /git diff --cached --quiet/,
+      "guards the commit with git diff --cached --quiet",
+    );
+  });
+
+  it("does not unconditionally auto-dispatch release-on-tag.yml (R3)", () => {
+    const dispatchCalls = [...text.matchAll(/createWorkflowDispatch\(\{[\s\S]*?\}\);/g)];
+    const dispatchesReleaseOnTag = dispatchCalls.some((match) =>
+      match[0].includes("release-on-tag.yml"),
+    );
+    assert.ok(
+      !dispatchesReleaseOnTag,
+      "no createWorkflowDispatch call dispatches release-on-tag.yml automatically",
     );
   });
 });
