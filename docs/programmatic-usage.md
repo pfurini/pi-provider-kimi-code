@@ -104,3 +104,23 @@ Everything that works with the file-based extension also works with `KimiCode()`
 - Reasoning level mapping
 
 The only difference is that the `overrides` parameter sits at the top of the config stack, so your programmatic defaults take priority over file-based config.
+
+## `KimiTools()` — tools + settings without a provider
+
+`KimiTools(overrides?)` installs the configured Moonshot tools and the
+`/kimi-settings` command **without** registering (or unregistering) a Kimi
+provider and without running model discovery. Use it when you already have a
+different active provider and only want to layer Kimi's tools and settings on
+top:
+
+```typescript
+import { KimiTools } from "pi-provider-kimi-code";
+
+main(process.argv.slice(2), {
+  extensionFactories: [KimiTools({ tools: { moonshot_search: { enabled: true } } })],
+});
+```
+
+It takes the same `KimiCodeConfigPatch` overrides as `KimiCode()` and shares the
+one-install-per-`ExtensionAPI`-handle guard with it. Its `/kimi-settings` save
+path never re-registers a provider (there is none to own).

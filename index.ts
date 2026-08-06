@@ -10,15 +10,20 @@
  *
  * Source layout:
  *   src/constants.ts  — module-level consts + env-driven configuration
- *   src/device.ts     — device id + kimi-cli-compatible request headers
+ *   src/runtime-state.ts — KimiRuntimeState: the per-factory state (WS-F)
+ *   src/device.ts     — device id + the mode-gated identity resolver
+ *   src/identity-modes.ts — D5 identity truth table (mode × request class)
  *   src/auth.ts       — purpose-based resolution + forced 401 refresh +
  *                       response-error classification via Pi's ModelRegistry
  *   src/kimi-cli-credentials.ts — read-only upstream Kimi Code CLI credential
  *                       parsing (future import command)
- *   src/models.ts     — /v1/models discovery + extras-merging helpers
- *   src/payload.ts    — payload pipeline + file upload + transforms
+ *   src/catalog.ts    — GET {base}/v1/models discovery (catalog I/O)
+ *   src/models.ts     — model building + snapshot/override-merge helpers
+ *   src/payload.ts    — normalizeKimiPayload + file upload + transforms
+ *   src/companion.ts  — native overlay registration + the provider hooks
+ *   src/provider-override.ts — kimi-override registration + snapshot/assert
  *   src/project-trust.ts — project config approval compatibility helpers
- *   src/stream.ts     — empty-response filter + streamSimpleKimi orchestrator
+ *   src/stream.ts     — empty-response filter + createKimiStreamSimple(state)
  */
 
 import {
@@ -443,6 +448,9 @@ export async function registerKimiProvider(
 // worst case is that a reload race gets logged instead of ignored.
 const STALE_EXTENSION_RUNTIME_PREFIX = "This extension ctx is stale";
 
+// Deliberately not factory-owned (WS-F): this is a test-observability handle for
+// the deferred discovery started by the most recent load, never read on a
+// request path, so it carries no request behavior between factories.
 let pendingModelDiscovery: Promise<void> = Promise.resolve();
 
 /**

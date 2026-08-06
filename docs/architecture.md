@@ -15,8 +15,8 @@ models. It supports two authentication modes:
 The Kimi Code API is wire-compatible with both the Anthropic Messages and OpenAI Chat
 Completions formats. The extension picks which wire protocol to use via the
 `KIMI_CODE_PROTOCOL` environment variable. Supported values are `openai` (default)
-and `anthropic`. A `streamSimpleKimi()` wrapper sits on top of Pi's built-in
-streaming to:
+and `anthropic`. A factory-owned stream closure (`createKimiStreamSimple(state)`,
+one per `KimiCode()` factory) sits on top of Pi's built-in streaming to:
 
 - upload large inline base64 images to Kimi's `/v1/files` endpoint as `ms://` references
 - inject Kimi's proprietary `prompt_cache_key` alongside Anthropic `cache_control`
@@ -256,16 +256,23 @@ the middle layers are unit-testable without mocking modules.
    nextPayload → SDK
 ```
 
-`streamSimpleKimi` wraps `options.onPayload` with its own callback. The order
-inside that callback is:
+The overlay closure (`createKimiStreamSimple(state)`) wraps `options.onPayload`
+with its own callback. The order inside that callback is:
 
-1. Apply Kimi mutations (`applyKimiPayloadMutations`) on the payload produced by
-   the SDK.
-2. Delegate to the caller's original `onPayload` (if any) so user hooks see the
-   already-mutated payload — not an intermediate form.
+1. Apply Kimi mutations (`applyKimiPayloadMutations` = file upload +
+   `normalizeKimiPayload`) on the payload produced by the SDK.
+2. Delegate to the caller's original `onPayload` (if any) — which, in a session,
+   is the fork's `before_provider_request` dispatch — so hooks see the
+   already-normalized payload, not an intermediate form.
+3. Re-apply `normalizeKimiPayload` fail-closed, so the overlay (whose ctx knows
+   the request's `reasoning`/`sessionId`) has the final word on the wire. A hook
+   that re-normalized with a reasoning-less ctx (e.g. an `only`-thinking model's
+   effort) or a third-party hook cannot leave a divergent Kimi wire. normalize
+   is idempotent and upload already ran (`ms://` blocks are skipped), so this
+   re-asserts, never re-uploads.
 
-This ordering matters: if user hooks ran first, any subsequent upload /
-cache_key / env-override step could silently overwrite their changes.
+This ordering matters: step 1 gives hooks a normalized payload; step 3 keeps the
+overlay the fail-closed owner of every mandatory wire transform.
 
 ### Empty-response suppression state machine
 
