@@ -232,8 +232,15 @@ export async function uploadKimiFile(
     if (debug) console.log(`[kimi-coding] Upload success: ${fileUrl}`);
     return fileUrl;
   } catch (err) {
+    // Genuine upload failure of an above-threshold payload: surface the provider
+    // error unmodified (plan §10). null is reserved for the below-threshold /
+    // non-media short-circuits above, which never reach the network — so the
+    // caller can tell "fits inline" (null) from "doesn't fit and could not
+    // upload" (throw) and never sends a partial/oversized wire payload. This
+    // also propagates a mid-flight abort (throwIfAborted above only guards the
+    // already-aborted case), matching this function's header contract.
     console.error("[kimi-coding] Upload failed:", err);
-    return null;
+    throw err;
   }
 }
 
@@ -250,7 +257,11 @@ export async function uploadKimiFile(
 // images do not re-upload on every turn — payloads are rebuilt from session
 // context each request. Keys are content hashes rather than the data URLs
 // themselves so the cache does not retain every image's base64 payload in
-// memory. Failures are not cached and retry on the next request.
+// memory. The uploader's three outcomes drive the transform: an ms:// URL is
+// substituted for the inline block; null means the (compressed) bytes fit inline
+// and are kept as-is (never cached); a throw is a genuine upload failure that
+// propagates out unmodified so the request fails rather than sending a partial
+// or oversized payload (plan §10).
 // =============================================================================
 
 const MAX_UPLOADED_FILE_CACHE_ENTRIES = 512;

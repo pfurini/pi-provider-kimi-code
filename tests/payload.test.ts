@@ -986,35 +986,38 @@ describe("uploadKimiFile", () => {
     assert.equal(staleResponse.bodyUsed, true);
   });
 
-  it("returns null without retrying when refresh does not yield a new token", async () => {
+  it("throws (surfacing the provider error) without retrying when refresh yields no new token", async () => {
     let fetchCalls = 0;
     const fakeFetch: typeof fetch = async () => {
       fetchCalls++;
       return unauthorizedResponse();
     };
 
-    const result = await uploadKimiFile("old-token", "image/png", PNG_BASE64, 0, {
-      fetch: fakeFetch,
-      refreshAccessToken: async () => null,
-    });
-
-    assert.equal(result, null);
+    // An above-threshold image (threshold 0) that cannot be uploaded surfaces the
+    // provider error unmodified — null is reserved for the below-threshold path
+    // (plan §10). Never returns null on a genuine failure.
+    await assert.rejects(() =>
+      uploadKimiFile("old-token", "image/png", PNG_BASE64, 0, {
+        fetch: fakeFetch,
+        refreshAccessToken: async () => null,
+      }),
+    );
     assert.equal(fetchCalls, 1);
   });
 
-  it("returns null without retrying when refresh returns the current token", async () => {
+  it("throws without retrying when refresh returns the current token", async () => {
     let fetchCalls = 0;
     const fakeFetch: typeof fetch = async () => {
       fetchCalls++;
       return unauthorizedResponse();
     };
 
-    const result = await uploadKimiFile("old-token", "image/png", PNG_BASE64, 0, {
-      fetch: fakeFetch,
-      refreshAccessToken: async () => "old-token",
-    });
-
-    assert.equal(result, null);
+    await assert.rejects(() =>
+      uploadKimiFile("old-token", "image/png", PNG_BASE64, 0, {
+        fetch: fakeFetch,
+        refreshAccessToken: async () => "old-token",
+      }),
+    );
     assert.equal(fetchCalls, 1);
   });
 
@@ -1052,19 +1055,19 @@ describe("uploadKimiFile", () => {
     assert.equal(fetchCalls, 0);
   });
 
-  it("does not attempt refresh on non-401 failures", async () => {
+  it("does not attempt refresh on non-401 failures, and surfaces the error", async () => {
     let refreshCalls = 0;
     const fakeFetch: typeof fetch = async () => new Response("server error", { status: 500 });
 
-    const result = await uploadKimiFile("token", "image/png", PNG_BASE64, 0, {
-      fetch: fakeFetch,
-      refreshAccessToken: async () => {
-        refreshCalls++;
-        return "unused";
-      },
-    });
-
-    assert.equal(result, null);
+    await assert.rejects(() =>
+      uploadKimiFile("token", "image/png", PNG_BASE64, 0, {
+        fetch: fakeFetch,
+        refreshAccessToken: async () => {
+          refreshCalls++;
+          return "unused";
+        },
+      }),
+    );
     assert.equal(refreshCalls, 0);
   });
 });

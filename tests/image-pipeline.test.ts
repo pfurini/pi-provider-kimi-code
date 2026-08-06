@@ -265,4 +265,57 @@ describe("image compression backstop (before upload)", () => {
     assert.ok(sent.length < png.length, "inline bytes are the compressed ones");
     assert.ok(Math.max(...dimsOf(sent)) <= 512);
   });
+
+  // A genuine upload failure (as opposed to the below-threshold null path) is a
+  // throw: uploadKimiFile only reaches the network for above-threshold bytes, so
+  // a failure means "doesn't fit and could not upload". The transform must
+  // propagate it unmodified (plan §10: "surface the provider error … never a
+  // partial payload"), leaving the block un-rewritten rather than sending an
+  // oversized inline image.
+  it("openai: a genuine upload failure propagates and never rewrites the block to inline", async () => {
+    const png = await makeImage(3000, 200, "image/png");
+    const url = toDataUrl("image/png", png);
+    const failingUploader: Uploader = async () => {
+      throw new Error("500 upstream files endpoint down");
+    };
+    const payload = openaiPayload(url);
+    await assert.rejects(
+      () =>
+        applyKimiPayloadMutations(
+          payload,
+          baseCtx({ upload: failingUploader, uploadCacheScope: "s", imageMaxEdgePx: 2000 }),
+        ),
+      /files endpoint down/,
+    );
+    // The block is left exactly as received — no ms:// substitution, no inline
+    // rewrite to compressed-but-oversized bytes.
+    assert.deepEqual(firstContent(payload).image_url, { url });
+  });
+
+  it("anthropic: a genuine upload failure propagates and never rewrites the block to inline", async () => {
+    const png = await makeImage(3000, 200, "image/png");
+    const data = Buffer.from(png).toString("base64");
+    const failingUploader: Uploader = async () => {
+      throw new Error("500 upstream files endpoint down");
+    };
+    const payload = anthropicPayload("image/png", data);
+    await assert.rejects(
+      () =>
+        applyKimiPayloadMutations(
+          payload,
+          baseCtx({
+            api: "anthropic-messages",
+            upload: failingUploader,
+            uploadCacheScope: "s",
+            imageMaxEdgePx: 2000,
+          }),
+        ),
+      /files endpoint down/,
+    );
+    assert.deepEqual(firstContent(payload).source, {
+      type: "base64",
+      media_type: "image/png",
+      data,
+    });
+  });
 });
