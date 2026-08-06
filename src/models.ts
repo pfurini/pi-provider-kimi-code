@@ -395,7 +395,7 @@ export function buildOverrideModels(
     // while kimi-override mode is active. The fork's API-indexed stream map
     // (§4.2, models.ts:750-753) is the future mixed-protocol path that would
     // let a conflicting model stay reachable without switching modes.
-    if (metadata?.protocol && metadata.protocol !== "openai") {
+    if (metadata?.protocol && metadata.protocol !== "kimi") {
       console.warn(
         `[pi-provider-kimi-code] kimi-override: catalog model "${native.id}" advertises protocol ` +
           `"${metadata.protocol}", which conflicts with the single openai-completions override ` +

@@ -77,6 +77,22 @@ function parseThinkEfforts(value: unknown): {
   };
 }
 
+// Read-side legacy healing (§4.4, companion follow-up): prior package
+// versions wrote the wire-protocol value "openai" — a package-invented
+// literal the catalog server never actually sends (it sends "kimi" |
+// "anthropic", absent ⇒ "kimi") — into both the parsed catalog response and
+// the persisted model store's `wireProtocol` field. New writes always emit
+// "kimi" (applyKimiOAuthExtrasToModel writes extras.protocol verbatim, and
+// that value now only ever comes from here or from the store, both
+// normalized); this maps an old stored "openai" back to "kimi" on read so a
+// stale value neither fails the KimiWireProtocol type nor misreads as a
+// protocol conflict against the single openai-completions transport.
+function normalizeWireProtocol(value: unknown): KimiWireProtocol | undefined {
+  if (value === "openai") return "kimi";
+  if (value === "kimi" || value === "anthropic") return value;
+  return undefined;
+}
+
 function parseKimiModelMetadata(model: KimiServerModel): KimiModelMetadata | undefined {
   if (typeof model.id !== "string" || !model.id) return undefined;
   const metadata: KimiModelMetadata = { wireModelId: model.id };
@@ -96,9 +112,8 @@ function parseKimiModelMetadata(model: KimiServerModel): KimiModelMetadata | und
   if (typeof model.supports_video_in === "boolean") {
     metadata.supportsVideoIn = model.supports_video_in;
   }
-  if (model.protocol === "openai" || model.protocol === "anthropic") {
-    metadata.protocol = model.protocol;
-  }
+  const protocol = normalizeWireProtocol(model.protocol);
+  if (protocol) metadata.protocol = protocol;
   Object.assign(metadata, parseThinkEfforts(model.think_efforts));
   return metadata;
 }
@@ -186,7 +201,8 @@ function modelToKimiModelMetadata(model: Model<Api> & StoredModelExtras): KimiMo
   const input = model.input as unknown as string[];
   metadata.supportsImageIn = input.includes("image");
   metadata.supportsVideoIn = input.includes("video");
-  if (model.wireProtocol) metadata.protocol = model.wireProtocol;
+  const protocol = normalizeWireProtocol(model.wireProtocol);
+  if (protocol) metadata.protocol = protocol;
   if (model.supportEfforts?.length) metadata.supportEfforts = [...model.supportEfforts];
   if (model.defaultEffort) metadata.defaultEffort = model.defaultEffort;
   return metadata;

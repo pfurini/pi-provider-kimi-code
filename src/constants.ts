@@ -14,8 +14,13 @@ export const DEFAULT_OAUTH_HOST = "https://auth.kimi.com";
 // Server-advertised per-model wire protocol (§4.4 catalog field,
 // KimiModelMetadata.protocol / metadata.protocol) — unrelated to the removed
 // `protocol` config key (plan PR 7, WS-H). Still used by catalog.ts/models.ts
-// to read/compare that catalog field.
-export type KimiWireProtocol = "openai" | "anthropic";
+// to read/compare that catalog field. The catalog server sends "kimi" |
+// "anthropic" (absent ⇒ "kimi", kimi-code managed-kimi-code.ts:16-20) — there
+// is no "openai" wire protocol; that value was a package-invented literal
+// that never matched a real response (companion follow-up). A legacy
+// persisted `wireProtocol: "openai"` (written by prior package versions) is
+// healed read-side by normalizeWireProtocol in catalog.ts.
+export type KimiWireProtocol = "kimi" | "anthropic";
 
 // The single base URL this package's own request paths target: the coding
 // endpoint, openai-completions-shaped (/coding/v1). Native mode never reads

@@ -691,6 +691,29 @@ describe("createKimiRefreshModels — server field-parsing fidelity", () => {
     assert.equal(state.modelExtras.supportsReasoning, undefined);
   });
 
+  it("catalog protocol parsing: server 'kimi' passes through, legacy 'openai' is healed to 'kimi' (Step 4)", async () => {
+    const state = makeState();
+    const refreshModels = createKimiRefreshModels(state);
+    mock = mockFetch(() =>
+      jsonResponse(
+        catalogBody([
+          { id: "kimi-for-coding", protocol: "kimi" },
+          { id: "k3", protocol: "openai" },
+        ]),
+      ),
+    );
+    const { context } = fakeContext({ allowNetwork: true, force: true });
+
+    await refreshModels(context);
+
+    assert.equal(state.modelExtras.modelCatalog?.["kimi-for-coding"]?.protocol, "kimi");
+    assert.equal(
+      state.modelExtras.modelCatalog?.k3?.protocol,
+      "kimi",
+      "a legacy server/stored 'openai' value is normalized to 'kimi', not preserved verbatim",
+    );
+  });
+
   it("ignores an unknown supports_thinking_type value and falls back to supports_reasoning", async () => {
     const state = makeState();
     const refreshModels = createKimiRefreshModels(state);
@@ -913,7 +936,7 @@ describe("storedModelsToExtras — persist ⇄ restore round-trip (Slice C)", ()
       supportsThinkingType: "both" as const,
       supportsImageIn: true,
       supportsVideoIn: false,
-      protocol: "openai" as const,
+      protocol: "kimi" as const,
       supportEfforts: ["low", "high"],
       defaultEffort: "high",
     };
@@ -923,6 +946,20 @@ describe("storedModelsToExtras — persist ⇄ restore round-trip (Slice C)", ()
     const invertedMeta = restored.modelCatalog?.["kimi-for-coding"];
 
     assert.deepEqual(invertedMeta, meta);
+  });
+
+  it('legacy stored wireProtocol "openai" is healed read-side to "kimi" (Step 4)', () => {
+    // A model persisted by a prior package version carries the retired
+    // "openai" wire-protocol literal on its wireProtocol extra property.
+    // storedModelsToExtras -> modelToKimiModelMetadata must normalize it to
+    // "kimi" rather than surfacing a value outside the current
+    // KimiWireProtocol type or misreading it as a protocol conflict.
+    const native = nativeSnapshot().find((m) => m.id === "kimi-for-coding")!;
+    const legacyStored = { ...native, wireProtocol: "openai" };
+
+    const restored = storedModelsToExtras([legacyStored as unknown as Model<Api>]);
+
+    assert.equal(restored.modelCatalog?.["kimi-for-coding"]?.protocol, "kimi");
   });
 
   it("K3 display-name special case is documented as lossy", () => {
