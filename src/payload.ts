@@ -11,6 +11,7 @@ import { getBaseUrl } from "./constants.ts";
 import { resolveKimiIdentityHeaders } from "./device.ts";
 import { DEFAULT_IDENTITY_MODE, type IdentityMode } from "./identity-modes.ts";
 import { type ToolSchemaCache, optimizeToolSchemas } from "./tool-schema.ts";
+import { normalizeKimiToolCallIds } from "./tool-call-id.ts";
 
 // =============================================================================
 // Shared types + small utilities
@@ -414,6 +415,9 @@ export function normalizeKimiPayload(
 
   if (ctx.api === "openai-completions") {
     normalizeOpenAIAssistantToolCalls(payload);
+    // 64-char tool-call-id cap (§4.4; R4) — history-wide, consistent across the
+    // assistant tool_calls[].id and the tool result tool_call_id.
+    normalizeKimiToolCallIds(payload);
   }
   // Tool-schema dialect normalization (deref + type completion) plus the
   // size-safety dedup post-pass — the adapter's per-tool guard scopes it to
