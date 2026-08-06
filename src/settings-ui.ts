@@ -52,13 +52,6 @@ export function toggleCollapsed(config: KimiCodeConfig, toolName: KimiToolName):
   };
 }
 
-export function setProtocol(
-  config: KimiCodeConfig,
-  protocol: KimiCodeConfig["protocol"],
-): KimiCodeConfig {
-  return { ...config, protocol };
-}
-
 export function setUploadThreshold(config: KimiCodeConfig, thresholdBytes: number): KimiCodeConfig {
   return { ...config, uploads: { ...config.uploads, thresholdBytes } };
 }
@@ -87,7 +80,6 @@ export function buildKimiMainTitle(
     `Kimi settings (provider v${PROVIDER_VERSION})`,
     "",
     `Model: ${modelName}`,
-    `Protocol: ${config.protocol} (${sources.protocol})`,
     `Upload threshold: ${formatByteSize(config.uploads.thresholdBytes)} (${sources.uploads.thresholdBytes})`,
     "",
     "Effective tools:",
@@ -107,7 +99,6 @@ export function buildConfigScopeTitle(
     `Edit ${scope} config`,
     `File: ${filePath}`,
     "",
-    formatProtocolStatus(config),
     formatUploadThresholdStatus(config),
     "",
     moonshotStatus(config),
@@ -151,10 +142,6 @@ export function homeRelative(filePath: string, home = os.homedir()): string {
 
 export function toolMenuItem(config: KimiCodeConfig, toolName: KimiToolName): string {
   return `${toolName} -> ${formatToolStatus(config, toolName)}`;
-}
-
-export function protocolMenuItem(config: KimiCodeConfig): string {
-  return `Protocol -> ${config.protocol}`;
 }
 
 export function uploadThresholdMenuItem(config: KimiCodeConfig): string {
@@ -201,10 +188,6 @@ export function parseByteSizeInput(input: string): number | undefined {
   if (!multiplier) return undefined;
   const bytes = Math.round(value * multiplier);
   return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : undefined;
-}
-
-export function formatProtocolStatus(config: KimiCodeConfig): string {
-  return `protocol: ${config.protocol}`;
 }
 
 export function formatUploadThresholdStatus(config: KimiCodeConfig): string {

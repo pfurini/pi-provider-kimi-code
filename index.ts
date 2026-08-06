@@ -151,7 +151,7 @@ function applyEffectiveKimiRuntimeConfig(
 
 async function refreshModelExtras(state: KimiRuntimeState, token: string | null): Promise<boolean> {
   if (!token) return false;
-  const extras = await discoverKimiModelMetadata(token, state.config.protocol, {
+  const extras = await discoverKimiModelMetadata(token, {
     refreshAccessToken: (rejectedToken) => forceRefreshKimiAuth(state.modelRegistry, rejectedToken),
     identityHeaders: state.config.provider.identityHeaders,
   });
@@ -232,7 +232,6 @@ async function openSettingsMenu(
       for (const toolName of KIMI_TOOL_NAMES) {
         list.updateValue(toolName, formatToolMenuValue(toolName));
       }
-      list.updateValue("protocol", drafts[scope].protocol);
       list.updateValue("uploadThreshold", formatByteSize(drafts[scope].uploads.thresholdBytes));
     };
 
@@ -257,12 +256,6 @@ async function openSettingsMenu(
       if (id === "scope") {
         scope = newValue as KimiConfigScope;
         refreshDisplays();
-        return;
-      }
-      if (id === "protocol") {
-        drafts[scope].protocol = newValue as KimiCodeConfig["protocol"];
-        list.updateValue(id, newValue);
-        save();
         return;
       }
       if (id === "uploadThreshold") {
@@ -332,13 +325,6 @@ async function openSettingsMenu(
           ),
       });
     }
-    items.push({
-      id: "protocol",
-      label: "Protocol",
-      description: "API protocol for Kimi requests",
-      currentValue: drafts[scope].protocol,
-      values: ["openai", "anthropic"],
-    });
     items.push({
       id: "uploadThreshold",
       label: "Upload threshold",

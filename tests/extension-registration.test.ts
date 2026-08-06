@@ -676,7 +676,7 @@ describe("extension tool registration", () => {
     assert.deepEqual(notifications, []);
   });
 
-  it("writes protocol and upload threshold from /kimi-settings", async () => {
+  it("writes upload threshold from /kimi-settings", async () => {
     const cwd = tempDir("kimi-extension-cwd");
     const configPath = getProjectKimiCodeConfigPath(cwd);
     mkdirSync(join(configPath, ".."), { recursive: true });
@@ -712,7 +712,6 @@ describe("extension tool registration", () => {
         (list, done) => {
           const onChange = (list as unknown as { onChange: (id: string, value: string) => void })
             .onChange;
-          onChange("protocol", "anthropic");
           onChange("uploadThreshold", "2 MiB");
           done();
         },
@@ -729,7 +728,6 @@ describe("extension tool registration", () => {
     assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), {
       ...DEFAULT_KIMI_CODE_CONFIG,
       uploads: { thresholdBytes: 2097152 },
-      protocol: "anthropic",
     });
     assert.deepEqual(notifications, []);
   });
@@ -773,7 +771,7 @@ describe("extension tool registration", () => {
           const onChange = (list as unknown as { onChange: (id: string, value: string) => void })
             .onChange;
           onChange("scope", "home");
-          onChange("protocol", "anthropic");
+          onChange("uploadThreshold", "2 MiB");
           done();
         },
       );

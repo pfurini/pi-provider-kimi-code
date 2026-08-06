@@ -302,7 +302,7 @@ function cloneModelForOverride(
   } = {
     ...native,
     api: OVERRIDE_KIMI_API,
-    baseUrl: getDefaultBaseUrl("openai"),
+    baseUrl: getDefaultBaseUrl(),
     // Additive merge (E9): never drop native compat flags
     // (allowEmptySignature/forceAdaptiveThinking live on the anthropic
     // compat variant; deferredToolsMode on the openai-completions one — the

@@ -9,14 +9,19 @@ import { join } from "node:path";
 export const CLIENT_ID = "17e5f671-d194-4dfb-9706-5516cb48c098";
 export const DEFAULT_OAUTH_HOST = "https://auth.kimi.com";
 
+// Server-advertised per-model wire protocol (§4.4 catalog field,
+// KimiModelMetadata.protocol / metadata.protocol) — unrelated to the removed
+// `protocol` config key (plan PR 7, WS-H). Still used by catalog.ts/models.ts
+// to read/compare that catalog field.
 export type KimiWireProtocol = "openai" | "anthropic";
 
-// KIMI_CODE_PROTOCOL supports two values: "openai" (default) and "anthropic".
-export const ENV_KIMI_CODE_PROTOCOL: KimiWireProtocol =
-  process.env.KIMI_CODE_PROTOCOL === "anthropic" ? "anthropic" : "openai";
-
-export function getDefaultBaseUrl(protocol: KimiWireProtocol): string {
-  return protocol === "openai" ? "https://api.kimi.com/coding/v1" : "https://api.kimi.com/coding";
+// The single base URL this package's own request paths target: the coding
+// endpoint, openai-completions-shaped (/coding/v1). Native mode never reads
+// this — it reuses Pi's own kimi-coding provider's baseUrl untouched; this is
+// for kimi-override registration, catalog discovery, usage, uploads, and the
+// Moonshot tools.
+export function getDefaultBaseUrl(): string {
+  return "https://api.kimi.com/coding/v1";
 }
 
 // Canonical Pi wire APIs this package registers models under — native Kimi
@@ -57,8 +62,8 @@ export function getOAuthHost(): string {
   return value.trim() || DEFAULT_OAUTH_HOST;
 }
 
-export function getBaseUrl(protocol: KimiWireProtocol = ENV_KIMI_CODE_PROTOCOL): string {
-  const defaultBaseUrl = getDefaultBaseUrl(protocol);
+export function getBaseUrl(): string {
+  const defaultBaseUrl = getDefaultBaseUrl();
   const value = process.env.KIMI_CODE_BASE_URL || process.env.KIMI_BASE_URL || defaultBaseUrl;
   return value.trim() || defaultBaseUrl;
 }

@@ -34,6 +34,15 @@ import { defaultPromptsConfig, DEFAULT_KIMI_CODE_CONFIG } from "../src/config.ts
 import { getBaseUrl } from "../src/constants.ts";
 import { aggregateResults, expandRunMatrix, formatAbReport, loadCorpus } from "../src/prompt-ab.ts";
 
+// getBaseUrl() (src/constants.ts, plan PR 7) always resolves the single
+// override base (/coding/v1) this package's own request paths use. The
+// native-transport cell here bypasses this package's registration entirely —
+// it hits the native anthropic-messages base directly for A/B comparison —
+// so it needs its own base, not getBaseUrl()'s override-only value. Mirrors
+// the env override precedence getBaseUrl() itself used to apply per protocol.
+const NATIVE_ANTHROPIC_BASE_URL =
+  process.env.KIMI_CODE_BASE_URL || process.env.KIMI_BASE_URL || "https://api.kimi.com/coding";
+
 const here = dirname(fileURLToPath(import.meta.url));
 const defaultCorpusDir = join(here, "..", "corpus", "prompt-addenda");
 
@@ -86,7 +95,7 @@ async function runCellLive(cell, apiKey) {
   const config = configForCell(cell);
   const addendum = buildKimiPromptAddendum(config, { id: cell.case.model });
   const systemPrompt = addendum ?? "";
-  const baseUrl = getBaseUrl(cell.api === "anthropic-messages" ? "anthropic" : "openai");
+  const baseUrl = cell.api === "anthropic-messages" ? NATIVE_ANTHROPIC_BASE_URL : getBaseUrl();
   const path = cell.api === "anthropic-messages" ? "/v1/messages" : "/chat/completions";
   const response = await fetch(`${baseUrl}${path}`, {
     method: "POST",

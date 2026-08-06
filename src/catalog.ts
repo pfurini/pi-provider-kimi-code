@@ -6,7 +6,7 @@
 import type { KimiModelMetadata, KimiOAuthExtras } from "./models.ts";
 import { KIMI_CODING_MODEL_ID, KIMI_MODEL_CATALOG_VERSION } from "./models.ts";
 
-import { type KimiWireProtocol, getBaseUrl } from "./constants.ts";
+import { getBaseUrl } from "./constants.ts";
 import { resolveKimiIdentityHeaders } from "./device.ts";
 import { DEFAULT_IDENTITY_MODE, type IdentityMode } from "./identity-modes.ts";
 import { drainResponseBody } from "./auth.ts";
@@ -96,8 +96,8 @@ export function buildModelsUrl(baseUrl: string): string {
   return base.endsWith("/v1") ? `${base}/models` : `${base}/v1/models`;
 }
 
-function getModelsUrl(protocol?: KimiWireProtocol): string {
-  return buildModelsUrl(getBaseUrl(protocol));
+function getModelsUrl(): string {
+  return buildModelsUrl(getBaseUrl());
 }
 
 export function isOfficialKimiModelsUrl(url: string): boolean {
@@ -111,11 +111,10 @@ export function isOfficialKimiModelsUrl(url: string): boolean {
 
 export async function discoverKimiModelMetadata(
   accessToken: string,
-  protocol?: KimiWireProtocol,
   options: DiscoverKimiModelMetadataOptions = {},
 ): Promise<KimiOAuthExtras> {
   if (!accessToken) return {};
-  const modelsUrl = getModelsUrl(protocol);
+  const modelsUrl = getModelsUrl();
   if (!isOfficialKimiModelsUrl(modelsUrl)) return {};
   const timeoutMs = options.timeoutMs ?? DEFAULT_DISCOVERY_TIMEOUT_MS;
   const controller = new AbortController();

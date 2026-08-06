@@ -21,7 +21,7 @@ export function registerKimiOverrideProvider(pi: ExtensionAPI, state: KimiRuntim
   if (!state.nativeSnapshot) return;
   pi.registerProvider(PROVIDER_ID, {
     api: OVERRIDE_KIMI_API,
-    baseUrl: getDefaultBaseUrl("openai"),
+    baseUrl: getDefaultBaseUrl(),
     streamSimple: createKimiStreamSimple(state),
     models: buildOverrideModels(
       state.nativeSnapshot,

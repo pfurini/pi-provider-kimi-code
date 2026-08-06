@@ -8,6 +8,7 @@ import {
   ConfigError,
   DEFAULT_KIMI_CODE_CONFIG,
   KIMI_TOOL_NAMES,
+  LEGACY_PROTOCOL_MIGRATION_MESSAGE,
   ensureKimiCodeConfig,
   getGlobalKimiCodeConfigPath,
   getProjectKimiCodeConfigPath,
@@ -264,11 +265,81 @@ describe("provider.identityHeaders", () => {
   });
 });
 
+describe("legacy protocol migration (plan PR 7)", () => {
+  it("loads a home config carrying `protocol`, drops the key, and warns once naming provider.mode", () => {
+    const cwd = tempDir("kimi-config-cwd");
+    const home = tempDir("kimi-config-home");
+    writeJson(getGlobalKimiCodeConfigPath(home), { protocol: "anthropic" });
+
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "));
+    let loaded: KimiCodeConfig;
+    try {
+      loaded = loadKimiCodeConfig({ cwd, home, env: {} });
+      // Second load with the key still present must stay silent (process-global
+      // one-time dedupe, mirroring warnDatasourceRemovedOnce).
+      loadKimiCodeConfig({ cwd, home, env: {} });
+    } finally {
+      console.warn = originalWarn;
+    }
+
+    assert.equal(Object.hasOwn(loaded, "protocol"), false);
+    assert.equal(warnings.length, 1, "the notice fires exactly once across two loads");
+    assert.match(warnings[0]!, /protocol/);
+    assert.match(warnings[0]!, /provider\.mode.*kimi-override/s);
+  });
+
+  it("also drops+ignores `protocol` from a trusted project config file (same code path, process-global dedupe)", () => {
+    // The dedupe flag is process-global (like warnDatasourceRemovedOnce), so
+    // this only asserts a *second* trigger — via the project-layer path this
+    // time, a different config entirely — does not add another warning; the
+    // home-file test above already proves the first-ever trigger warns with
+    // the right content. Together they cover both file layers.
+    const cwd = tempDir("kimi-config-cwd");
+    const home = tempDir("kimi-config-home");
+    writeJson(getProjectKimiCodeConfigPath(cwd), { protocol: "openai" });
+
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "));
+    let loaded: KimiCodeConfig;
+    try {
+      loaded = loadKimiCodeConfig({ cwd, home, env: {} });
+    } finally {
+      console.warn = originalWarn;
+    }
+
+    assert.equal(Object.hasOwn(loaded, "protocol"), false);
+    assert.equal(warnings.length, 0, "the process-global notice already fired in an earlier test");
+  });
+
+  it("throws ConfigError for a programmatic {protocol} override, with the same migration message", () => {
+    const cwd = tempDir("kimi-config-cwd");
+    const home = tempDir("kimi-config-home");
+
+    assert.throws(
+      () => loadKimiCodeConfig({ cwd, home, env: {} }, { protocol: "anthropic" } as never),
+      (error: unknown) =>
+        error instanceof ConfigError && error.message.includes(LEGACY_PROTOCOL_MIGRATION_MESSAGE),
+    );
+  });
+
+  it("ignores a stray `protocol` key when validating an already-merged config object", () => {
+    const loaded = validateKimiCodeConfig({
+      ...DEFAULT_KIMI_CODE_CONFIG,
+      protocol: "openai",
+    });
+
+    assert.equal(Object.hasOwn(loaded, "protocol"), false);
+  });
+});
+
 describe("prompts config (WS-L, plan PR 6)", () => {
   it("loads with all addenda off when the config file omits prompts (migration-tolerant)", () => {
     const cwd = tempDir("kimi-config-cwd");
     const home = tempDir("kimi-config-home");
-    writeJson(getGlobalKimiCodeConfigPath(home), { protocol: "anthropic" });
+    writeJson(getGlobalKimiCodeConfigPath(home), { uploads: { thresholdBytes: 2048 } });
 
     const loaded = loadKimiCodeConfig({ cwd, home, env: {} });
 

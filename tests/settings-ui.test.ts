@@ -14,15 +14,12 @@ import {
   buildSettingsTheme,
   formatActiveAddenda,
   formatByteSize,
-  formatProtocolStatus,
   formatScopeDescription,
   formatToolStatus,
   formatUploadThresholdStatus,
   homeRelative,
   moonshotStatus,
   parseByteSizeInput,
-  protocolMenuItem,
-  setProtocol,
   setUploadThreshold,
   toggleCollapsed,
   toggleEnabled,
@@ -61,7 +58,6 @@ function sources(overrides: Partial<KimiCodeConfigSources> = {}): KimiCodeConfig
     },
     uploads: { thresholdBytes: "runtime" },
     image: { max_edge_px: "default" },
-    protocol: "env",
     provider: { mode: "default", identityHeaders: "default" },
     ...overrides,
   };
@@ -88,7 +84,6 @@ describe("byte size helpers", () => {
 
 describe("settings title, status, and menu helpers", () => {
   const effectiveConfig = config({
-    protocol: "anthropic",
     uploads: { thresholdBytes: 1536 },
     tools: {
       moonshot_search: { enabled: true, default_collapsed: false },
@@ -103,7 +98,6 @@ describe("settings title, status, and menu helpers", () => {
         `Kimi settings (provider v${PROVIDER_VERSION})`,
         "",
         "Model: Kimi K2",
-        "Protocol: anthropic (env)",
         "Upload threshold: 1.50 KiB (runtime)",
         "",
         "Effective tools:",
@@ -120,21 +114,18 @@ describe("settings title, status, and menu helpers", () => {
         "Edit home config",
         "File: ~/.pi/providers/kimi-coding/config.json",
         "",
-        "protocol: anthropic",
         "upload threshold: 1.50 KiB",
         "",
         "moonshot_search: enabled, default expanded",
         "moonshot_fetch: disabled, default collapsed",
       ].join("\n"),
     );
-    assert.equal(formatProtocolStatus(effectiveConfig), "protocol: anthropic");
     assert.equal(formatUploadThresholdStatus(effectiveConfig), "upload threshold: 1.50 KiB");
     assert.equal(formatToolStatus(effectiveConfig, "moonshot_search"), "enabled, default expanded");
     assert.equal(
       toolMenuItem(effectiveConfig, "moonshot_search"),
       "moonshot_search -> enabled, default expanded",
     );
-    assert.equal(protocolMenuItem(effectiveConfig), "Protocol -> anthropic");
     assert.equal(uploadThresholdMenuItem(effectiveConfig), "Upload threshold -> 1.50 KiB");
     assert.equal(
       moonshotStatus(effectiveConfig),
@@ -215,18 +206,16 @@ describe("formatActiveAddenda (Slice C, plan PR 6)", () => {
 });
 
 describe("settings config mutators", () => {
-  it("returns updated copies for tool, protocol, and upload edits", () => {
+  it("returns updated copies for tool and upload edits", () => {
     const base = config();
 
     const enabled = toggleEnabled(base, "moonshot_search");
     const expanded = toggleCollapsed(base, "moonshot_search");
-    const protocol = setProtocol(base, "anthropic");
     const threshold = setUploadThreshold(base, 2048);
 
     assert.equal(base.tools.moonshot_search.enabled, false);
     assert.equal(enabled.tools.moonshot_search.enabled, true);
     assert.equal(expanded.tools.moonshot_search.default_collapsed, false);
-    assert.equal(protocol.protocol, "anthropic");
     assert.equal(threshold.uploads.thresholdBytes, 2048);
   });
 });

@@ -1165,15 +1165,11 @@ describe("createKimiStreamSimple", () => {
   const makeStreamState = (
     partial: {
       model?: KimiResolvedModelConfig;
-      protocol?: "openai" | "anthropic";
       modelRegistry?: KimiRuntimeState["modelRegistry"];
     } = {},
   ): KimiRuntimeState => ({
     cwd: "/tmp/kimi-test",
-    config: {
-      ...DEFAULT_KIMI_CODE_CONFIG,
-      protocol: partial.protocol ?? DEFAULT_KIMI_CODE_CONFIG.protocol,
-    },
+    config: { ...DEFAULT_KIMI_CODE_CONFIG },
     resolvedModel: partial.model ?? defaultModelConfig,
     modelExtras: {},
     projectTrusted: false,
@@ -1208,7 +1204,6 @@ describe("createKimiStreamSimple", () => {
   it("uses the selected model's disabled reasoning capability at request time", async () => {
     const state = makeStreamState({
       model: { ...defaultModelConfig, reasoning: true, supportsThinkingType: "only" },
-      protocol: "anthropic",
     });
 
     const payload = await capturePayload(state, streamModel({ reasoning: false }));
@@ -1219,7 +1214,6 @@ describe("createKimiStreamSimple", () => {
   it("uses the selected model's thinking capability instead of the standard model's", async () => {
     const state = makeStreamState({
       model: { ...defaultModelConfig, reasoning: false, supportsThinkingType: "no" },
-      protocol: "anthropic",
     });
     // compat.forceAdaptiveThinking rides on the model itself post-WS-A: native
     // Kimi models carry it from Pi's own registry (models/data/kimi-coding.json);
@@ -1251,7 +1245,6 @@ describe("createKimiStreamSimple", () => {
       },
     };
     const state = makeStreamState({
-      protocol: "anthropic",
       modelRegistry: registry as unknown as KimiRuntimeState["modelRegistry"],
     });
 
@@ -1300,7 +1293,6 @@ describe("createKimiStreamSimple", () => {
       },
     };
     const state = makeStreamState({
-      protocol: "anthropic",
       modelRegistry: registry as unknown as KimiRuntimeState["modelRegistry"],
     });
 

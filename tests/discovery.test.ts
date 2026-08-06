@@ -1,7 +1,7 @@
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { DEFAULT_KIMI_CODE_CONFIG } from "../src/config.ts";
-import { DEFAULT_KIMI_MODEL_INPUT } from "../src/constants.ts";
+import { DEFAULT_KIMI_MODEL_INPUT, getBaseUrl } from "../src/constants.ts";
 import {
   applyKimiOAuthExtrasToModel,
   buildKimiModelFromConfig,
@@ -98,7 +98,7 @@ describe("discoverKimiModelMetadata", () => {
     });
     const refreshCalls: string[] = [];
 
-    const result = await discoverKimiModelMetadata("tok-stale", undefined, {
+    const result = await discoverKimiModelMetadata("tok-stale", {
       refreshAccessToken: async (token) => {
         refreshCalls.push(token);
         return "tok-new";
@@ -136,7 +136,7 @@ describe("discoverKimiModelMetadata", () => {
     const unauthorized = jsonResponse({ error: { type: "invalid_authentication_error" } }, 401);
     mock = mockFetch(() => unauthorized);
 
-    const result = await discoverKimiModelMetadata("tok-stale", undefined, {
+    const result = await discoverKimiModelMetadata("tok-stale", {
       refreshAccessToken: async () => null,
     });
 
@@ -153,7 +153,7 @@ describe("discoverKimiModelMetadata", () => {
     const unauthorized = jsonResponse({ error: { type: "invalid_authentication_error" } }, 401);
     mock = mockFetch(() => unauthorized);
 
-    const result = await discoverKimiModelMetadata("tok-stale", undefined, {
+    const result = await discoverKimiModelMetadata("tok-stale", {
       refreshAccessToken: async () => "tok-stale",
     });
 
@@ -176,7 +176,7 @@ describe("discoverKimiModelMetadata", () => {
       return jsonResponse({ data: [{ id: "kimi-for-coding" }] });
     });
 
-    const result = await discoverKimiModelMetadata("tok-stale", undefined, {
+    const result = await discoverKimiModelMetadata("tok-stale", {
       timeoutMs: 1,
       refreshAccessToken: async () => {
         await new Promise((resolve) => setTimeout(resolve, 10));
@@ -287,7 +287,7 @@ describe("discoverKimiModelMetadata", () => {
         }),
     );
 
-    const result = await discoverKimiModelMetadata("tok-1", undefined, { timeoutMs: 1 });
+    const result = await discoverKimiModelMetadata("tok-1", { timeoutMs: 1 });
     assert.deepEqual(result, {});
   });
 
@@ -378,6 +378,38 @@ describe("discoverKimiModelMetadata", () => {
   it("accepts the canonical Kimi Code catalog URL", () => {
     assert.equal(isOfficialKimiModelsUrl("https://api.kimi.com/coding/v1/models"), true);
     assert.equal(isOfficialKimiModelsUrl("https://api.kimi.com/coding/models"), false);
+  });
+});
+
+describe("getBaseUrl (plan PR 7, protocol removal)", () => {
+  it("returns the coding base URL with no protocol argument", () => {
+    assert.equal(getBaseUrl(), "https://api.kimi.com/coding/v1");
+  });
+
+  it("still honors KIMI_CODE_BASE_URL / KIMI_BASE_URL overrides", () => {
+    const originalCode = process.env.KIMI_CODE_BASE_URL;
+    const originalPlain = process.env.KIMI_BASE_URL;
+    try {
+      delete process.env.KIMI_BASE_URL;
+      process.env.KIMI_CODE_BASE_URL = "https://proxy.example.com/kimi";
+      assert.equal(getBaseUrl(), "https://proxy.example.com/kimi");
+
+      delete process.env.KIMI_CODE_BASE_URL;
+      process.env.KIMI_BASE_URL = "https://official.example.com/kimi";
+      assert.equal(getBaseUrl(), "https://official.example.com/kimi");
+    } finally {
+      if (originalCode === undefined) delete process.env.KIMI_CODE_BASE_URL;
+      else process.env.KIMI_CODE_BASE_URL = originalCode;
+      if (originalPlain === undefined) delete process.env.KIMI_BASE_URL;
+      else process.env.KIMI_BASE_URL = originalPlain;
+    }
+  });
+
+  it("discoverKimiModelMetadata posts to the coding /v1/models endpoint with no protocol argument", async () => {
+    mock = mockFetch(() => jsonResponse({ data: [{ id: "kimi-for-coding" }] }));
+    await discoverKimiModelMetadata("tok-1", {});
+    assert.equal(mock.calls.length, 1);
+    assert.equal(mock.calls[0]?.url, "https://api.kimi.com/coding/v1/models");
   });
 });
 

@@ -311,7 +311,7 @@ function partialBlock(value: number): string {
   return "▉";
 }
 
-export function buildKimiUsageUrl(baseUrl = getBaseUrl("openai")): string {
+export function buildKimiUsageUrl(baseUrl = getBaseUrl()): string {
   const normalized = baseUrl.replace(/\/+$/, "");
   return normalized.endsWith("/v1") ? `${normalized}/usages` : `${normalized}/v1/usages`;
 }

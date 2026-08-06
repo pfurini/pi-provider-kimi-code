@@ -59,7 +59,6 @@ export interface KimiCodeConfig {
   // Longest-edge ceiling (px) for the image compression ladder. Applied before
   // the upload threshold, which then acts on the compressed bytes.
   image: { max_edge_px: number };
-  protocol: "openai" | "anthropic";
   provider: { mode: KimiCodeProviderMode; identityHeaders: IdentityMode };
   // System-prompt addenda (WS-L, plan PR 6). Keyed by PromptAddendum.id; a
   // present key not enabled explicitly (or absent entirely) means off. Never
@@ -80,7 +79,6 @@ export type KimiCodeConfigPatch = Partial<{
   tools: Partial<Record<KimiToolName, Partial<{ enabled: unknown; default_collapsed: unknown }>>>;
   uploads: Partial<{ thresholdBytes: unknown }>;
   image: Partial<{ max_edge_px: unknown }>;
-  protocol: unknown;
   provider: Partial<{ mode: unknown; identityHeaders: unknown }>;
   prompts: Partial<Record<string, Partial<{ enabled: unknown }>>>;
 }>;
@@ -102,7 +100,6 @@ export interface KimiCodeConfigSources {
   tools: Record<KimiToolName, { enabled: KimiConfigSource; default_collapsed: KimiConfigSource }>;
   uploads: { thresholdBytes: KimiConfigSource };
   image: { max_edge_px: KimiConfigSource };
-  protocol: KimiConfigSource;
   provider: { mode: KimiConfigSource; identityHeaders: KimiConfigSource };
 }
 
@@ -166,7 +163,6 @@ export const DEFAULT_KIMI_CODE_CONFIG: KimiCodeConfig = {
   tools: makeDefaultTools(),
   uploads: { thresholdBytes: 1048576 },
   image: { max_edge_px: 2000 },
-  protocol: "openai",
   provider: { mode: "native", identityHeaders: "native" },
   prompts: defaultPromptsConfig(),
 };
@@ -276,9 +272,6 @@ function envConfigPatch(env: NodeJS.ProcessEnv): KimiCodeConfigPatch {
   const imageMaxEdge = parsePositiveNumber(env.KIMI_IMAGE_MAX_EDGE_PX);
   if (imageMaxEdge !== undefined) patch.image = { max_edge_px: imageMaxEdge };
 
-  const protocol = env.KIMI_CODE_PROTOCOL?.trim();
-  if (protocol) patch.protocol = protocol;
-
   const capabilities = env.KIMI_MODEL_CAPABILITIES;
   if (capabilities) {
     const caps = new Set(
@@ -330,15 +323,6 @@ function requirePositiveNumber(raw: unknown, configPath: string, pointer: string
 function requireBoolean(raw: unknown, configPath: string, pointer: string): boolean {
   if (typeof raw === "boolean") return raw;
   return fail(configPath, pointer, `expected a boolean, got ${JSON.stringify(raw)}`);
-}
-
-function requireProtocol(
-  raw: unknown,
-  configPath: string,
-  pointer: string,
-): KimiCodeConfig["protocol"] {
-  if (raw === "openai" || raw === "anthropic") return raw;
-  return fail(configPath, pointer, `expected "openai" | "anthropic", got ${JSON.stringify(raw)}`);
 }
 
 function requireProviderMode(
@@ -484,7 +468,6 @@ export function validateKimiCodeConfig(
         "/image/max_edge_px",
       ),
     },
-    protocol: requireProtocol(config.protocol, configPath, "/protocol"),
     provider: validateProviderConfig(config.provider, configPath, "/provider"),
     // Migration: a config predating `prompts` (or one that omits it) defaults
     // to all-off, mirroring the provider.identityHeaders precedent above.
@@ -579,7 +562,6 @@ function buildSources(
     tools,
     uploads: { thresholdBytes: sourceForPath(layers, ["uploads", "thresholdBytes"]) },
     image: { max_edge_px: sourceForPath(layers, ["image", "max_edge_px"]) },
-    protocol: sourceForPath(layers, ["protocol"]),
     provider: {
       mode: sourceForPath(layers, ["provider", "mode"]),
       identityHeaders: sourceForPath(layers, ["provider", "identityHeaders"]),
@@ -626,14 +608,47 @@ function warnDatasourceRemovedOnce(merged: Record<string, unknown>): void {
   );
 }
 
+// Legacy `protocol` migration (§7 WS-H, plan PR 7): `protocol` chose a base
+// URL only; that role now belongs to `provider.mode` ("kimi-override" selects
+// the openai-completions transport at /coding/v1, "native" reuses Pi's own
+// kimi-coding provider untouched). Never inferred (D3) — a config that still
+// carries `protocol` in a file is warned once and the key is simply ignored
+// (config stays valid); a caller that passes `protocol` programmatically
+// (KimiCode({ protocol }) or loadKimiCodeConfig's overrides argument) gets a
+// hard validation error instead, since that is a code change under the
+// caller's direct control, not a stale file a warning can defer.
+export const LEGACY_PROTOCOL_MIGRATION_MESSAGE =
+  'The `protocol` config key has been removed. Use `provider.mode: "kimi-override"` to select ' +
+  "the openai-completions transport at /coding/v1 (or leave `provider.mode` unset for native " +
+  "mode, which reuses Pi's own kimi-coding provider).";
+
+// Process-global one-time dedupe, mirroring warnDatasourceRemovedOnce above:
+// the notice is documentation, not a per-reload diagnostic.
+let protocolMigrationNoticeShown = false;
+
+function warnLegacyProtocolOnce(merged: Record<string, unknown>): void {
+  if (!Object.hasOwn(merged, "protocol")) return;
+  if (protocolMigrationNoticeShown) return;
+  protocolMigrationNoticeShown = true;
+  console.warn(`[kimi-coding] ${LEGACY_PROTOCOL_MIGRATION_MESSAGE}`);
+}
+
 export function loadKimiCodeConfig(
   options: LoadKimiCodeConfigOptions,
   overrides?: KimiCodeConfigPatch,
 ): KimiCodeConfig {
+  if (overrides && Object.hasOwn(overrides, "protocol")) {
+    throw new ConfigError(LEGACY_PROTOCOL_MIGRATION_MESSAGE, "<programmatic>");
+  }
   let merged = clone(DEFAULT_KIMI_CODE_CONFIG) as unknown as Record<string, unknown>;
   for (const layer of loadLayers(options)) {
     merged = mergeConfigPatch(merged, layer.config);
   }
+  // Checked on the file+env merge, before overrides are applied: overrides
+  // never legitimately carry `protocol` (guarded above), so this only ever
+  // catches a file layer in practice (envConfigPatch no longer reads
+  // KIMI_CODE_PROTOCOL into `protocol` at all).
+  warnLegacyProtocolOnce(merged);
   if (overrides) {
     merged = mergeConfigPatch(merged, overrides as Record<string, unknown>);
   }
