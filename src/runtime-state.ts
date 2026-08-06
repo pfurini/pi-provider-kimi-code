@@ -25,6 +25,10 @@ export interface KimiRuntimeState {
   // upload results or tool-schema memoization. Created in KimiCode().
   uploadCache: Map<string, string>;
   schemaCache: ToolSchemaCache;
+  // Whether this factory owns a provider registration. KimiCode() sets it true;
+  // KimiTools() (tools + settings only) sets it false, so the shared settings
+  // save path never re-registers a provider it does not own (WS-G item 5).
+  registersProvider: boolean;
   // kimi-override mode only (R6): the native model list, snapshotted once
   // from ctx.modelRegistry BEFORE the first override registration. Reading
   // it again after registering would clone the override's own clones —

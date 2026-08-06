@@ -185,7 +185,10 @@ async function openSettingsMenu(
     }),
     refreshModelExtras(state, usageToken),
   ]);
-  if (modelsRefreshed) await registerKimiProvider(pi, state);
+  // Only re-register when this factory owns a provider (KimiCode). KimiTools()
+  // still refreshes model metadata for the usage display but must never
+  // register/unregister a provider (WS-G item 5).
+  if (modelsRefreshed && state.registersProvider) await registerKimiProvider(pi, state);
   const usage = usageSnapshot.summary;
   const authSource = resolvedAuth?.source;
 
@@ -478,23 +481,40 @@ function startModelDiscovery(pi: ExtensionAPI, state: KimiRuntimeState): void {
     });
 }
 
-// WS-A item 4: a second KimiCode() install against an already-installed
-// ExtensionAPI handle is an actionable configuration error, not a silent
-// double-registration. Keyed on the `pi` handle itself (not the factory
-// instance) so separate `pi` handles / separate agents stay isolated —
+// WS-A item 4: a second KimiCode()/KimiTools() install against an
+// already-installed ExtensionAPI handle is an actionable configuration error,
+// not a silent double-registration. Keyed on the `pi` handle itself (not the
+// factory instance) so separate `pi` handles / separate agents stay isolated —
 // exactly the isolation a duplicate install on the SAME handle would break.
 const installedExtensionApis = new WeakSet<ExtensionAPI>();
+
+function claimSingleInstall(pi: ExtensionAPI, factoryName: string): void {
+  if (installedExtensionApis.has(pi)) {
+    throw new Error(
+      "pi-provider-kimi-code is already installed on this Pi extension API handle. " +
+        `${factoryName}() must not be invoked more than once for the same ExtensionAPI.`,
+    );
+  }
+  installedExtensionApis.add(pi);
+}
+
+function registerKimiSettingsCommand(pi: ExtensionAPI, state: KimiRuntimeState): void {
+  pi.registerCommand("kimi-settings", {
+    description: "Show Kimi usage and configure optional Kimi tools",
+    handler: async (_args, ctx) => {
+      if (ctx.mode !== "tui") {
+        ctx.ui.notify("/kimi-settings requires TUI mode", "error");
+        return;
+      }
+      await openSettingsMenu(pi, ctx, state);
+    },
+  });
+}
 
 export function KimiCode(overrides?: KimiCodeConfigPatch): ExtensionFactory {
   return async (pi: ExtensionAPI) => {
     assertKimiForkCapabilities(piForkCapabilities);
-    if (installedExtensionApis.has(pi)) {
-      throw new Error(
-        "pi-provider-kimi-code is already installed on this Pi extension API handle. " +
-          "KimiCode() must not be invoked more than once for the same ExtensionAPI.",
-      );
-    }
-    installedExtensionApis.add(pi);
+    claimSingleInstall(pi, "KimiCode");
     const cwd = process.cwd();
     const config = loadKimiCodeConfig(
       { cwd, home: os.homedir(), includeProject: false },
@@ -509,6 +529,7 @@ export function KimiCode(overrides?: KimiCodeConfigPatch): ExtensionFactory {
       overrides,
       uploadCache: new Map(),
       schemaCache: createToolSchemaCache(),
+      registersProvider: true,
     };
     reloadEffectiveKimiRuntimeConfig(state, cwd, false);
     await registerKimiProvider(pi, state);
@@ -545,16 +566,7 @@ export function KimiCode(overrides?: KimiCodeConfigPatch): ExtensionFactory {
       await registerKimiProvider(pi, state);
     });
 
-    pi.registerCommand("kimi-settings", {
-      description: "Show Kimi usage and configure optional Kimi tools",
-      handler: async (_args, ctx) => {
-        if (ctx.mode !== "tui") {
-          ctx.ui.notify("/kimi-settings requires TUI mode", "error");
-          return;
-        }
-        await openSettingsMenu(pi, ctx, state);
-      },
-    });
+    registerKimiSettingsCommand(pi, state);
 
     // Native mode runs zero authenticated network I/O during factory/session
     // start (§6); the kimi-override transport is the only consumer of the
@@ -562,6 +574,48 @@ export function KimiCode(overrides?: KimiCodeConfigPatch): ExtensionFactory {
     if (state.config.provider.mode === "kimi-override") {
       startModelDiscovery(pi, state);
     }
+  };
+}
+
+// WS-G item 5: install the configured Moonshot tools and the /kimi-settings
+// command WITHOUT registering (or unregistering) a provider and without running
+// model discovery. For hosts that want Kimi's tools/settings layered on top of a
+// different active provider. Shares the duplicate-install guard with KimiCode()
+// (one install per ExtensionAPI handle); separate handles stay isolated.
+export function KimiTools(overrides?: KimiCodeConfigPatch): ExtensionFactory {
+  return async (pi: ExtensionAPI) => {
+    claimSingleInstall(pi, "KimiTools");
+    const cwd = process.cwd();
+    const config = loadKimiCodeConfig(
+      { cwd, home: os.homedir(), includeProject: false },
+      overrides,
+    );
+    const state: KimiRuntimeState = {
+      cwd,
+      config,
+      resolvedModel: { ...config.model },
+      modelExtras: {},
+      projectTrusted: false,
+      overrides,
+      uploadCache: new Map(),
+      schemaCache: createToolSchemaCache(),
+      registersProvider: false,
+    };
+    reloadEffectiveKimiRuntimeConfig(state, cwd, false);
+    registerConfiguredMoonshotTools(pi, state, { updateActiveTools: false });
+
+    pi.on("session_start", async (_event, ctx) => {
+      // Tools still need the live registry for getProviderAuth (D-A); no
+      // provider registration, snapshot capture, or discovery here.
+      state.modelRegistry = ctx.modelRegistry;
+      const projectTrusted = await isKimiProjectConfigApproved(ctx, ctx.cwd);
+      applyEffectiveKimiRuntimeConfig(pi, state, ctx.cwd, {
+        updateActiveTools: true,
+        projectTrusted,
+      });
+    });
+
+    registerKimiSettingsCommand(pi, state);
   };
 }
 

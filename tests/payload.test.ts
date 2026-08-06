@@ -1038,6 +1038,7 @@ describe("createKimiStreamSimple", () => {
     modelRegistry: partial.modelRegistry,
     uploadCache: new Map(),
     schemaCache: createToolSchemaCache(),
+    registersProvider: false,
   });
 
   const capturePayload = async (

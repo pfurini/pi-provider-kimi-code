@@ -67,6 +67,7 @@ function makeState(mode: KimiCodeProviderMode): KimiRuntimeState {
     nativeSnapshot,
     uploadCache: new Map(),
     schemaCache: createToolSchemaCache(),
+    registersProvider: true,
   };
 }
 

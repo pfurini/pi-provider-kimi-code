@@ -33,6 +33,7 @@ function makeState(overrides: Partial<KimiRuntimeState> = {}): KimiRuntimeState 
     projectTrusted: false,
     uploadCache: new Map(),
     schemaCache: createToolSchemaCache(),
+    registersProvider: false,
     ...overrides,
   };
 }

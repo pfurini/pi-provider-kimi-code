@@ -283,6 +283,7 @@ export function streamSimpleKimi(
     projectTrusted: false,
     uploadCache: new Map(),
     schemaCache: createToolSchemaCache(),
+    registersProvider: false,
   };
   return streamKimi(state, model, context, options);
 }
