@@ -1,0 +1,16 @@
+{
+  "canonicalizationRules": "scripts/oracle/README.md",
+  "config": {
+    "transport": "openai-completions",
+    "wireModelId": "kimi-for-coding",
+    "baseUrl": "https://api.kimi.com/coding/v1"
+  },
+  "conversations": [
+    "multi-turn-tool-result",
+    "system-tools-user-text"
+  ],
+  "corpusHash": "ce2a444d392f1be0da201099a0952fb87000b4aad9824ac6df0dc1c7b102aa25",
+  "nodeVersion": "v26.6.0",
+  "scope": "override-mode (openai-completions / kimi transport) only",
+  "sourceSHA": "7c919f0376c0331d0d057ef3643c7adcc2c55802"
+}

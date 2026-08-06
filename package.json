@@ -49,6 +49,8 @@
     "build": "echo 'nothing to build'",
     "check": "tsc --noEmit && tsc --noEmit -p tsconfig.vendor.json",
     "check:vendor": "node scripts/sync-upstream.mjs --check",
+    "oracle:generate": "node scripts/oracle/generate.mjs",
+    "oracle:check-clean": "node scripts/oracle/check-clean.mjs",
     "setup:pi-fork": "node scripts/setup-pi-fork.mjs",
     "test": "node --test tests/*.test.ts",
     "lint": "oxlint .",
