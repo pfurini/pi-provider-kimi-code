@@ -162,7 +162,9 @@ function makeDefaultTools(): KimiCodeConfig["tools"] {
 export function defaultPromptsConfig(): KimiCodeConfig["prompts"] {
   const prompts: KimiCodeConfig["prompts"] = {};
   for (const addendum of KIMI_PROMPT_ADDENDA) {
-    prompts[addendum.id] = { enabled: false };
+    // OFF unless the addendum itself carries promotion evidence (D9). The
+    // default stays false for anything unproven; see PromptAddendum.rationale.
+    prompts[addendum.id] = { enabled: addendum.defaultEnabled === true };
   }
   return prompts;
 }
