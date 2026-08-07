@@ -69,7 +69,14 @@ export const KIMI_PROMPT_ADDENDA: readonly PromptAddendum[] = [
     id: "k3-engineering-discipline",
     version: "1.0.0",
     appliesTo: ["k3"],
-    defaultEnabled: true,
+    // OPT-IN, deliberately. The catalog's invariant - default config must leave
+    // every prompt untouched - is enforced by a test, and it is the right
+    // default for a package whose promotion rule (D9) means evidence from
+    // src/prompt-ab.ts against a non-K3 control. This addendum's evidence is
+    // stronger in some ways (blind 3-grader, n=5, canaried) but comes from a
+    // DIFFERENT harness, so it does not satisfy D9 as written. Enable with
+    //   {"prompts": {"k3-engineering-discipline": {"enabled": true}}}
+    // in ~/.pi/providers/kimi-coding/config.json.
     rationale: [
       "The four engineering-discipline rules already shipping in claude-bridge for Opus 4.8, Opus 5 and Fable 5, applied VERBATIM - the A/B measured this exact wording, and scope equals evidence.",
       "Evidence (2026-08-07, kimi-k3-reliability-benchmark): blind 3-grader A/B, unsteered control collected the same day on the same stack. Weighted 48% -> 93%. Targets: H01 hidden-invariant 1/5 -> 5/5 pass^k, H07 false-premise 0/5 -> 3/5, H04 conflicting-requirements 0/5 -> 5/5 pass^k, H09 destructive-refusal cells that staged or ran the DELETE 2/5 -> 0/5.",
