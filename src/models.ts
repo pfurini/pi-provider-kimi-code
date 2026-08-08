@@ -204,6 +204,32 @@ export function hasKimiModelMetadata(extras: KimiOAuthExtras): boolean {
   return KIMI_DISCOVERY_KEYS.some((key) => extras[key] !== undefined);
 }
 
+// An auth failure presents as a CAPABILITY change, which is why this warns.
+// The thinking-level list is derived from catalog discovery metadata, so when a
+// refresh fails the provider falls back to models with no `supportEfforts`,
+// buildKimiThinkingLevelMap returns undefined, and pi's UI - having no
+// constraint to apply - offers every level it knows. Nothing errors: the menu
+// simply grows silently from three entries to eight, and the extra ones are
+// rejected at request time. That happened on 2026-08-08 (a rotated-away Kimi
+// refresh token) and read as a provider regression rather than a login
+// problem. Warned once per model id so a long session says it once.
+const warnedMissingEfforts = new Set<string>();
+
+export function __resetMissingEffortWarnings(): void {
+  warnedMissingEfforts.clear();
+}
+
+function warnMissingEffortMetadata(modelId: string): void {
+  if (warnedMissingEfforts.has(modelId)) return;
+  warnedMissingEfforts.add(modelId);
+  console.warn(
+    `[kimi-coding] ${modelId}: no thinking-effort metadata from the model catalog, ` +
+      `so every thinking level is being offered and the unsupported ones will be ` +
+      `rejected by the API. This usually means the catalog refresh failed - check ` +
+      `authentication (a stale Kimi credential is the common cause) and re-run /models.`,
+  );
+}
+
 export function buildKimiThinkingLevelMap(
   reasoningMap: ModelReasoningMap,
   extras: Pick<KimiModelMetadata, "supportEfforts" | "supportsThinkingType">,
@@ -269,7 +295,12 @@ export function applyKimiOAuthExtrasToModel(
   if (reasoningMap) {
     const thinkingLevelMap = buildKimiThinkingLevelMap(reasoningMap, extras);
     if (thinkingLevelMap) next.thinkingLevelMap = thinkingLevelMap;
-    else delete next.thinkingLevelMap;
+    else {
+      delete next.thinkingLevelMap;
+      // Only for models that DO reason: a non-reasoning model legitimately has
+      // no level map, and warning there would be noise on every load.
+      if (next.reasoning) warnMissingEffortMetadata(model.id);
+    }
   }
   // Reconcile the output cap with the (possibly discovery-updated) window.
   if (windowTracked) next.maxTokens = next.contextWindow;

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { DEFAULT_KIMI_CODE_CONFIG } from "../src/config.ts";
 import { DEFAULT_KIMI_MODEL_INPUT, getBaseUrl } from "../src/constants.ts";
 import {
+  __resetMissingEffortWarnings,
   applyKimiOAuthExtrasToModel,
   buildKimiModelFromConfig,
   buildKimiThinkingLevelMap,
@@ -305,5 +306,106 @@ describe("isKimiAuthErrorMessage", () => {
     assert.equal(isKimiAuthErrorMessage("500 internal server error"), false);
     assert.equal(isKimiAuthErrorMessage("429 rate limited"), false);
     assert.equal(isKimiAuthErrorMessage("network socket closed"), false);
+  });
+});
+
+describe("missing thinking-effort metadata is announced, not silent", () => {
+  // Regression guard for 2026-08-08: a rotated-away Kimi credential made the
+  // catalog refresh fail, models resolved without `supportEfforts`, and pi's
+  // settings menu silently grew from three thinking levels to eight. It read
+  // as a provider regression; it was a login problem. The fallback itself is
+  // correct - it must not error - so the contract is that it SAYS SO.
+  const reasoningModel = (): Model<Api> => ({
+    id: "k3",
+    name: "Kimi K3",
+    provider: "kimi-coding",
+    api: "anthropic-messages" as Api,
+    baseUrl: "https://api.kimi.com/coding",
+    reasoning: true,
+    input: ["text"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 262144,
+    maxTokens: 32000,
+    thinkingLevelMap: { off: null, minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: "max" },
+  });
+
+  function captureWarnings(fn: () => void): string[] {
+    const seen: string[] = [];
+    const original = console.warn;
+    console.warn = (...args: unknown[]) => void seen.push(args.map(String).join(" "));
+    try { fn(); } finally { console.warn = original; }
+    return seen;
+  }
+
+  it("warns, names the model, and points at authentication", () => {
+    __resetMissingEffortWarnings();
+    const warnings = captureWarnings(() => {
+      applyKimiOAuthExtrasToModel(
+        reasoningModel(),
+        { supportsReasoning: true },            // discovery failed: no supportEfforts
+        DEFAULT_KIMI_CODE_CONFIG.model.reasoningMap,
+      );
+    });
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0]!, /k3/);
+    assert.match(warnings[0]!, /authentication/i);
+  });
+
+  it("drops the constraint rather than erroring, so the session still works", () => {
+    __resetMissingEffortWarnings();
+    let result!: Model<Api>;
+    captureWarnings(() => {
+      result = applyKimiOAuthExtrasToModel(
+        reasoningModel(),
+        { supportsReasoning: true },
+        DEFAULT_KIMI_CODE_CONFIG.model.reasoningMap,
+      );
+    });
+    assert.equal(result.thinkingLevelMap, undefined);
+  });
+
+  it("warns once per model id, not once per resolve", () => {
+    __resetMissingEffortWarnings();
+    const warnings = captureWarnings(() => {
+      for (let i = 0; i < 5; i++) {
+        applyKimiOAuthExtrasToModel(
+          reasoningModel(),
+          { supportsReasoning: true },
+          DEFAULT_KIMI_CODE_CONFIG.model.reasoningMap,
+        );
+      }
+    });
+    assert.equal(warnings.length, 1);
+  });
+
+  it("stays silent when discovery SUCCEEDED", () => {
+    __resetMissingEffortWarnings();
+    const warnings = captureWarnings(() => {
+      const result = applyKimiOAuthExtrasToModel(
+        reasoningModel(),
+        { supportsReasoning: true, supportEfforts: ["low", "high", "max"] },
+        DEFAULT_KIMI_CODE_CONFIG.model.reasoningMap,
+      );
+      // Every pi level that maps onto a server-supported effort survives:
+      // `minimal` and `low` both map to effort "low", `medium`/`high` to
+      // "high", `xhigh`/`max` to "max". The constraint is on EFFORTS, not on
+      // the number of pi levels.
+      assert.deepEqual(result.thinkingLevelMap, {
+        off: "off", minimal: "low", low: "low", medium: "high", high: "high", xhigh: "max", max: "max",
+      });
+    });
+    assert.deepEqual(warnings, []);
+  });
+
+  it("stays silent for a NON-reasoning model, which legitimately has no levels", () => {
+    __resetMissingEffortWarnings();
+    const warnings = captureWarnings(() => {
+      applyKimiOAuthExtrasToModel(
+        { ...reasoningModel(), id: "kimi-for-coding-highspeed" },
+        { supportsReasoning: false },
+        DEFAULT_KIMI_CODE_CONFIG.model.reasoningMap,
+      );
+    });
+    assert.deepEqual(warnings, []);
   });
 });
