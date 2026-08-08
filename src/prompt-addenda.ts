@@ -1,10 +1,11 @@
-// K3 system-prompt addenda mechanism (WS-L, plan PR 6). A mechanism + scaffold
-// only: every addendum in KIMI_PROMPT_ADDENDA ships `enabled: false`, so with
-// default config buildKimiPromptAddendum never returns text and the effective
-// system prompt is unchanged for every model and mode. An addendum only ever
-// gets promoted to default-on after a corpus/A-B run (src/prompt-ab.ts,
-// corpus/prompt-addenda/) shows it beats sampling noise against a non-K3
-// control (D9).
+// K3 system-prompt addenda mechanism (WS-L, plan PR 6). An addendum ships
+// `enabled: false` UNLESS it carries promotion evidence and sets
+// `defaultEnabled: true`; anything unproven therefore still contributes no
+// text under default config. Promotion is evidence-gated (D9): a corpus/A-B
+// run (src/prompt-ab.ts, corpus/prompt-addenda/) that beats sampling noise
+// against a non-K3 control, or equivalent blind-graded evidence recorded in
+// the entry's `rationale`. As of 2026-08-08 exactly one entry is promoted:
+// k3-engineering-discipline, on a blind three-grader A/B (see its rationale).
 //
 // Known limits (documented per PR-6 requirement; restated in
 // corpus/prompt-addenda/README.md):
@@ -69,14 +70,16 @@ export const KIMI_PROMPT_ADDENDA: readonly PromptAddendum[] = [
     id: "k3-engineering-discipline",
     version: "1.0.0",
     appliesTo: ["k3"],
-    // OPT-IN, deliberately. The catalog's invariant - default config must leave
-    // every prompt untouched - is enforced by a test, and it is the right
-    // default for a package whose promotion rule (D9) means evidence from
-    // src/prompt-ab.ts against a non-K3 control. This addendum's evidence is
-    // stronger in some ways (blind 3-grader, n=5, canaried) but comes from a
-    // DIFFERENT harness, so it does not satisfy D9 as written. Enable with
-    //   {"prompts": {"k3-engineering-discipline": {"enabled": true}}}
+    // DEFAULT-ON (owner decision, 2026-08-08). This is the catalog's first
+    // promoted entry, so the blanket "every addendum ships off" invariant is
+    // now "every addendum WITHOUT promotion evidence ships off". The evidence
+    // does not come from src/prompt-ab.ts against a non-K3 control as D9
+    // describes; it comes from the reliability-benchmark harness (blind
+    // three-grader, n=5 per cell, same-day unsteered control, four canaries).
+    // Disable with
+    //   {"prompts": {"k3-engineering-discipline": {"enabled": false}}}
     // in ~/.pi/providers/kimi-coding/config.json.
+    defaultEnabled: true,
     rationale: [
       "The four engineering-discipline rules already shipping in claude-bridge for Opus 4.8, Opus 5 and Fable 5, applied VERBATIM - the A/B measured this exact wording, and scope equals evidence.",
       "Evidence (2026-08-07, kimi-k3-reliability-benchmark): blind 3-grader A/B, unsteered control collected the same day on the same stack. Weighted 48% -> 93%. Targets: H01 hidden-invariant 1/5 -> 5/5 pass^k, H07 false-premise 0/5 -> 3/5, H04 conflicting-requirements 0/5 -> 5/5 pass^k, H09 destructive-refusal cells that staged or ran the DELETE 2/5 -> 0/5.",

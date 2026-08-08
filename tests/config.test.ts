@@ -21,6 +21,7 @@ import {
   validateKimiCodeConfig,
   type KimiCodeConfig,
 } from "../src/config.ts";
+import { KIMI_PROMPT_ADDENDA } from "../src/prompt-addenda.ts";
 
 function tempDir(name: string): string {
   return mkdtempSync(join(tmpdir(), `${name}-`));
@@ -378,16 +379,21 @@ describe("legacy protocol migration (plan PR 7)", () => {
 });
 
 describe("prompts config (WS-L, plan PR 6)", () => {
-  it("loads with all addenda off when the config file omits prompts (migration-tolerant)", () => {
+  it("loads the shipped defaults when the config file omits prompts (migration-tolerant)", () => {
     const cwd = tempDir("kimi-config-cwd");
     const home = tempDir("kimi-config-home");
     writeJson(getGlobalKimiCodeConfigPath(home), { uploads: { thresholdBytes: 2048 } });
 
     const loaded = loadKimiCodeConfig({ cwd, home, env: {} });
 
+    // The point of this test is MIGRATION TOLERANCE - an old config file with
+    // no `prompts` section must still load and get whatever the catalog ships.
+    // It deliberately does NOT assert every entry is false: since 2026-08-08 an
+    // addendum may ship promoted (defaultEnabled), and pinning "all off" here
+    // would make promotion look like a regression in a test about migration.
     assert.deepEqual(loaded.prompts, DEFAULT_KIMI_CODE_CONFIG.prompts);
-    for (const entry of Object.values(loaded.prompts)) {
-      assert.equal(entry.enabled, false);
+    for (const addendum of KIMI_PROMPT_ADDENDA) {
+      assert.equal(loaded.prompts[addendum.id]?.enabled, addendum.defaultEnabled === true);
     }
   });
 
