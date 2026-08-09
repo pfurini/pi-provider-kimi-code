@@ -268,27 +268,34 @@ export function catalogHasAnyModelMetadata(
   return nativeSnapshot.some((m) => hasKimiModelMetadata(getKimiModelMetadata(extras, m.id)));
 }
 
-// Surface a fully-degraded catalog to the user through pi's UI, once per
-// degraded episode per factory (WS-F dedup). Reset by a later healthy refresh
-// (resetCatalogMetadataWarning) so a fresh degradation re-announces. A no-op
-// before session_start binds state.notify - but the offline restore phase never
-// reaches the online-only call site, so the phase that does always has it.
-// Fully isolated: a best-effort diagnostic must never propagate a UI-layer
-// failure into the catalog refresh. Exported for tests/discovery.test.ts.
+// Surface a fully-degraded catalog to the user, once per degraded episode per
+// factory (WS-F dedup). Reset by a later healthy refresh
+// (resetCatalogMetadataWarning) so a fresh degradation re-announces.
+//
+// The dedup flag is burned only AFTER a delivery actually happens, never
+// before: state.notify routes to pi's UI when one is present but is a no-op in
+// print/json mode, so we fall back to console.warn (STDERR, like pi's own
+// print-mode diagnostics) when notify is unbound or the UI silently drops it.
+// Setting the flag first would consume the one-shot on a message nobody saw,
+// leaving a headless session degraded with no diagnostic on any channel. Fully
+// isolated: a UI-layer throw is caught and still routed to stderr, never
+// propagated into the catalog refresh. Exported for tests/discovery.test.ts.
 export function notifyCatalogMetadataMissing(state: KimiRuntimeState): void {
   if (state.warnedCatalogMetadataMissing) return;
-  state.warnedCatalogMetadataMissing = true;
+  const message =
+    `Kimi model catalog returned no usable model metadata. Thinking-capable models ` +
+    `fall back to offering thinking levels the API may reject. This usually means the ` +
+    `catalog refresh could not authenticate — check your Kimi credential (a stale ` +
+    `token is the common cause) and re-run /models.`;
   try {
-    state.notify?.(
-      `Kimi model catalog returned no usable model metadata. Thinking-capable models ` +
-        `fall back to offering thinking levels the API may reject. This usually means the ` +
-        `catalog refresh could not authenticate — check your Kimi credential (a stale ` +
-        `token is the common cause) and re-run /models.`,
-      "warning",
-    );
+    if (state.notify) state.notify(message, "warning");
+    else console.warn(message);
   } catch {
-    // Swallow: notifying is best-effort UX, not a correctness path.
+    // The UI notifier threw (e.g. a stale extension ctx). Still get the
+    // message out on stderr rather than losing it.
+    console.warn(message);
   }
+  state.warnedCatalogMetadataMissing = true;
 }
 
 // Clears the degraded-catalog dedup so the next genuine degradation re-warns.

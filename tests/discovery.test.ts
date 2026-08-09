@@ -409,13 +409,49 @@ describe("degraded catalog is announced at the response level, not per model", (
     assert.equal(calls.length, 2);
   });
 
-  it("cannot throw before session_start binds a notifier, nor when notify itself throws", () => {
-    assert.doesNotThrow(() => notifyCatalogMetadataMissing({} as KimiRuntimeState));
-    const throwing = {
-      notify: () => {
-        throw new Error("UI layer exploded");
-      },
-    } as unknown as KimiRuntimeState;
-    assert.doesNotThrow(() => notifyCatalogMetadataMissing(throwing));
+  // Delivery must never be lost: the dedup flag is burned only after the
+  // message actually reaches a channel. When no UI notifier is bound (or it
+  // throws) the message falls back to console.warn (stderr) instead of
+  // vanishing, and only THEN is the one-shot consumed.
+  function captureConsoleWarn(): { lines: string[]; restore: () => void } {
+    const lines: string[] = [];
+    const original = console.warn;
+    console.warn = (...args: unknown[]) => {
+      lines.push(args.map(String).join(" "));
+    };
+    return { lines, restore: () => { console.warn = original; } };
+  }
+
+  it("falls back to stderr (not silence) when no notifier is bound, then dedupes", () => {
+    const { lines, restore } = captureConsoleWarn();
+    try {
+      const state = {} as KimiRuntimeState;
+      notifyCatalogMetadataMissing(state);
+      // Delivered on the fallback channel, and the flag was burned only after.
+      assert.equal(lines.length, 1);
+      assert.match(lines[0]!, /\/models/);
+      assert.equal(state.warnedCatalogMetadataMissing, true);
+      // Same episode stays silent on every channel.
+      notifyCatalogMetadataMissing(state);
+      assert.equal(lines.length, 1);
+    } finally {
+      restore();
+    }
+  });
+
+  it("routes a throwing UI notifier to stderr rather than losing the message", () => {
+    const { lines, restore } = captureConsoleWarn();
+    try {
+      const throwing = {
+        notify: () => {
+          throw new Error("UI layer exploded");
+        },
+      } as unknown as KimiRuntimeState;
+      assert.doesNotThrow(() => notifyCatalogMetadataMissing(throwing));
+      assert.equal(lines.length, 1);
+      assert.equal(throwing.warnedCatalogMetadataMissing, true);
+    } finally {
+      restore();
+    }
   });
 });

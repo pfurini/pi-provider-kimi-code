@@ -603,11 +603,19 @@ export function KimiCode(overrides?: KimiCodeConfigPatch): ExtensionFactory {
       state.modelRegistry = ctx.modelRegistry;
       // Bind the user-facing notifier to this session's UI before the
       // background catalog refresh below (startModelRefresh) can want it
-      // (src/catalog.ts notifyCatalogMetadataMissing). Routes through the
-      // active mode's implementation — TUI overlay, RPC message, or headless
-      // no-op — instead of console.warn, which would paint over the prompt and
-      // leak into SDK/non-interactive output.
-      state.notify = (message, type) => ctx.ui?.notify?.(message, type);
+      // (src/catalog.ts notifyCatalogMetadataMissing). When dialog-capable UI
+      // is present (TUI overlay or RPC's structured extension_ui_request, both
+      // report ctx.hasUI === true) route through it — that never paints over
+      // the prompt and never lands on the SDK's stdout stream. In print/json
+      // mode pi installs a no-op UI (ctx.hasUI === false, notify silently
+      // dropped), so fall back to console.warn, which writes to STDERR — the
+      // same channel pi's own print-mode diagnostics use — leaving the answer
+      // /JSON on stdout untouched. Never a blanket console.warn: that WOULD
+      // leak into the TUI.
+      state.notify = (message, type) => {
+        if (ctx.hasUI) ctx.ui.notify(message, type);
+        else console.warn(message);
+      };
       const projectTrusted = isKimiProjectConfigApproved(ctx);
       applyEffectiveKimiRuntimeConfig(pi, state, ctx.cwd, {
         updateActiveTools: true,
