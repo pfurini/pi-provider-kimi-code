@@ -16,6 +16,7 @@ import {
   applyKimiOAuthExtrasToModel,
   buildOverrideModels,
   getKimiModelMetadata,
+  hasKimiModelMetadata,
   KIMI_CODING_MODEL_ID,
   KIMI_MODEL_CATALOG_VERSION,
   resolveKimiModelConfig,
@@ -251,6 +252,50 @@ function applyKimiCatalogExtras(
   state.catalogSource = catalogSource;
 }
 
+// Whether a successfully fetched catalog carried usable metadata for ANY model
+// in the native snapshot. The discriminator between the two states that both
+// leave reasoning models with no effort dial:
+//   - degraded / failed refresh -> the response carried nothing for anyone
+//     (this returns false), the warnable case; and
+//   - entitlement -> a populated catalog that simply omits models this account
+//     cannot use (this returns true), which is normal and must stay silent.
+// Deciding per-model instead would warn about every un-entitled model on a
+// perfectly healthy catalog - the same false alarm this whole change removes.
+export function catalogHasAnyModelMetadata(
+  nativeSnapshot: readonly Model<Api>[],
+  extras: KimiOAuthExtras,
+): boolean {
+  return nativeSnapshot.some((m) => hasKimiModelMetadata(getKimiModelMetadata(extras, m.id)));
+}
+
+// Surface a fully-degraded catalog to the user through pi's UI, once per
+// degraded episode per factory (WS-F dedup). Reset by a later healthy refresh
+// (resetCatalogMetadataWarning) so a fresh degradation re-announces. A no-op
+// before session_start binds state.notify - but the offline restore phase never
+// reaches the online-only call site, so the phase that does always has it.
+// Fully isolated: a best-effort diagnostic must never propagate a UI-layer
+// failure into the catalog refresh. Exported for tests/discovery.test.ts.
+export function notifyCatalogMetadataMissing(state: KimiRuntimeState): void {
+  if (state.warnedCatalogMetadataMissing) return;
+  state.warnedCatalogMetadataMissing = true;
+  try {
+    state.notify?.(
+      `Kimi model catalog returned no usable model metadata. Thinking-capable models ` +
+        `fall back to offering thinking levels the API may reject. This usually means the ` +
+        `catalog refresh could not authenticate — check your Kimi credential (a stale ` +
+        `token is the common cause) and re-run /models.`,
+      "warning",
+    );
+  } catch {
+    // Swallow: notifying is best-effort UX, not a correctness path.
+  }
+}
+
+// Clears the degraded-catalog dedup so the next genuine degradation re-warns.
+export function resetCatalogMetadataWarning(state: KimiRuntimeState): void {
+  state.warnedCatalogMetadataMissing = false;
+}
+
 // The extension-facing refreshModels hook (R-C1): pi.registerProvider's
 // ProviderConfigInput.refreshModels returns the live override model list
 // directly (the composer publishes it into the in-memory catalog via its own
@@ -392,6 +437,24 @@ export function createKimiRefreshModels(
       },
       update: () => applyKimiCatalogExtras(state, extras, "live"),
     });
+
+    // Best-effort diagnostic, AFTER the durable publish so it can never block
+    // persistence. Response-level, not per-model: a successfully fetched catalog
+    // that carried metadata for NO model in the snapshot is the auth-degraded /
+    // stale-credential case, where thinking-capable models fall back to offering
+    // every level and the API rejects the unsupported ones. A populated catalog
+    // that merely omits un-entitled models is normal and stays silent; a healthy
+    // effort-less model (kimi-for-coding/highspeed) carries thinking-type
+    // metadata, so the catalog is not "empty" and nothing is announced.
+    if (catalogHasAnyModelMetadata(nativeSnapshot, extras)) {
+      // Genuinely healthy: clear the dedup so a later degradation re-announces.
+      resetCatalogMetadataWarning(state);
+    } else if (nativeSnapshot.some((m) => m.reasoning === true)) {
+      // Empty response AND we have a thinking-capable model to mis-serve: warn.
+      // (An empty response with no reasoning model is neither reset nor warned -
+      // it is not "healthy", so the dedup state is left untouched.)
+      notifyCatalogMetadataMissing(state);
+    }
 
     return buildOverrideModels(nativeSnapshot, extras, reasoningMap);
   };

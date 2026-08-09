@@ -99,4 +99,17 @@ export interface KimiRuntimeState {
   // override catalog path, so it always reports "native" regardless of this
   // field (§6). Per-factory (WS-F).
   catalogSource?: "native" | "live" | "cached";
+  // User-facing notifier bound to Pi's ExtensionContext.ui.notify in the
+  // session_start handler (index.ts). The ONLY channel for surfacing a
+  // provider-side warning to the user: it renders through the active mode's UI
+  // (TUI overlay / RPC message / headless no-op) instead of writing raw to
+  // stderr, so a catalog-refresh diagnostic never paints over the prompt or
+  // pollutes an SDK/non-interactive stdout. Undefined until the first
+  // session_start; every notify site guards with `?.`.
+  notify?: (message: string, type?: "info" | "warning" | "error") => void;
+  // Dedupe for the degraded-catalog notice: per-factory (WS-F), like
+  // warnedDuplicateToolNames above. True once announced; a later healthy
+  // refresh clears it (resetCatalogMetadataWarning) so a fresh degradation
+  // re-announces instead of staying silent for the session.
+  warnedCatalogMetadataMissing?: boolean;
 }

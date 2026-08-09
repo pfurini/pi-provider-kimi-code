@@ -601,6 +601,13 @@ export function KimiCode(overrides?: KimiCodeConfigPatch): ExtensionFactory {
       // through this one field (plan PR 3, D-A). Set it before anything
       // below that might read it.
       state.modelRegistry = ctx.modelRegistry;
+      // Bind the user-facing notifier to this session's UI before the
+      // background catalog refresh below (startModelRefresh) can want it
+      // (src/catalog.ts notifyCatalogMetadataMissing). Routes through the
+      // active mode's implementation — TUI overlay, RPC message, or headless
+      // no-op — instead of console.warn, which would paint over the prompt and
+      // leak into SDK/non-interactive output.
+      state.notify = (message, type) => ctx.ui?.notify?.(message, type);
       const projectTrusted = isKimiProjectConfigApproved(ctx);
       applyEffectiveKimiRuntimeConfig(pi, state, ctx.cwd, {
         updateActiveTools: true,
