@@ -34,7 +34,7 @@ export const CATALOG_TIMEOUT_MS = 2500;
 // (only the etag conditional). This package adds a small TTL on top so a
 // session that already refreshed its catalog does not re-fetch on every
 // subsequent non-forced `refresh({allowNetwork:true})` call (replaces the
-// removed `!hasKimiModelMetadata` gate). `force:true` bypasses this
+// removed metadata-presence gate). `force:true` bypasses this
 // entirely, same as it bypasses the etag conditional.
 export const CATALOG_FRESHNESS_TTL_MS = 5 * 60_000;
 

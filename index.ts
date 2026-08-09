@@ -628,7 +628,7 @@ export function KimiCode(overrides?: KimiCodeConfigPatch): ExtensionFactory {
       // registry is available. Never awaited — registration must not block on
       // the network (§6); CATALOG_FRESHNESS_TTL_MS (src/catalog.ts) is what
       // stops a session that already refreshed from re-fetching on every
-      // session_start, replacing the old !hasKimiModelMetadata gate.
+      // session_start, replacing the old metadata-presence gate.
       if (state.config.provider.mode === "kimi-override") {
         startModelRefresh(state);
       }
