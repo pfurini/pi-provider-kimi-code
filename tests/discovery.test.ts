@@ -319,12 +319,15 @@ describe("degraded catalog is announced at the response level, not per model", (
   //   - k3 / k3-256k          : supports_thinking_type "only" + think_efforts -> effort dial
   //   - kimi-for-coding[-hs]  : supports_thinking_type "only", NO think_efforts. They think,
   //                             expose no low/high/max dial. Authoritative, NOT a failure.
-  // The 2026-08-08 incident: a rotated-away credential made the catalog return
-  // NO metadata for anyone; thinking models fell back with no effort map, pi's
-  // menu widened, and it read as a provider regression when it was a login
-  // problem. The contract: announce ONLY when the whole response is empty
-  // (degraded auth), stay silent for a healthy catalog AND for a populated one
-  // that merely omits un-entitled models, and surface it through pi's UI.
+  // This branch is only reached on a successful fetch (200 + parseable JSON);
+  // every auth/network failure returns the cached snapshot earlier. So an empty
+  // catalog here is NOT an auth failure and does NOT widen the effort menu (the
+  // override list rebuilds from the native snapshot and keeps each model's
+  // native thinking map). The real, response-wide consequence is stale model
+  // names, context windows, and available-model list. The contract: announce
+  // ONLY when the response carried no recognizable models, stay silent for a
+  // healthy catalog AND for a populated one that merely omits un-entitled
+  // models, and surface it through pi's UI (stderr when headless).
   const map = DEFAULT_KIMI_CODE_CONFIG.model.reasoningMap;
 
   // --- buildKimiThinkingLevelMap: unchanged behavior (no fix here) ----------
@@ -381,13 +384,16 @@ describe("degraded catalog is announced at the response level, not per model", (
     return { state, calls };
   }
 
-  it("announces once as a warning that points at authentication", () => {
+  it("announces once as a warning describing stale metadata, not an auth failure", () => {
     const { state, calls } = stateWithCapturedNotify();
     notifyCatalogMetadataMissing(state);
     assert.equal(calls.length, 1);
     assert.equal(calls[0]!.type, "warning");
-    assert.match(calls[0]!.message, /authenticate/i);
     assert.match(calls[0]!.message, /\/models/);
+    // The branch fires on a successful 200, so it must NOT blame auth, and it
+    // must NOT claim the thinking/effort menu is affected.
+    assert.doesNotMatch(calls[0]!.message, /authenticate|credential|token/i);
+    assert.doesNotMatch(calls[0]!.message, /reject|thinking level/i);
   });
 
   it("dedupes within an episode, then re-announces after a healthy refresh resets it", () => {

@@ -283,10 +283,10 @@ export function catalogHasAnyModelMetadata(extras: KimiOAuthExtras): boolean {
 export function notifyCatalogMetadataMissing(state: KimiRuntimeState): void {
   if (state.warnedCatalogMetadataMissing) return;
   const message =
-    `Kimi model catalog returned no usable model metadata. Thinking-capable models ` +
-    `fall back to offering thinking levels the API may reject. This usually means the ` +
-    `catalog refresh could not authenticate — check your Kimi credential (a stale ` +
-    `token is the common cause) and re-run /models.`;
+    `Kimi model catalog refresh returned no usable model metadata, so model names, ` +
+    `context windows, and the available-model list fall back to built-in defaults until ` +
+    `the next successful refresh (your effort/thinking settings are unaffected). Re-run ` +
+    `/models to retry.`;
   try {
     if (state.notify) state.notify(message, "warning");
     else console.warn(message);
@@ -446,20 +446,21 @@ export function createKimiRefreshModels(
     });
 
     // Best-effort diagnostic, AFTER the durable publish so it can never block
-    // persistence. Response-level, not per-model: a successfully fetched catalog
-    // that carried metadata for NO model in the snapshot is the auth-degraded /
-    // stale-credential case, where thinking-capable models fall back to offering
-    // every level and the API rejects the unsupported ones. A populated catalog
-    // that merely omits un-entitled models is normal and stays silent; a healthy
-    // effort-less model (kimi-for-coding/highspeed) carries thinking-type
-    // metadata, so the catalog is not "empty" and nothing is announced.
+    // persistence. Response-level: this branch is only reached on a 200 whose
+    // body parsed as JSON (every auth/network failure returned cachedModels
+    // earlier), so an empty catalog here is NOT an auth failure — the server
+    // answered fine and simply carried no recognizable models. The consequence
+    // is response-wide, not thinking-specific: model names, context windows,
+    // and the available-model list fall back to built-in defaults. Effort dials
+    // are untouched, because the override list is rebuilt from the native
+    // snapshot (buildOverrideModels/cloneModelForOverride) and never strips a
+    // native thinking map, so there is no reasoning-model gate here.
     if (catalogHasAnyModelMetadata(extras)) {
-      // Genuinely healthy: clear the dedup so a later degradation re-announces.
+      // Populated (healthy, or entitlement omitting un-entitled models): clear
+      // the dedup so a later degradation re-announces.
       resetCatalogMetadataWarning(state);
-    } else if (nativeSnapshot.some((m) => m.reasoning === true)) {
-      // Empty response AND we have a thinking-capable model to mis-serve: warn.
-      // (An empty response with no reasoning model is neither reset nor warned -
-      // it is not "healthy", so the dedup state is left untouched.)
+    } else {
+      // Empty catalog on an otherwise-successful fetch: announce once (deduped).
       notifyCatalogMetadataMissing(state);
     }
 
