@@ -16,7 +16,6 @@ import {
   applyKimiOAuthExtrasToModel,
   buildOverrideModels,
   getKimiModelMetadata,
-  hasKimiModelMetadata,
   KIMI_CODING_MODEL_ID,
   KIMI_MODEL_CATALOG_VERSION,
   resolveKimiModelConfig,
@@ -252,20 +251,21 @@ function applyKimiCatalogExtras(
   state.catalogSource = catalogSource;
 }
 
-// Whether a successfully fetched catalog carried usable metadata for ANY model
-// in the native snapshot. The discriminator between the two states that both
-// leave reasoning models with no effort dial:
-//   - degraded / failed refresh -> the response carried nothing for anyone
-//     (this returns false), the warnable case; and
+// Whether a successfully fetched catalog came back populated at all. This is
+// the discriminator between the two states parseCatalogResponse produces:
+//   - degraded / failed refresh -> the response parsed to no models, so extras
+//     carries an empty (or absent) modelCatalog (this returns false), the
+//     warnable case; and
 //   - entitlement -> a populated catalog that simply omits models this account
-//     cannot use (this returns true), which is normal and must stay silent.
-// Deciding per-model instead would warn about every un-entitled model on a
-// perfectly healthy catalog - the same false alarm this whole change removes.
-export function catalogHasAnyModelMetadata(
-  nativeSnapshot: readonly Model<Api>[],
-  extras: KimiOAuthExtras,
-): boolean {
-  return nativeSnapshot.some((m) => hasKimiModelMetadata(getKimiModelMetadata(extras, m.id)));
+//     cannot use still carries a non-empty modelCatalog (this returns true),
+//     which is normal and must stay silent.
+// It deliberately does NOT scope to the native snapshot: getKimiModelMetadata
+// falls back to the whole `extras` blob for kimi-for-coding, so a per-snapshot
+// probe collapses to "extras is not {}" whenever that id is present and, worse,
+// false-alarms on a healthy catalog the moment the snapshot omits it. Reading
+// modelCatalog directly is both the true signal and immune to that.
+export function catalogHasAnyModelMetadata(extras: KimiOAuthExtras): boolean {
+  return Object.keys(extras.modelCatalog ?? {}).length > 0;
 }
 
 // Surface a fully-degraded catalog to the user, once per degraded episode per
@@ -453,7 +453,7 @@ export function createKimiRefreshModels(
     // that merely omits un-entitled models is normal and stays silent; a healthy
     // effort-less model (kimi-for-coding/highspeed) carries thinking-type
     // metadata, so the catalog is not "empty" and nothing is announced.
-    if (catalogHasAnyModelMetadata(nativeSnapshot, extras)) {
+    if (catalogHasAnyModelMetadata(extras)) {
       // Genuinely healthy: clear the dedup so a later degradation re-announces.
       resetCatalogMetadataWarning(state);
     } else if (nativeSnapshot.some((m) => m.reasoning === true)) {

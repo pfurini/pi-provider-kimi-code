@@ -326,23 +326,6 @@ describe("degraded catalog is announced at the response level, not per model", (
   // (degraded auth), stay silent for a healthy catalog AND for a populated one
   // that merely omits un-entitled models, and surface it through pi's UI.
   const map = DEFAULT_KIMI_CODE_CONFIG.model.reasoningMap;
-  const model = (id: string, reasoning = true): Model<Api> => ({
-    id,
-    name: id,
-    provider: "kimi-coding",
-    api: "anthropic-messages" as Api,
-    baseUrl: "https://api.kimi.com/coding",
-    reasoning,
-    input: ["text"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 262144,
-    maxTokens: 262144,
-  });
-  const snapshot = [
-    model("kimi-for-coding"),
-    model("kimi-for-coding-highspeed"),
-    model("k3"),
-  ];
 
   // --- buildKimiThinkingLevelMap: unchanged behavior (no fix here) ----------
 
@@ -362,17 +345,25 @@ describe("degraded catalog is announced at the response level, not per model", (
 
   it("healthy catalog (any model carries metadata) is NOT degraded", () => {
     const extras = { modelCatalog: { "kimi-for-coding": { supportsThinkingType: "only" as const } }, modelCatalogVersion: 1 };
-    assert.equal(catalogHasAnyModelMetadata(snapshot, extras), true);
+    assert.equal(catalogHasAnyModelMetadata(extras), true);
   });
 
   it("entitlement partial catalog (only some models present) is NOT degraded", () => {
     // Base-tier account: catalog carries kimi-for-coding but omits highspeed/k3.
     const extras = { modelCatalog: { "kimi-for-coding": { contextLength: 262144 } }, modelCatalogVersion: 1 };
-    assert.equal(catalogHasAnyModelMetadata(snapshot, extras), true);
+    assert.equal(catalogHasAnyModelMetadata(extras), true);
+  });
+
+  it("populated catalog WITHOUT kimi-for-coding is still NOT degraded", () => {
+    // Regression: the old per-snapshot probe leaned on getKimiModelMetadata's
+    // kimi-for-coding fallback, so a healthy catalog that omits that id would
+    // false-alarm. Reading modelCatalog directly must stay silent here.
+    const extras = { modelCatalog: { k3: { contextLength: 262144 } }, modelCatalogVersion: 1 };
+    assert.equal(catalogHasAnyModelMetadata(extras), true);
   });
 
   it("empty response (metadata for no one) IS degraded", () => {
-    assert.equal(catalogHasAnyModelMetadata(snapshot, {}), false);
+    assert.equal(catalogHasAnyModelMetadata({}), false);
   });
 
   // --- notifyCatalogMetadataMissing: the user-facing announcement -----------
