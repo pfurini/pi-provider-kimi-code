@@ -31,12 +31,16 @@ import type { KimiRuntimeState } from "./runtime-state.ts";
 export const CATALOG_TIMEOUT_MS = 2500;
 
 // R-C4: the fork's built-in fetchModels wrapper has no time-based freshness
-// (only the etag conditional). This package adds a small TTL on top so a
-// session that already refreshed its catalog does not re-fetch on every
-// subsequent non-forced `refresh({allowNetwork:true})` call (replaces the
-// removed metadata-presence gate). `force:true` bypasses this
-// entirely, same as it bypasses the etag conditional.
-export const CATALOG_FRESHNESS_TTL_MS = 5 * 60_000;
+// (only the etag conditional). This package adds a TTL on top so a session that
+// already refreshed its catalog does not re-fetch on every subsequent non-forced
+// `refresh({allowNetwork:true})` call (replaces the removed metadata-presence
+// gate). The `/model` selector refreshes WITHOUT force, so this 30-minute window
+// is what stops each `/model` open from refetching; `force:true` (and the
+// `/models` command) bypasses it entirely, same as it bypasses the etag
+// conditional. 30 min is still far tighter than Pi's generic overlay (4 h,
+// REMOTE_CATALOG_REFRESH_INTERVAL_MS) but far less aggressive than the prior
+// 5 min, which refetched on nearly every `/model` open.
+export const CATALOG_FRESHNESS_TTL_MS = 30 * 60_000;
 
 interface KimiServerModel {
   id?: unknown;
