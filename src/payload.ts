@@ -90,6 +90,23 @@ export function resolveReasoningForLevel(
   return config.reasoningMap[level];
 }
 
+// For a "only" (always-thinking) model the off→low coercion below keeps the
+// wire in the thinking shape in the healthy case. The one degraded window —
+// catalog unavailable, so buildKimiRequestModelConfig (src/stream.ts) leaves
+// supportsThinkingType undefined, and the user manually selects "off" on
+// kimi-for-coding-highspeed — was verified SAFE on 2026-08-10: a live probe to
+// the override endpoint (POST /coding/v1/chat/completions, model
+// kimi-for-coding-highspeed) with thinking:{type:"disabled"} returned HTTP 200
+// and a normal non-thinking completion (no reasoning_content). The server
+// tolerates disabling thinking on a thinking-only model — it simply honors it —
+// so "off" is a harmless no-op there, not a wire error. Scope: only the
+// override (openai-completions /chat/completions) path — the mode this package's
+// users run — was probed; the native anthropic /messages branch that also emits
+// thinking:{type:"disabled"} (see the adaptive-disable at ~payload.ts:779) hits
+// the same backend and is expected to behave identically but was not probed. No
+// guard is needed; if Kimi ever starts rejecting it, coerce
+// supportsThinkingType:"only" in the degraded branch of
+// buildKimiRequestModelConfig so this off→low coercion applies.
 function resolveThinkingLevel(ctx: KimiPayloadContext): ThinkingLevel | undefined {
   if (ctx.modelConfig.supportsThinkingType === "no") return undefined;
   if (ctx.modelConfig.supportsThinkingType === "only") {
