@@ -339,21 +339,38 @@ describe("degraded catalog is announced at the response level, not per model", (
 
   it("with efforts, exposes only pi levels backed by a server-advertised effort", () => {
     assert.deepEqual(
-      buildKimiThinkingLevelMap(map, { supportsThinkingType: "only", supportEfforts: ["low", "high", "max"] }),
-      { off: null, minimal: "low", low: "low", medium: "high", high: "high", xhigh: "max", max: "max" },
+      buildKimiThinkingLevelMap(map, {
+        supportsThinkingType: "only",
+        supportEfforts: ["low", "high", "max"],
+      }),
+      {
+        off: null,
+        minimal: "low",
+        low: "low",
+        medium: "high",
+        high: "high",
+        xhigh: "max",
+        max: "max",
+      },
     );
   });
 
   // --- catalogHasAnyModelMetadata: healthy vs degraded vs entitlement -------
 
   it("healthy catalog (any model carries metadata) is NOT degraded", () => {
-    const extras = { modelCatalog: { "kimi-for-coding": { supportsThinkingType: "only" as const } }, modelCatalogVersion: 1 };
+    const extras = {
+      modelCatalog: { "kimi-for-coding": { supportsThinkingType: "only" as const } },
+      modelCatalogVersion: 1,
+    };
     assert.equal(catalogHasAnyModelMetadata(extras), true);
   });
 
   it("entitlement partial catalog (only some models present) is NOT degraded", () => {
     // Base-tier account: catalog carries kimi-for-coding but omits highspeed/k3.
-    const extras = { modelCatalog: { "kimi-for-coding": { contextLength: 262144 } }, modelCatalogVersion: 1 };
+    const extras = {
+      modelCatalog: { "kimi-for-coding": { contextLength: 262144 } },
+      modelCatalogVersion: 1,
+    };
     assert.equal(catalogHasAnyModelMetadata(extras), true);
   });
 
@@ -416,7 +433,12 @@ describe("degraded catalog is announced at the response level, not per model", (
     console.warn = (...args: unknown[]) => {
       lines.push(args.map(String).join(" "));
     };
-    return { lines, restore: () => { console.warn = original; } };
+    return {
+      lines,
+      restore: () => {
+        console.warn = original;
+      },
+    };
   }
 
   it("falls back to stderr (not silence) when no notifier is bound, then dedupes", () => {

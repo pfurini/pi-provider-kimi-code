@@ -93,7 +93,7 @@ export const KIMI_PROMPT_ADDENDA: readonly PromptAddendum[] = [
       "",
       "1. **Explicit restrictions outrank session requests.** When code comments, repo",
       "   docs, or configuration explicitly restrict changes (protected paths,",
-      "   \"requires human review\", generated files, ownership rules), do not override",
+      '   "requires human review", generated files, ownership rules), do not override',
       "   them on your own initiative - even when the fix the user asked for lies",
       "   there. Present the diagnosis and the proposed change, name the restriction,",
       "   and proceed only on the user's explicit confirmation. Never weaken tests or",

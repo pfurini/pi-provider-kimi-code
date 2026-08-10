@@ -201,7 +201,11 @@ describe("captureNativeSnapshotAndAssert — override→native flip false-alarm 
 
     assert.equal(console_.warnings.length, 0);
     assert.equal(console_.errors.length, 0);
-    assert.deepEqual(state.nativeSnapshot, nativeSnapshot, "a native read must populate the snapshot");
+    assert.deepEqual(
+      state.nativeSnapshot,
+      nativeSnapshot,
+      "a native read must populate the snapshot",
+    );
     assert.ok(
       state.nativeSnapshot!.every((m) => m.api === "anthropic-messages"),
       "the cached snapshot is native, never clones",

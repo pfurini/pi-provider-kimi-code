@@ -103,7 +103,11 @@ describe("assertNativeKimiApiMatchesOverlay", () => {
     } finally {
       console.warn = originalWarn;
     }
-    assert.equal(warnings.length, 0, "our own override transport must never be flagged as a mismatch");
+    assert.equal(
+      warnings.length,
+      0,
+      "our own override transport must never be flagged as a mismatch",
+    );
   });
 
   it("stays silent when every native model matches the overlay api", () => {

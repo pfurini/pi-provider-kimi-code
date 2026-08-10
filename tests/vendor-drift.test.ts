@@ -31,7 +31,7 @@ const manifest = JSON.parse(
   readFileSync(join(repoRoot, "vendor", "manifest.json"), "utf-8"),
 ) as Manifest;
 
-const EXPECTED_PIN = "7c919f0376c0331d0d057ef3643c7adcc2c55802";
+const EXPECTED_PIN = "0401ec4286f37929d1d298527c05f5351850bf8a";
 
 function sha256(path: string): string {
   return createHash("sha256").update(readFileSync(path)).digest("hex");
