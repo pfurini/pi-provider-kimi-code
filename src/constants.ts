@@ -46,10 +46,10 @@ export const PROVIDER_VERSION = "0.7.0";
 // headers to match the official client's identity. Derived from the vendored
 // checkout's apps/kimi-code/package.json by scripts/sync-upstream.mjs at the
 // manifest pin (vendor/manifest.json); do not hand-edit — run the sync script.
-export const KIMI_UPSTREAM_VERSION = "0.33.0";
+export const KIMI_UPSTREAM_VERSION = "0.34.0";
 // Built through the vendored createKimiUserAgent so the `<product>/<version>`
 // format knowledge lives in one place (the vendored builder), shared with the
-// Pi UA in identity-modes.ts. Yields "kimi-code-cli/0.33.0".
+// Pi UA in identity-modes.ts. Yields "kimi-code-cli/0.34.0".
 export const KIMI_CODE_USER_AGENT = createKimiUserAgent({
   productName: "kimi-code-cli",
   version: KIMI_UPSTREAM_VERSION,

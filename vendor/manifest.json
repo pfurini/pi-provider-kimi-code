@@ -2,9 +2,9 @@
   "upstream": "kimi-code",
   "repository": "https://github.com/MoonshotAI/kimi-code",
   "license": "MIT",
-  "pin": "7c919f0376c0331d0d057ef3643c7adcc2c55802",
-  "version": "0.33.0",
-  "note": "all six vendored files byte-identical to 53c832dfd; §4.4 line-number citations remain valid",
+  "pin": "0401ec4286f37929d1d298527c05f5351850bf8a",
+  "version": "0.34.0",
+  "note": "all six vendored files byte-identical to the 0.33.0 pin (7c919f037); §4.4 line-number citations remain valid",
   "files": [
     {
       "upstreamPath": "packages/agent-core-v2/src/kosong/provider/providers/kimi/kimi-schema.ts",

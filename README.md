@@ -3,13 +3,13 @@
 [![npm](https://img.shields.io/npm/v/pi-provider-kimi-code)](https://www.npmjs.com/package/pi-provider-kimi-code)
 [![license](https://img.shields.io/npm/l/pi-provider-kimi-code)](./LICENSE)
 
-> **Kimi Code companion extension for Pi.** Pi ships a built-in `kimi-coding` provider that owns
-> the LLM layer end to end: model discovery, OAuth login, the base URL, and the wire request. This
-> extension replaces none of that. By default it adds a thin middleware layer on top — request
-> normalization, identity headers, file uploads, and Kimi-native tools — while Pi's own provider
-> keeps owning models, auth, and the base URL. An explicit opt-in (`provider.mode: "kimi-override"`)
-> switches the wire transport to match the official `kimi-code` CLI byte-for-byte, for people who
-> need official-client parity.
+> **Kimi Code companion extension for Pi — bring K3, K2.7 Code, and HighSpeed models into Pi with your
+> Kimi Code Plan.** Pi ships a built-in `kimi-coding` provider that owns the LLM layer end to end: model
+> discovery, OAuth login, the base URL, and the wire request. This extension replaces none of that. By
+> default it adds a thin middleware layer on top — request normalization, identity headers, file uploads,
+> and Kimi-native tools — while Pi's own provider keeps owning models, auth, and the base URL. An explicit
+> opt-in (`provider.mode: "kimi-override"`) switches the wire transport to match the official `kimi-code`
+> CLI byte-for-byte, for people who need official-client parity.
 
 > **Fork requirement.** This package only runs under the Pi fork build that carries the full
 > WS-P/WS-Q capability marker set. On a published/stock Pi build, activation fails fast with an
