@@ -183,27 +183,17 @@ export function getKimiModelMetadata(extras: KimiOAuthExtras, modelId: string): 
   return modelId === KIMI_CODING_MODEL_ID ? extras : {};
 }
 
-const KIMI_DISCOVERY_KEYS = [
-  "wireModelId",
-  "modelDisplay",
-  "contextLength",
-  "supportsReasoning",
-  "supportsImageIn",
-  "supportsVideoIn",
-  "supportsThinkingType",
-  "protocol",
-  "supportEfforts",
-  "defaultEffort",
-  "modelCatalog",
-] as const;
-
-// Credentials always carry access/refresh/expires, so discovery presence must
-// be checked on the metadata fields themselves. Empty means either a legacy
-// pre-discovery credential or a failed discovery during login/refresh.
-export function hasKimiModelMetadata(extras: KimiOAuthExtras): boolean {
-  return KIMI_DISCOVERY_KEYS.some((key) => extras[key] !== undefined);
-}
-
+// Builds pi's thinking-level -> wire-effort map from catalog discovery metadata,
+// or undefined when the catalog advertised no effort dial for the model. Two
+// distinct situations both yield undefined here and are NOT told apart at this
+// layer (a pure per-model transform cannot see the whole response):
+//   - a healthy effort-less model (kimi-for-coding / -highspeed think but carry
+//     no `think_efforts`; only k3 / k3-256k do), and
+//   - a degraded/failed refresh that returned no metadata at all.
+// Distinguishing them requires the whole response, so the refresh site
+// (src/catalog.ts) decides at the RESPONSE level - "the catalog came back with
+// nothing for any model" is the warnable case; a model merely absent from a
+// populated catalog (entitlement) is normal and must stay silent.
 export function buildKimiThinkingLevelMap(
   reasoningMap: ModelReasoningMap,
   extras: Pick<KimiModelMetadata, "supportEfforts" | "supportsThinkingType">,
@@ -267,6 +257,10 @@ export function applyKimiOAuthExtrasToModel(
   if (extras.defaultEffort) next.defaultEffort = extras.defaultEffort;
   else delete next.defaultEffort;
   if (reasoningMap) {
+    // Pure transform: no user-facing I/O. A degraded refresh is detected at the
+    // response level in src/catalog.ts and surfaced through pi's UI there,
+    // never via console.warn from here (which would paint over the TUI and leak
+    // into SDK output).
     const thinkingLevelMap = buildKimiThinkingLevelMap(reasoningMap, extras);
     if (thinkingLevelMap) next.thinkingLevelMap = thinkingLevelMap;
     else delete next.thinkingLevelMap;

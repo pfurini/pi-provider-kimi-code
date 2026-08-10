@@ -601,6 +601,21 @@ export function KimiCode(overrides?: KimiCodeConfigPatch): ExtensionFactory {
       // through this one field (plan PR 3, D-A). Set it before anything
       // below that might read it.
       state.modelRegistry = ctx.modelRegistry;
+      // Bind the user-facing notifier to this session's UI before the
+      // background catalog refresh below (startModelRefresh) can want it
+      // (src/catalog.ts notifyCatalogMetadataMissing). When dialog-capable UI
+      // is present (TUI overlay or RPC's structured extension_ui_request, both
+      // report ctx.hasUI === true) route through it — that never paints over
+      // the prompt and never lands on the SDK's stdout stream. In print/json
+      // mode pi installs a no-op UI (ctx.hasUI === false, notify silently
+      // dropped), so fall back to console.warn, which writes to STDERR — the
+      // same channel pi's own print-mode diagnostics use — leaving the answer
+      // /JSON on stdout untouched. Never a blanket console.warn: that WOULD
+      // leak into the TUI.
+      state.notify = (message, type) => {
+        if (ctx.hasUI) ctx.ui.notify(message, type);
+        else console.warn(message);
+      };
       const projectTrusted = isKimiProjectConfigApproved(ctx);
       applyEffectiveKimiRuntimeConfig(pi, state, ctx.cwd, {
         updateActiveTools: true,
@@ -613,7 +628,7 @@ export function KimiCode(overrides?: KimiCodeConfigPatch): ExtensionFactory {
       // registry is available. Never awaited — registration must not block on
       // the network (§6); CATALOG_FRESHNESS_TTL_MS (src/catalog.ts) is what
       // stops a session that already refreshed from re-fetching on every
-      // session_start, replacing the old !hasKimiModelMetadata gate.
+      // session_start, replacing the old metadata-presence gate.
       if (state.config.provider.mode === "kimi-override") {
         startModelRefresh(state);
       }

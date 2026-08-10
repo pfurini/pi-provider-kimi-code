@@ -934,6 +934,10 @@ describe("kimi-override mode (plan PR 2, C6)", () => {
       : undefined;
     return {
       cwd,
+      // Real ExtensionContext always carries ui (non-optional); the other mocks
+      // in this file include it, so match them — a bound state.notify fires
+      // during the catalog refresh below (src/catalog.ts).
+      ui: { notify: () => {} },
       modelRegistry: {
         getProvider: (id: string) =>
           id === PROVIDER_ID ? { getModels: () => nativeModels } : undefined,

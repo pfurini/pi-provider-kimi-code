@@ -1,6 +1,6 @@
 /**
  * WS-L (plan PR 6): the K3 system-prompt addenda mechanism. This PR ships a
- * mechanism + scaffold only — every addendum ships `enabled: false`, so with
+ * mechanism + scaffold — every UNPROMOTED addendum ships `enabled: false`, so with
  * default config the effective system prompt is unchanged for every model and
  * mode. See src/prompt-addenda.ts module doc for the three documented known
  * limits (fires once per user prompt; compaction/summarization bypass it;
@@ -97,9 +97,16 @@ describe("catalog invariants (§1.1-1.2)", () => {
 });
 
 describe("DEFAULT_KIMI_CODE_CONFIG.prompts (§1.3)", () => {
-  it("has a key per catalog entry, all disabled", () => {
+  it("has a key per catalog entry, enabled iff the entry is promoted", () => {
+    // Promotion is per-entry and explicit: an addendum is on by default only
+    // when it sets defaultEnabled, which the entry's rationale must justify
+    // with evidence (D9). Everything else stays off.
     for (const addendum of KIMI_PROMPT_ADDENDA) {
-      assert.deepEqual(DEFAULT_KIMI_CODE_CONFIG.prompts[addendum.id], { enabled: false });
+      assert.deepEqual(
+        DEFAULT_KIMI_CODE_CONFIG.prompts[addendum.id],
+        { enabled: addendum.defaultEnabled === true },
+        addendum.id,
+      );
     }
   });
 
@@ -240,9 +247,27 @@ describe("before_agent_start mechanism (Slice B)", () => {
     assert.equal(applyOrReset(base, combined), base);
   });
 
-  it("with shipped default config (all off), k3 gets no addendum", () => {
+  // The shipped-content tests. The contract these pin changed on 2026-08-08:
+  // it used to be "default config leaves every prompt untouched", which held
+  // while the catalog was a scaffold with nothing promoted. Now that
+  // k3-engineering-discipline is promoted on A/B evidence, the invariant that
+  // still matters - and that these three assert - is narrower and sharper:
+  // UNPROMOTED addenda contribute nothing, promotion is per-entry and
+  // explicit, and nothing leaks outside the family it applies to.
+  it("with shipped default config, an UNPROMOTED addendum contributes nothing", () => {
+    for (const addendum of KIMI_PROMPT_ADDENDA) {
+      if (addendum.defaultEnabled === true) continue;
+      assert.equal(
+        DEFAULT_KIMI_CODE_CONFIG.prompts[addendum.id]?.enabled,
+        false,
+        `${addendum.id} has no promotion evidence and must ship disabled`,
+      );
+    }
+  });
+
+  it("with shipped default config, k3 gets exactly the promoted addenda", () => {
     // Deliberately uses the real shipped catalog + default config (no
-    // injected catalog) — the one test that should read shipped content.
+    // injected catalog) — the tests that should read shipped content.
     const state = makeState({ config: { ...DEFAULT_KIMI_CODE_CONFIG } });
     const handler = captureBeforeAgentStart(state);
     const base = "BASE-PROMPT";
@@ -250,6 +275,28 @@ describe("before_agent_start mechanism (Slice B)", () => {
       [handler],
       { prompt: "hi", systemPrompt: base },
       { model: model({ id: "k3" }) },
+    );
+    const promoted = KIMI_PROMPT_ADDENDA.filter((a) => a.defaultEnabled === true);
+    const result = applyOrReset(base, combined);
+    assert.equal(result.startsWith(base), true, "must append, never replace");
+    for (const a of promoted) {
+      assert.equal(result.includes(a.text), true, `${a.id} is promoted and must appear`);
+    }
+    for (const a of KIMI_PROMPT_ADDENDA) {
+      if (a.defaultEnabled === true) continue;
+      assert.equal(result.includes(a.text), false, `${a.id} is unpromoted and must not appear`);
+    }
+  });
+
+  it("with shipped default config, a non-k3 Kimi model still gets nothing", () => {
+    // The promoted addendum appliesTo k3 only: promotion must not widen scope.
+    const state = makeState({ config: { ...DEFAULT_KIMI_CODE_CONFIG } });
+    const handler = captureBeforeAgentStart(state);
+    const base = "BASE-PROMPT";
+    const combined = runSystemPromptChain(
+      [handler],
+      { prompt: "hi", systemPrompt: base },
+      { model: model({ id: "kimi-for-coding" }) },
     );
     assert.equal(applyOrReset(base, combined), base);
   });

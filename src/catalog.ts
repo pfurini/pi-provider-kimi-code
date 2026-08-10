@@ -34,7 +34,7 @@ export const CATALOG_TIMEOUT_MS = 2500;
 // (only the etag conditional). This package adds a small TTL on top so a
 // session that already refreshed its catalog does not re-fetch on every
 // subsequent non-forced `refresh({allowNetwork:true})` call (replaces the
-// removed `!hasKimiModelMetadata` gate). `force:true` bypasses this
+// removed metadata-presence gate). `force:true` bypasses this
 // entirely, same as it bypasses the etag conditional.
 export const CATALOG_FRESHNESS_TTL_MS = 5 * 60_000;
 
@@ -251,6 +251,58 @@ function applyKimiCatalogExtras(
   state.catalogSource = catalogSource;
 }
 
+// Whether a successfully fetched catalog came back populated at all. This is
+// the discriminator between the two states parseCatalogResponse produces:
+//   - degraded / failed refresh -> the response parsed to no models, so extras
+//     carries an empty (or absent) modelCatalog (this returns false), the
+//     warnable case; and
+//   - entitlement -> a populated catalog that simply omits models this account
+//     cannot use still carries a non-empty modelCatalog (this returns true),
+//     which is normal and must stay silent.
+// It deliberately does NOT scope to the native snapshot: getKimiModelMetadata
+// falls back to the whole `extras` blob for kimi-for-coding, so a per-snapshot
+// probe collapses to "extras is not {}" whenever that id is present and, worse,
+// false-alarms on a healthy catalog the moment the snapshot omits it. Reading
+// modelCatalog directly is both the true signal and immune to that.
+export function catalogHasAnyModelMetadata(extras: KimiOAuthExtras): boolean {
+  return Object.keys(extras.modelCatalog ?? {}).length > 0;
+}
+
+// Surface a fully-degraded catalog to the user, once per degraded episode per
+// factory (WS-F dedup). Reset by a later healthy refresh
+// (resetCatalogMetadataWarning) so a fresh degradation re-announces.
+//
+// The dedup flag is burned only AFTER a delivery actually happens, never
+// before: state.notify routes to pi's UI when one is present but is a no-op in
+// print/json mode, so we fall back to console.warn (STDERR, like pi's own
+// print-mode diagnostics) when notify is unbound or the UI silently drops it.
+// Setting the flag first would consume the one-shot on a message nobody saw,
+// leaving a headless session degraded with no diagnostic on any channel. Fully
+// isolated: a UI-layer throw is caught and still routed to stderr, never
+// propagated into the catalog refresh. Exported for tests/discovery.test.ts.
+export function notifyCatalogMetadataMissing(state: KimiRuntimeState): void {
+  if (state.warnedCatalogMetadataMissing) return;
+  const message =
+    `Kimi model catalog refresh returned no usable model metadata, so model names, ` +
+    `context windows, and the available-model list fall back to built-in defaults until ` +
+    `the next successful refresh (your effort/thinking settings are unaffected). Re-run ` +
+    `/models to retry.`;
+  try {
+    if (state.notify) state.notify(message, "warning");
+    else console.warn(message);
+  } catch {
+    // The UI notifier threw (e.g. a stale extension ctx). Still get the
+    // message out on stderr rather than losing it.
+    console.warn(message);
+  }
+  state.warnedCatalogMetadataMissing = true;
+}
+
+// Clears the degraded-catalog dedup so the next genuine degradation re-warns.
+export function resetCatalogMetadataWarning(state: KimiRuntimeState): void {
+  state.warnedCatalogMetadataMissing = false;
+}
+
 // The extension-facing refreshModels hook (R-C1): pi.registerProvider's
 // ProviderConfigInput.refreshModels returns the live override model list
 // directly (the composer publishes it into the in-memory catalog via its own
@@ -392,6 +444,25 @@ export function createKimiRefreshModels(
       },
       update: () => applyKimiCatalogExtras(state, extras, "live"),
     });
+
+    // Best-effort diagnostic, AFTER the durable publish so it can never block
+    // persistence. Response-level: this branch is only reached on a 200 whose
+    // body parsed as JSON (every auth/network failure returned cachedModels
+    // earlier), so an empty catalog here is NOT an auth failure — the server
+    // answered fine and simply carried no recognizable models. The consequence
+    // is response-wide, not thinking-specific: model names, context windows,
+    // and the available-model list fall back to built-in defaults. Effort dials
+    // are untouched, because the override list is rebuilt from the native
+    // snapshot (buildOverrideModels/cloneModelForOverride) and never strips a
+    // native thinking map, so there is no reasoning-model gate here.
+    if (catalogHasAnyModelMetadata(extras)) {
+      // Populated (healthy, or entitlement omitting un-entitled models): clear
+      // the dedup so a later degradation re-announces.
+      resetCatalogMetadataWarning(state);
+    } else {
+      // Empty catalog on an otherwise-successful fetch: announce once (deduped).
+      notifyCatalogMetadataMissing(state);
+    }
 
     return buildOverrideModels(nativeSnapshot, extras, reasoningMap);
   };

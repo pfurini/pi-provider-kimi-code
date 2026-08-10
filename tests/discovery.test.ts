@@ -8,7 +8,13 @@ import {
   buildKimiThinkingLevelMap,
   resolveKimiModelConfig,
 } from "../src/models.ts";
-import { isOfficialKimiModelsUrl } from "../src/catalog.ts";
+import {
+  catalogHasAnyModelMetadata,
+  isOfficialKimiModelsUrl,
+  notifyCatalogMetadataMissing,
+  resetCatalogMetadataWarning,
+} from "../src/catalog.ts";
+import type { KimiRuntimeState } from "../src/runtime-state.ts";
 import { isKimiAuthErrorMessage } from "../src/auth.ts";
 import type { Api, Model } from "@earendil-works/pi-ai";
 
@@ -305,5 +311,144 @@ describe("isKimiAuthErrorMessage", () => {
     assert.equal(isKimiAuthErrorMessage("500 internal server error"), false);
     assert.equal(isKimiAuthErrorMessage("429 rate limited"), false);
     assert.equal(isKimiAuthErrorMessage("network socket closed"), false);
+  });
+});
+
+describe("degraded catalog is announced at the response level, not per model", () => {
+  // Grounded in the real catalog (tests/fixtures/kimi-coding-v1-models.2026-07-29.json):
+  //   - k3 / k3-256k          : supports_thinking_type "only" + think_efforts -> effort dial
+  //   - kimi-for-coding[-hs]  : supports_thinking_type "only", NO think_efforts. They think,
+  //                             expose no low/high/max dial. Authoritative, NOT a failure.
+  // This branch is only reached on a successful fetch (200 + parseable JSON);
+  // every auth/network failure returns the cached snapshot earlier. So an empty
+  // catalog here is NOT an auth failure and does NOT widen the effort menu (the
+  // override list rebuilds from the native snapshot and keeps each model's
+  // native thinking map). The real, response-wide consequence is stale model
+  // names, context windows, and available-model list. The contract: announce
+  // ONLY when the response carried no recognizable models, stay silent for a
+  // healthy catalog AND for a populated one that merely omits un-entitled
+  // models, and surface it through pi's UI (stderr when headless).
+  const map = DEFAULT_KIMI_CODE_CONFIG.model.reasoningMap;
+
+  // --- buildKimiThinkingLevelMap: unchanged behavior (no fix here) ----------
+
+  it("returns undefined when the catalog advertised no efforts for the model", () => {
+    assert.equal(buildKimiThinkingLevelMap(map, { supportsThinkingType: "only" }), undefined);
+    assert.equal(buildKimiThinkingLevelMap(map, {}), undefined);
+  });
+
+  it("with efforts, exposes only pi levels backed by a server-advertised effort", () => {
+    assert.deepEqual(
+      buildKimiThinkingLevelMap(map, { supportsThinkingType: "only", supportEfforts: ["low", "high", "max"] }),
+      { off: null, minimal: "low", low: "low", medium: "high", high: "high", xhigh: "max", max: "max" },
+    );
+  });
+
+  // --- catalogHasAnyModelMetadata: healthy vs degraded vs entitlement -------
+
+  it("healthy catalog (any model carries metadata) is NOT degraded", () => {
+    const extras = { modelCatalog: { "kimi-for-coding": { supportsThinkingType: "only" as const } }, modelCatalogVersion: 1 };
+    assert.equal(catalogHasAnyModelMetadata(extras), true);
+  });
+
+  it("entitlement partial catalog (only some models present) is NOT degraded", () => {
+    // Base-tier account: catalog carries kimi-for-coding but omits highspeed/k3.
+    const extras = { modelCatalog: { "kimi-for-coding": { contextLength: 262144 } }, modelCatalogVersion: 1 };
+    assert.equal(catalogHasAnyModelMetadata(extras), true);
+  });
+
+  it("populated catalog WITHOUT kimi-for-coding is still NOT degraded", () => {
+    // Regression: the old per-snapshot probe leaned on getKimiModelMetadata's
+    // kimi-for-coding fallback, so a healthy catalog that omits that id would
+    // false-alarm. Reading modelCatalog directly must stay silent here.
+    const extras = { modelCatalog: { k3: { contextLength: 262144 } }, modelCatalogVersion: 1 };
+    assert.equal(catalogHasAnyModelMetadata(extras), true);
+  });
+
+  it("empty response (metadata for no one) IS degraded", () => {
+    assert.equal(catalogHasAnyModelMetadata({}), false);
+  });
+
+  // --- notifyCatalogMetadataMissing: the user-facing announcement -----------
+
+  function stateWithCapturedNotify(): {
+    state: KimiRuntimeState;
+    calls: Array<{ message: string; type?: string }>;
+  } {
+    const calls: Array<{ message: string; type?: string }> = [];
+    const state = {
+      notify: (message: string, type?: "info" | "warning" | "error") => {
+        calls.push({ message, type });
+      },
+    } as unknown as KimiRuntimeState;
+    return { state, calls };
+  }
+
+  it("announces once as a warning describing stale metadata, not an auth failure", () => {
+    const { state, calls } = stateWithCapturedNotify();
+    notifyCatalogMetadataMissing(state);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.type, "warning");
+    assert.match(calls[0]!.message, /\/models/);
+    // The branch fires on a successful 200, so it must NOT blame auth, and it
+    // must NOT claim the thinking/effort menu is affected.
+    assert.doesNotMatch(calls[0]!.message, /authenticate|credential|token/i);
+    assert.doesNotMatch(calls[0]!.message, /reject|thinking level/i);
+  });
+
+  it("dedupes within an episode, then re-announces after a healthy refresh resets it", () => {
+    const { state, calls } = stateWithCapturedNotify();
+    notifyCatalogMetadataMissing(state);
+    notifyCatalogMetadataMissing(state); // same episode -> silent
+    assert.equal(calls.length, 1);
+    resetCatalogMetadataWarning(state); // a later healthy refresh clears the flag
+    notifyCatalogMetadataMissing(state); // fresh degradation -> announces again
+    assert.equal(calls.length, 2);
+  });
+
+  // Delivery must never be lost: the dedup flag is burned only after the
+  // message actually reaches a channel. When no UI notifier is bound (or it
+  // throws) the message falls back to console.warn (stderr) instead of
+  // vanishing, and only THEN is the one-shot consumed.
+  function captureConsoleWarn(): { lines: string[]; restore: () => void } {
+    const lines: string[] = [];
+    const original = console.warn;
+    console.warn = (...args: unknown[]) => {
+      lines.push(args.map(String).join(" "));
+    };
+    return { lines, restore: () => { console.warn = original; } };
+  }
+
+  it("falls back to stderr (not silence) when no notifier is bound, then dedupes", () => {
+    const { lines, restore } = captureConsoleWarn();
+    try {
+      const state = {} as KimiRuntimeState;
+      notifyCatalogMetadataMissing(state);
+      // Delivered on the fallback channel, and the flag was burned only after.
+      assert.equal(lines.length, 1);
+      assert.match(lines[0]!, /\/models/);
+      assert.equal(state.warnedCatalogMetadataMissing, true);
+      // Same episode stays silent on every channel.
+      notifyCatalogMetadataMissing(state);
+      assert.equal(lines.length, 1);
+    } finally {
+      restore();
+    }
+  });
+
+  it("routes a throwing UI notifier to stderr rather than losing the message", () => {
+    const { lines, restore } = captureConsoleWarn();
+    try {
+      const throwing = {
+        notify: () => {
+          throw new Error("UI layer exploded");
+        },
+      } as unknown as KimiRuntimeState;
+      assert.doesNotThrow(() => notifyCatalogMetadataMissing(throwing));
+      assert.equal(lines.length, 1);
+      assert.equal(throwing.warnedCatalogMetadataMissing, true);
+    } finally {
+      restore();
+    }
   });
 });
