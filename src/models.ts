@@ -27,6 +27,12 @@ export function assertNativeKimiApiMatchesOverlay(
 ): void {
   for (const model of nativeModels) {
     if (model.api === overlayApi) continue;
+    // An openai-completions model under PROVIDER_ID is definitionally this
+    // package's own override clone (Pi's builtin kimi models are all
+    // anthropic-messages), never the foreign native mismatch this assert exists
+    // to catch. captureNativeSnapshotAndAssert already skips an all-clones read
+    // upstream; this is defense in depth for a hypothetical mixed read.
+    if (model.api === OVERRIDE_KIMI_API) continue;
     console.warn(
       `[pi-provider-kimi-code] native model "${model.id}" has api "${model.api}", but the ` +
         `registered overlay only handles "${overlayApi}". Pi's provider composer silently skips ` +

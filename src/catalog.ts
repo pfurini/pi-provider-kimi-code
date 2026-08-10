@@ -31,12 +31,16 @@ import type { KimiRuntimeState } from "./runtime-state.ts";
 export const CATALOG_TIMEOUT_MS = 2500;
 
 // R-C4: the fork's built-in fetchModels wrapper has no time-based freshness
-// (only the etag conditional). This package adds a small TTL on top so a
-// session that already refreshed its catalog does not re-fetch on every
-// subsequent non-forced `refresh({allowNetwork:true})` call (replaces the
-// removed metadata-presence gate). `force:true` bypasses this
-// entirely, same as it bypasses the etag conditional.
-export const CATALOG_FRESHNESS_TTL_MS = 5 * 60_000;
+// (only the etag conditional). This package adds a TTL on top so a session that
+// already refreshed its catalog does not re-fetch on every subsequent non-forced
+// `refresh({allowNetwork:true})` call (replaces the removed metadata-presence
+// gate). The `/model` selector refreshes WITHOUT force, so this 30-minute window
+// is what stops each `/model` open from refetching; `force:true` (and the
+// `/models` command) bypasses it entirely, same as it bypasses the etag
+// conditional. 30 min is still far tighter than Pi's generic overlay (4 h,
+// REMOTE_CATALOG_REFRESH_INTERVAL_MS) but far less aggressive than the prior
+// 5 min, which refetched on nearly every `/model` open.
+export const CATALOG_FRESHNESS_TTL_MS = 30 * 60_000;
 
 interface KimiServerModel {
   id?: unknown;
@@ -310,6 +314,16 @@ export function resetCatalogMetadataWarning(state: KimiRuntimeState): void {
 // ourselves for store persistence (R-C2 — the composer's wrapper never
 // does). Runs once per phase of Models.refresh() (offline restore, then
 // online) — see §6 "two invocations per network refresh".
+
+// A deliberate catalog-refresh failure. Thrown (never returned as cachedModels)
+// on the transient-failure branches so pi-ai records the error against the
+// provider — surfacing the /model panel's "Could not refresh…; showing cached
+// models" line — after a checkedAt bump has already been persisted (which stops
+// the refetch storm the freshness gate otherwise never trips during an outage).
+// A subclass so the network catch can re-throw a failure raised inside its own
+// try (the 401-no-rotate branch) instead of double-handling it as a network error.
+class CatalogRefreshError extends Error {}
+
 export function createKimiRefreshModels(
   state: KimiRuntimeState,
 ): (context: RefreshModelsContext) => Promise<ProviderModelConfig[]> {
@@ -317,6 +331,20 @@ export function createKimiRefreshModels(
     if (!state.nativeSnapshot) return [];
     const nativeSnapshot = state.nativeSnapshot;
     const reasoningMap = state.config.model.reasoningMap;
+
+    // Transient-failure exit: persist a metadata-only checkedAt bump that keeps
+    // the last valid snapshot (mirror the 304 branch, §6 "keep the last valid
+    // snapshot"), then return the error for the caller to `throw`. The publish
+    // is awaited before the throw so the bump is durable. Callers write
+    // `throw await failRefresh(...)` so control flow terminates unambiguously.
+    // Never used on a successful or authoritative-empty response (those own
+    // their own persistence).
+    const failRefresh = async (message: string): Promise<CatalogRefreshError> => {
+      await context.publish({
+        persist: { ...(context.stored ?? { models: [] }), checkedAt: Date.now() },
+      });
+      return new CatalogRefreshError(message);
+    };
 
     // Step 2: restore from context.stored, every phase.
     const validStored = context.stored ? context.stored.models.filter(isCompatibleStoredModel) : [];
@@ -391,12 +419,26 @@ export function createKimiRefreshModels(
         // rotated to a token DIFFERENT from the rejected one, so "retry only
         // if the credential differs" is enforced by its contract — no extra
         // comparison needed here.
-        if (!refreshed) return cachedModels;
+        // Persist + throw (CatalogRefreshError, re-thrown by the catch below).
+        if (!refreshed) {
+          throw await failRefresh(
+            "kimi catalog refresh: authentication could not be refreshed (HTTP 401)",
+          );
+        }
         response = await doFetch(refreshed);
       }
-    } catch {
-      // abort / timeout / network throw: keep the last valid snapshot (§6).
-      return cachedModels;
+    } catch (error) {
+      // A deliberate failRefresh (e.g. the 401-no-rotate branch above) already
+      // persisted its checkedAt bump — re-throw it unchanged rather than
+      // double-handling it as a network error.
+      if (error instanceof CatalogRefreshError) throw error;
+      // Caller cancellation (context.signal aborted — /reload, shutdown) is not a
+      // refresh failure: there is no refetch storm to stop and no error worth
+      // surfacing, so keep the cached snapshot silently, no persist. A timeout
+      // (our own CATALOG_TIMEOUT_MS controller, context.signal NOT aborted) or a
+      // genuine network throw does warrant the persist + throw.
+      if (context.signal.aborted) return cachedModels;
+      throw await failRefresh("kimi catalog refresh failed: network error or timeout");
     } finally {
       clearTimeout(timeout);
     }
@@ -412,7 +454,8 @@ export function createKimiRefreshModels(
 
     if (!response.ok) {
       await drainResponseBody(response);
-      return cachedModels;
+      // 5xx / 429 / 403 / 402 (and any non-401 error): persist the bump + throw.
+      throw await failRefresh(`kimi catalog refresh failed: HTTP ${response.status}`);
     }
 
     let json: unknown;
@@ -420,11 +463,11 @@ export function createKimiRefreshModels(
       json = await response.json();
     } catch {
       // Body-read failure (abort mid-body, truncated or non-JSON payload) is
-      // a failure, not an authoritative empty catalog: keep the last valid
-      // snapshot (§6), never persist over it. A well-formed 200 whose JSON
-      // merely has an unexpected shape still parses to empty below — that
-      // one is an authoritative server answer.
-      return cachedModels;
+      // a failure, not an authoritative empty catalog: persist the bump + throw
+      // rather than persisting an empty catalog over the last valid snapshot
+      // (§6). A well-formed 200 whose JSON merely has an unexpected shape still
+      // parses to empty below — that one is an authoritative server answer.
+      throw await failRefresh("kimi catalog refresh: catalog response was not JSON");
     }
     const extras = parseCatalogResponse(json);
     const etag = response.headers.get("etag");

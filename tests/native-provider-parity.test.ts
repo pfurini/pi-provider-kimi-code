@@ -68,7 +68,29 @@ describe("native companion registration: real ModelRuntime parity", () => {
 });
 
 describe("assertNativeKimiApiMatchesOverlay", () => {
-  it("warns naming the model id and the mismatched api when one model diverges", () => {
+  it("warns naming the model id and the mismatched api when one model diverges to a foreign api", () => {
+    // A genuinely foreign api (neither the overlay's anthropic-messages nor our
+    // own override transport openai-completions) is the real mismatch this
+    // assert exists to catch.
+    const models = [
+      { id: "k3", api: "anthropic-messages" } as Model<Api>,
+      { id: "k3-256k", api: "openai-responses" } as Model<Api>,
+    ];
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "));
+    try {
+      assertNativeKimiApiMatchesOverlay(models, "anthropic-messages");
+    } finally {
+      console.warn = originalWarn;
+    }
+    assert.equal(warnings.length, 1);
+    assert.ok(warnings[0].includes("k3-256k"));
+    assert.ok(warnings[0].includes("openai-responses"));
+    assert.ok(warnings[0].includes("anthropic-messages"));
+  });
+
+  it("skips openai-completions models — under PROVIDER_ID they are our own override clones, not a foreign mismatch", () => {
     const models = [
       { id: "k3", api: "anthropic-messages" } as Model<Api>,
       { id: "k3-256k", api: "openai-completions" } as Model<Api>,
@@ -81,10 +103,7 @@ describe("assertNativeKimiApiMatchesOverlay", () => {
     } finally {
       console.warn = originalWarn;
     }
-    assert.equal(warnings.length, 1);
-    assert.ok(warnings[0].includes("k3-256k"));
-    assert.ok(warnings[0].includes("openai-completions"));
-    assert.ok(warnings[0].includes("anthropic-messages"));
+    assert.equal(warnings.length, 0, "our own override transport must never be flagged as a mismatch");
   });
 
   it("stays silent when every native model matches the overlay api", () => {

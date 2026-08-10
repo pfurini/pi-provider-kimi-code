@@ -175,10 +175,12 @@ describe("provider composer contract (current behavior)", () => {
     // the package-level guard that runs before registration: reading the
     // real native model list and corrupting one entry's api reproduces
     // exactly the silent-inert condition the composer test above proves is
-    // otherwise unobservable.
+    // otherwise unobservable. The corrupted api must be a genuinely foreign one
+    // (not openai-completions — under PROVIDER_ID that is our own override
+    // clone, which the guard now skips as benign).
     const nativeModels = kimiCodingProvider().getModels();
     const mismatched = nativeModels.map((m, i) =>
-      i === 0 ? ({ ...m, api: "openai-completions" } as Model<Api>) : m,
+      i === 0 ? ({ ...m, api: "openai-responses" } as Model<Api>) : m,
     );
     const warnings: string[] = [];
     const originalWarn = console.warn;

@@ -187,6 +187,26 @@ function catalogBody(entries: Record<string, unknown>[]): unknown {
   return { data: entries };
 }
 
+// The transient-failure contract (issue C): the refresh rejects, and exactly one
+// publish advanced checkedAt while the last valid snapshot (models, and etag when
+// stored) is preserved — the storm-stopping bump landed without clobbering the
+// cache.
+async function assertFailurePersistsAndThrows(
+  pending: Promise<unknown>,
+  publishCalls: ModelsPublication[],
+  stored?: ModelsStoreEntry,
+): Promise<void> {
+  await assert.rejects(pending, /kimi catalog refresh/);
+  assert.equal(publishCalls.length, 1, "exactly one storm-stopping checkedAt bump");
+  const persist = publishCalls[0]!.persist as ModelsStoreEntry;
+  assert.equal(typeof persist.checkedAt, "number", "checkedAt advanced");
+  if (stored?.checkedAt !== undefined) {
+    assert.ok(persist.checkedAt! >= stored.checkedAt, "checkedAt not moved backwards");
+  }
+  assert.deepEqual(persist.models, stored?.models ?? [], "the last valid snapshot is preserved");
+  if (stored?.etag !== undefined) assert.equal(persist.etag, stored.etag, "etag preserved");
+}
+
 describe("createKimiRefreshModels — offline restore (allowNetwork:false)", () => {
   it("no stored entry: returns pure native clone, zero fetches, zero publishes", async () => {
     const state = makeState();
@@ -305,6 +325,34 @@ describe("createKimiRefreshModels — online refresh (allowNetwork:true)", () =>
     assert.equal(state.catalogSource, "cached");
   });
 
+  it("a failure's persisted checkedAt bump gates the next non-forced refresh (storm stopped)", async () => {
+    const state = makeState();
+    const refreshModels = createKimiRefreshModels(state);
+    // First refresh: a stale cache forces a fetch, the endpoint 500s → persist a
+    // checkedAt bump + throw.
+    mock = mockFetch(() => jsonResponse({ error: "down" }, 500));
+    const stale: ModelsStoreEntry = {
+      models: [...state.nativeSnapshot!],
+      checkedAt: Date.now() - CATALOG_FRESHNESS_TTL_MS - 1,
+    };
+    const first = fakeContext({ allowNetwork: true, force: false, stored: stale });
+    await assert.rejects(refreshModels(first.context), /HTTP 500/);
+    assert.equal(first.publishCalls.length, 1);
+    const bumped = first.publishCalls[0]!.persist as ModelsStoreEntry;
+    assert.ok(bumped.checkedAt! > stale.checkedAt!, "the bump made the cache fresh again");
+
+    // Second non-forced refresh now sees the bumped checkedAt (within TTL): the
+    // freshness gate trips, so no second fetch is even attempted — without the
+    // bump this would refetch and re-fail on every /model open.
+    mock.restore();
+    mock = mockFetch(() => {
+      throw new Error("must not fetch — the freshness gate should hold");
+    });
+    const second = fakeContext({ allowNetwork: true, force: false, stored: bumped });
+    await refreshModels(second.context);
+    assert.equal(mock.calls.length, 0, "the persisted bump gates the immediate retry");
+  });
+
   it("same but force:true: fetches without conditional headers, persists fresh", async () => {
     const state = makeState();
     const refreshModels = createKimiRefreshModels(state);
@@ -389,32 +437,25 @@ describe("createKimiRefreshModels — online refresh (allowNetwork:true)", () =>
     assert.equal(publishCalls.length, 0);
   });
 
-  it("timeout: a responder that never resolves keeps the cached list, no persist", async () => {
+  it("network throw (or internal timeout): persists a checkedAt bump over the snapshot, then rejects", async () => {
+    // A genuine fetch failure — the caller signal is NOT aborted, so this is not
+    // a cancellation. The internal CATALOG_TIMEOUT_MS deadline reaches the same
+    // branch (it aborts our own controller, never context.signal), so this one
+    // test covers both network-throw and timeout.
     const state = makeState();
     const refreshModels = createKimiRefreshModels(state);
-    mock = mockFetch(
-      ({ init }) =>
-        new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
-        }),
-    );
-    const { context, publishCalls } = fakeContext({
-      allowNetwork: true,
-      force: true,
-      stored: { models: [...state.nativeSnapshot!], checkedAt: Date.now() },
-    });
-    // Abort quickly via the caller-supplied signal to stand in for the
-    // internal CATALOG_TIMEOUT_MS timer without waiting out the real one.
-    const controller = new AbortController();
-    setTimeout(() => controller.abort(), 5);
-    (context as { signal: AbortSignal }).signal = controller.signal;
+    mock = mockFetch(() => Promise.reject(new TypeError("network down")));
+    const stored: ModelsStoreEntry = {
+      models: [...state.nativeSnapshot!],
+      etag: 'W/"cached"',
+      checkedAt: Date.now() - 10 * 60_000,
+    };
+    const { context, publishCalls } = fakeContext({ allowNetwork: true, force: true, stored });
 
-    await refreshModels(context);
-
-    assert.equal(publishCalls.length, 0);
+    await assertFailurePersistsAndThrows(refreshModels(context), publishCalls, stored);
   });
 
-  it("200 with an unparseable (non-JSON) body: keeps the cached list, no persist", async () => {
+  it("200 with an unparseable (non-JSON) body: persists a checkedAt bump, then rejects", async () => {
     const state = makeState();
     const refreshModels = createKimiRefreshModels(state);
     mock = mockFetch(
@@ -424,11 +465,15 @@ describe("createKimiRefreshModels — online refresh (allowNetwork:true)", () =>
           headers: { "content-type": "text/html" },
         }),
     );
-    const { context, publishCalls } = fakeContext({ allowNetwork: true, force: true });
+    const stored: ModelsStoreEntry = {
+      models: [...state.nativeSnapshot!],
+      checkedAt: Date.now() - 10 * 60_000,
+    };
+    const { context, publishCalls } = fakeContext({ allowNetwork: true, force: true, stored });
 
-    await refreshModels(context);
-
-    assert.equal(publishCalls.length, 0, "a body-read failure must never persist over the cache");
+    // A body-read failure persists only a checkedAt bump — never the empty
+    // catalog — over the last valid snapshot.
+    await assertFailurePersistsAndThrows(refreshModels(context), publishCalls, stored);
   });
 
   it("malformed 200 body: parses to empty, returns native clone, no crash", async () => {
@@ -449,16 +494,20 @@ describe("createKimiRefreshModels — online refresh (allowNetwork:true)", () =>
   });
 
   for (const status of [401, 402, 403]) {
-    it(`${status}: returns cached, no persist, body drained`, async () => {
+    it(`${status}: rejects, persists a checkedAt bump, body drained`, async () => {
+      // 401 with no registry cannot rotate → 401-no-rotate branch; 402/403 fall
+      // through to the generic !response.ok branch. All three persist + throw.
       const state = makeState();
       const refreshModels = createKimiRefreshModels(state);
       const response = jsonResponse({ error: "nope" }, status);
       mock = mockFetch(() => response);
-      const { context, publishCalls } = fakeContext({ allowNetwork: true, force: true });
+      const stored: ModelsStoreEntry = {
+        models: [...state.nativeSnapshot!],
+        checkedAt: Date.now() - 10 * 60_000,
+      };
+      const { context, publishCalls } = fakeContext({ allowNetwork: true, force: true, stored });
 
-      await refreshModels(context);
-
-      assert.equal(publishCalls.length, 0);
+      await assertFailurePersistsAndThrows(refreshModels(context), publishCalls, stored);
       assert.equal(response.bodyUsed, true);
     });
   }
@@ -503,7 +552,7 @@ describe("createKimiRefreshModels — 401 forced refresh (Step 2)", () => {
     assert.equal(state.modelExtras.modelDisplay, "Rotated Live");
   });
 
-  it("401, refresh yields no new token: one fetch, no retry, cached, no persist", async () => {
+  it("401, refresh yields no new token: one fetch, no retry, rejects, persists a bump", async () => {
     const registry = new FakeOAuthRegistry("tok-1");
     registry.rotatesOAuthOnly = true;
     const state = makeState({
@@ -514,28 +563,24 @@ describe("createKimiRefreshModels — 401 forced refresh (Step 2)", () => {
     mock = mockFetch(() => response);
     const { context, publishCalls } = fakeContext({ allowNetwork: true, force: true });
 
-    await refreshModels(context);
-
+    await assertFailurePersistsAndThrows(refreshModels(context), publishCalls);
     assert.equal(mock.calls.length, 1, "no retry once the refresh yields the same token");
     assert.equal(response.bodyUsed, true, "the 401 body is drained even when no retry follows");
-    assert.equal(publishCalls.length, 0);
   });
 
-  it("401 with no registry (backward-compat): one fetch, no retry, cached, drained", async () => {
+  it("401 with no registry (backward-compat): one fetch, no retry, rejects, persists a bump", async () => {
     const state = makeState();
     const refreshModels = createKimiRefreshModels(state);
     const response = jsonResponse({ error: "unauthorized" }, 401);
     mock = mockFetch(() => response);
     const { context, publishCalls } = fakeContext({ allowNetwork: true, force: true });
 
-    await refreshModels(context);
-
+    await assertFailurePersistsAndThrows(refreshModels(context), publishCalls);
     assert.equal(mock.calls.length, 1);
     assert.equal(response.bodyUsed, true);
-    assert.equal(publishCalls.length, 0);
   });
 
-  it("api_key credential 401 does not rotate: one fetch, no retry, cached", async () => {
+  it("api_key credential 401 does not rotate: one fetch, no retry, rejects, persists a bump", async () => {
     const registry = new FakeOAuthRegistry("k-1");
     registry.rotatesOAuthOnly = true;
     const state = makeState({
@@ -549,10 +594,8 @@ describe("createKimiRefreshModels — 401 forced refresh (Step 2)", () => {
       credential: { type: "api_key", key: "k-1" },
     });
 
-    await refreshModels(context);
-
+    await assertFailurePersistsAndThrows(refreshModels(context), publishCalls);
     assert.equal(mock.calls.length, 1);
-    assert.equal(publishCalls.length, 0);
   });
 
   it("402 and 403 do not call the registry (no refresh attempted)", async () => {
@@ -566,17 +609,20 @@ describe("createKimiRefreshModels — 401 forced refresh (Step 2)", () => {
       mock = mockFetch(() => response);
       const { context, publishCalls } = fakeContext({ allowNetwork: true, force: true });
 
-      await refreshModels(context);
-
+      await assertFailurePersistsAndThrows(refreshModels(context), publishCalls);
       assert.equal(mock.calls.length, 1, `status ${status}: exactly one fetch, no retry`);
       assert.equal(registry.refreshNetworkCalls, 0, `status ${status}: no forced refresh`);
       assert.equal(response.bodyUsed, true);
-      assert.equal(publishCalls.length, 0);
       mock.restore();
     }
   });
 
-  it("retry keeps a deadline: a 401 followed by a hanging retry is aborted, cached kept", async () => {
+  it("caller abort during a hanging retry: retry attempted, cached kept, no persist", async () => {
+    // The retry is aborted via the CALLER signal (context.signal), which is a
+    // cancellation, not a refresh failure: keep the cached list silently, no
+    // persist, no throw. (The internal CATALOG_TIMEOUT_MS deadline aborts our
+    // own controller instead and would persist + throw — see the network-throw
+    // test above.)
     const registry = new FakeOAuthRegistry("tok-1");
     const state = makeState({
       modelRegistry: registry as unknown as KimiRuntimeState["modelRegistry"],
@@ -586,9 +632,6 @@ describe("createKimiRefreshModels — 401 forced refresh (Step 2)", () => {
     mock = mockFetch(({ init }) => {
       call++;
       if (call === 1) return jsonResponse({ error: "unauthorized" }, 401);
-      // The retry never resolves on its own — only the shared deadline
-      // (stood in here via a short caller signal, same technique as the
-      // existing "timeout" test) can end it.
       return new Promise<Response>((_resolve, reject) => {
         init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
       });
@@ -601,7 +644,7 @@ describe("createKimiRefreshModels — 401 forced refresh (Step 2)", () => {
     await refreshModels(context);
 
     assert.equal(mock.calls.length, 2, "the retry was attempted and then aborted");
-    assert.equal(publishCalls.length, 0);
+    assert.equal(publishCalls.length, 0, "a caller cancellation must not persist");
   });
 });
 
