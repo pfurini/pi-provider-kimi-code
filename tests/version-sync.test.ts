@@ -4,7 +4,7 @@
  * workflow (release-command.yml) bumps both in the same commit, so this test
  * never hardcodes a version number: it asserts the two sources agree with each
  * other, and separately asserts the Pi peerDependencies range (plan D1, line
- * 370): fork-only support, `>=0.83.0 <0.84.0` is a semver formality — the real
+ * 370): fork-only support, `>=0.84.0 <0.85.0` is a semver formality — the real
  * gate is the WS-Q capability probe at activation.
  */
 import { describe, it } from "node:test";
@@ -22,7 +22,7 @@ function readJson(path: string): Record<string, unknown> {
   return JSON.parse(readFileSync(path, "utf8"));
 }
 
-const PEER_RANGE = ">=0.83.0 <0.84.0";
+const PEER_RANGE = ">=0.84.0 <0.85.0";
 const PEER_NAMES = [
   "@earendil-works/pi-ai",
   "@earendil-works/pi-coding-agent",
