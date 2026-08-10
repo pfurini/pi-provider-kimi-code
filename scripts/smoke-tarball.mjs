@@ -118,7 +118,11 @@ if (!existsSync(installedRoot)) {
     manifest.files.filter((f) => !f.stripSafe).map((f) => f.vendoredPath),
   );
 
-  const tsFiles = installedFiles.filter((p) => p.endsWith(".ts"));
+  // `.d.ts` files are declaration-only — never loaded or type-stripped at
+  // runtime — so the strip-parse invariant does not apply (a type-only
+  // `declare const x: T;` has no initializer to survive stripping). This mirrors
+  // the same exclusion in tests/tarball-smoke.test.ts.
+  const tsFiles = installedFiles.filter((p) => p.endsWith(".ts") && !p.endsWith(".d.ts"));
   let parsed = 0;
   for (const relPath of tsFiles) {
     if (notStripSafe.has(relPath)) continue;
